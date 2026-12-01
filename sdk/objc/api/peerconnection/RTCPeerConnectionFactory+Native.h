@@ -78,10 +78,9 @@ NS_ASSUME_NONNULL_BEGIN
                      networkControllerFactory;
 
 - (instancetype)
-    initWithEncoderFactory:
-        (nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
-            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)
-                               decoderFactory;
+    initWithEncoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
+            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)decoderFactory
+            audioSink:(nullable RTC_OBJC_TYPE(RTCAudioSink) *)audioSink;
 
 /** Initialize an RTCPeerConnection with a configuration, constraints, and
  *  dependencies.

@@ -30,6 +30,7 @@ RTC_FWD_DECL_OBJC_CLASS(RTCNativeAudioSessionDelegateAdapter);
 
 namespace webrtc {
 
+class AudioSourceSink;
 class FineAudioBuffer;
 
 namespace ios_adm {
@@ -171,6 +172,8 @@ class AudioDeviceIOS : public AudioDeviceGeneric,
                             AudioBufferList* io_data) override;
   void OnReceivedMutedSpeechActivity(
       AUVoiceIOSpeechActivityEvent event) override;
+
+  void AddAudioSourceSink(AudioSourceSink* audioSink);
 
   bool IsInterrupted();
 
@@ -322,6 +325,8 @@ class AudioDeviceIOS : public AudioDeviceGeneric,
 
   // Contains the time for when the last output volume change was detected.
   int64_t last_output_volume_change_time_ RTC_GUARDED_BY(thread_);
+
+  AudioSourceSink* audioSink_;
 
   // Avoids running pending task after `this` is Terminated.
   webrtc::scoped_refptr<PendingTaskSafetyFlag> safety_ =

@@ -22,6 +22,7 @@
 namespace webrtc {
 
 class AudioDeviceGeneric;
+class AudioSourceSink;
 
 namespace ios_adm {
 
@@ -33,7 +34,8 @@ class AudioDeviceModuleIOS : public AudioDeviceModule {
       const Environment& env,
       bool bypass_voice_processing,
       MutedSpeechEventHandler muted_speech_event_handler,
-      ADMErrorHandler error_handler);
+      ADMErrorHandler error_handler,
+      AudioSourceSink* audioSink);
   ~AudioDeviceModuleIOS() override;
 
   // Retrieve the currently utilized audio layer
@@ -145,6 +147,7 @@ class AudioDeviceModuleIOS : public AudioDeviceModule {
   bool initialized_ = false;
   std::unique_ptr<AudioDeviceIOS> audio_device_;
   std::unique_ptr<AudioDeviceBuffer> audio_device_buffer_;
+  AudioSourceSink* audio_sink_;
 };
 }  // namespace ios_adm
 }  // namespace webrtc

@@ -34,6 +34,8 @@
 #import "components/audio/RTCNativeAudioSessionDelegateAdapter.h"
 #import "helpers/AudioTimeStamp+Nanoseconds.h"
 
+#import "audio_source_sink.h"
+
 namespace webrtc {
 namespace ios_adm {
 
@@ -453,6 +455,8 @@ OSStatus AudioDeviceIOS::OnDeliverRecordedData(
   // and the 10ms buffer size used by WebRTC.
   fine_audio_buffer_->DeliverRecordedData(
       record_audio_buffer_, kFixedRecordDelayEstimate, capture_timestamp_ns);
+
+  audioSink_->OnLocalAudioFrame(flags, time_stamp, bus_number, num_frames, &audio_buffer_list);
   return noErr;
 }
 
@@ -533,6 +537,7 @@ OSStatus AudioDeviceIOS::OnGetPlayoutData(AudioUnitRenderActionFlags* flags,
       std::span<int16_t>(static_cast<int16_t*>(audio_buffer->mData),
                          num_frames),
       playout_delay_ms);
+  audioSink_->OnRemoteAudioFrame(flags, time_stamp, bus_number, num_frames, io_data);
 
   last_hw_output_latency_update_sample_count_ += num_frames;
   total_playout_samples_count_.fetch_add(num_frames, std::memory_order_relaxed);
@@ -692,7 +697,7 @@ void AudioDeviceIOS::HandleSampleRateChange() {
       [new_session notifyAudioUnitStartFailedWithError:result];
       RTCLogError(@"Failed to start audio unit with sample rate: %d, reason %d",
                   playout_parameters_.sample_rate(),
-                  result);
+                  (int)result);
       return;
     }
   }
@@ -897,7 +902,7 @@ void AudioDeviceIOS::UpdateAudioUnit(bool can_play_or_record) {
     OSStatus result = audio_unit_->Start();
     if (result != noErr) {
       [session notifyAudioUnitStartFailedWithError:result];
-      RTCLogError(@"Failed to start audio unit, reason %d", result);
+      RTCLogError(@"Failed to start audio unit, reason %d", (int)result);
       return;
     }
   }
@@ -1259,6 +1264,11 @@ int32_t AudioDeviceIOS::PlayoutIsAvailable(bool& available) {
 int32_t AudioDeviceIOS::RecordingIsAvailable(bool& available) {
   available = true;
   return 0;
+}
+
+void AudioDeviceIOS::AddAudioSourceSink(webrtc::AudioSourceSink* audioSink) {
+  RTC_LOG(LS_VERBOSE) << "AddAudioSourceSink for AudioDeviceIOS" << audioSink;
+  audioSink_ = audioSink;
 }
 
 std::optional<AudioDeviceModule::Stats> AudioDeviceIOS::GetStats() const {
