@@ -14,6 +14,7 @@
 #include <atomic>
 #include <memory>
 
+#include "api/environment/environment.h"
 #include "api/scoped_refptr.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
@@ -29,7 +30,6 @@ RTC_FWD_DECL_OBJC_CLASS(RTCNativeAudioSessionDelegateAdapter);
 
 namespace webrtc {
 
-class AudioSourceSink;
 class FineAudioBuffer;
 
 namespace ios_adm {
@@ -57,6 +57,7 @@ class AudioDeviceIOS : public AudioDeviceGeneric,
                        public VoiceProcessingAudioUnitObserver {
  public:
   explicit AudioDeviceIOS(
+      const Environment& env,
       bool bypass_voice_processing,
       AudioDeviceModule::MutedSpeechEventHandler muted_speech_event_handler,
       AudioDeviceIOSRenderErrorHandler render_error_handler);
@@ -171,8 +172,6 @@ class AudioDeviceIOS : public AudioDeviceGeneric,
   void OnReceivedMutedSpeechActivity(
       AUVoiceIOSpeechActivityEvent event) override;
 
-  void AddAudioSourceSink(AudioSourceSink* audioSink);
-
   bool IsInterrupted();
 
   std::optional<AudioDeviceModule::Stats> GetStats() const;
@@ -222,6 +221,8 @@ class AudioDeviceIOS : public AudioDeviceGeneric,
 
   // Resets thread-checkers before a call is restarted.
   void PrepareForNewStart();
+
+  const Environment env_;
 
   // Determines whether voice processing should be enabled or disabled.
   const bool bypass_voice_processing_;
@@ -322,8 +323,6 @@ class AudioDeviceIOS : public AudioDeviceGeneric,
   // Contains the time for when the last output volume change was detected.
   int64_t last_output_volume_change_time_ RTC_GUARDED_BY(thread_);
 
-  AudioSourceSink* audioSink_;
-
   // Avoids running pending task after `this` is Terminated.
   webrtc::scoped_refptr<PendingTaskSafetyFlag> safety_ =
       PendingTaskSafetyFlag::Create();
@@ -334,9 +333,6 @@ class AudioDeviceIOS : public AudioDeviceGeneric,
   std::atomic<uint64_t> total_playout_delay_ms_;
   std::atomic<double> hw_output_latency_;
   int last_hw_output_latency_update_sample_count_;
-  // Ratio between mach tick units and nanosecond. Used to change mach tick
-  // units to nanoseconds.
-  double machTickUnitsToNanoseconds_;
 };
 }  // namespace ios_adm
 }  // namespace webrtc

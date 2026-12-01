@@ -18,39 +18,11 @@
       }
     }
   },
-  'arm64': {
-    'swarming': {
-      'dimensions': {
-        'cpu': 'arm64'
-      }
-    }
-  },
-  'chrome-tester-service-account': {
-    'swarming': {
-      'service_account':
-      'chrome-tester@chops-service-accounts.iam.gserviceaccount.com'
-    }
-  },
   'chromium-tester-service-account': {
     'fail_if_unused': False,
     'swarming': {
       'service_account':
       'chromium-tester@chops-service-accounts.iam.gserviceaccount.com'
-    }
-  },
-  'cores-12': {
-    'swarming': {
-      'dimensions': {
-        'cores': '12'
-      }
-    }
-  },
-  'crosshatch': {
-    'swarming': {
-      'dimensions': {
-        'device_type': 'crosshatch',
-        'os': 'Android'
-      }
     }
   },
   'fuchsia-gtest-output': {
@@ -66,31 +38,6 @@
       'has_native_resultdb_integration': True
     }
   },
-  'ios-device-18': {
-    'swarming': {
-      'dimensions': {
-        'os': 'iOS-18',
-        'pool': 'chrome.tests'
-      }
-    }
-  },
-  'ios-device-perf': {
-    'swarming': {
-      'idempotent': False,
-      'dimensions': {
-        'os': 'iOS-17.6.1',
-        'pool': 'WebRTC'
-      }
-    }
-  },
-  'ios_runtime_cache_16_4': {
-    'swarming': {
-      'named_caches': [{
-        'name': 'runtime_ios_16_4',
-        'path': 'Runtime-ios-16.4'
-      }]
-    }
-  },
   'ios_runtime_cache_17_5': {
     'swarming': {
       'named_caches': [{
@@ -99,11 +46,11 @@
       }]
     }
   },
-  'ios_runtime_cache_18_0': {
+  'ios_runtime_cache_18_2': {
     'swarming': {
       'named_caches': [{
-        'name': 'runtime_ios_18_0',
-        'path': 'Runtime-ios-18.0'
+        'name': 'runtime_ios_18_2',
+        'path': 'Runtime-ios-18.2'
       }]
     }
   },
@@ -113,20 +60,6 @@
   'limited-capacity': {
     'swarming': {
       'expiration': 10800
-    }
-  },
-  'linux-bionic': {
-    'swarming': {
-      'dimensions': {
-        'os': 'Ubuntu-18.04'
-      }
-    }
-  },
-  'linux-focal': {
-    'swarming': {
-      'dimensions': {
-        'os': 'Ubuntu-20.04'
-      }
     }
   },
   'linux-jammy': {
@@ -144,13 +77,6 @@
       }
     }
   },
-  'mac11': {
-    'swarming': {
-      'dimensions': {
-        'os': 'Mac-11'
-      }
-    }
-  },
   'mac_12_arm64': {
     'swarming': {
       'dimensions': {
@@ -159,19 +85,11 @@
       }
     }
   },
-  'mac_14_arm64': {
+  'mac_26_arm64': {
     'swarming': {
       'dimensions': {
         'cpu': 'arm64',
-        'os': 'Mac-14'
-      }
-    }
-  },
-  'mac_14_x64': {
-    'swarming': {
-      'dimensions': {
-        'cpu': 'x86-64',
-        'os': 'Mac-14'
+        'os': 'Mac-26'
       }
     }
   },
@@ -183,12 +101,21 @@
         'location':
         '.',
         'revision':
-        'git_revision:a18b7d95d26f3c6bf9591978b19cf0ca8268ac7d'
+        'git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d'
       }]
     }
   },
   'out_dir_arg': {
     'args': ['--out-dir', '${ISOLATED_OUTDIR}']
+  },
+  'panther_on_14': {
+    'swarming': {
+      'dimensions': {
+        'device_type': 'panther',
+        'device_os': 'AP2A.240705.004',
+        'os': 'Android'
+      }
+    }
   },
   'perf-output': {
     'args': [
@@ -269,24 +196,10 @@
       'shards': 8
     }
   },
-  'timeout-2h': {
-    'swarming': {
-      'hard_timeout': 7200,
-      'io_timeout': 7200
-    }
-  },
   'timeout-3h': {
     'swarming': {
       'hard_timeout': 10800,
       'io_timeout': 10800
-    }
-  },
-  'walleye': {
-    'swarming': {
-      'dimensions': {
-        'device_type': 'walleye',
-        'os': 'Android'
-      }
     }
   },
   'webrtc-xctest': {
@@ -321,20 +234,11 @@
       }
     }
   },
-  'xcode_15_main': {
-    'args': ['--xcode-build-version', '15f31d'],
+  'xcode_26_main': {
+    'args': ['--xcode-build-version', '17f42'],
     'swarming': {
       'named_caches': [{
-        'name': 'xcode_ios_15f31d',
-        'path': 'Xcode.app'
-      }]
-    }
-  },
-  'xcode_16_main': {
-    'args': ['--xcode-build-version', '16a5230g'],
-    'swarming': {
-      'named_caches': [{
-        'name': 'xcode_ios_16a5230g',
+        'name': 'xcode_ios_17f42',
         'path': 'Xcode.app'
       }]
     }

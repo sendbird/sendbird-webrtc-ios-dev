@@ -11,15 +11,18 @@
 #ifndef P2P_BASE_TURN_PORT_H_
 #define P2P_BASE_TURN_PORT_H_
 
-#include <stdio.h>
-
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/base/macros.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/memory/memory.h"
 #include "absl/strings/string_view.h"
 #include "api/async_dns_resolver.h"
@@ -27,6 +30,7 @@
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/transport/stun.h"
 #include "p2p/base/connection.h"
+#include "p2p/base/p2p_constants.h"
 #include "p2p/base/port.h"
 #include "p2p/base/port_allocator.h"
 #include "p2p/base/port_interface.h"
@@ -36,6 +40,7 @@
 #include "rtc_base/dscp.h"
 #include "rtc_base/ip_address.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/net_helper.h"
 #include "rtc_base/network/received_packet.h"
 #include "rtc_base/network/sent_packet.h"
 #include "rtc_base/socket.h"
@@ -45,8 +50,6 @@
 namespace webrtc {
 
 class TurnCustomizer;
-
-const int kMaxTurnUsernameLength = 509;  // RFC 8489 section 14.3
 
 extern const int STUN_ATTR_TURN_LOGGING_ID;
 extern const char TURN_PORT_TYPE[];
@@ -82,28 +85,37 @@ class TurnPort : public Port {
   }
 
   // Create a TURN port using the shared UDP socket, `socket`.
-  static std::unique_ptr<TurnPort> Create(const CreateRelayPortArgs& args,
+  static std::unique_ptr<TurnPort> Create(CreateRelayPortArgs args,
                                           AsyncPacketSocket* socket) {
     if (!Validate(args)) {
       return nullptr;
     }
     // Using `new` to access a non-public constructor.
-    return absl::WrapUnique(
-        new TurnPort({.env = args.env,
-                      .network_thread = args.network_thread,
-                      .socket_factory = args.socket_factory,
-                      .network = args.network,
-                      .ice_username_fragment = args.username,
-                      .ice_password = args.password},
-                     socket, *args.server_address, args.config->credentials,
-                     args.relative_priority, args.config->tls_alpn_protocols,
-                     args.config->tls_elliptic_curves, args.turn_customizer,
-                     args.config->tls_cert_verifier));
+    return absl::WrapUnique(new TurnPort(
+        {.env = args.env,
+         .network_thread = args.network_thread,
+         .socket_factory = args.socket_factory,
+         .network = args.network,
+         .ice_username_fragment = args.username,
+         .ice_password = args.password,
+         .content_name = args.content_name,
+         .component = args.component,
+         .generation = args.generation,
+         .send_retransmit_count_attribute =
+             args.send_retransmit_count_attribute,
+         .lna_permission_factory = args.lna_permission_factory,
+         .ice_tiebreaker = args.ice_tiebreaker,
+         .callbacks = std::move(args.callbacks)},
+        socket, *args.server_address, args.config->credentials,
+        args.relative_priority, args.config->tls_alpn_protocols,
+        args.config->tls_elliptic_curves, args.turn_customizer,
+        args.config->tls_cert_verifier, args.config->tls_cert_policy,
+        args.config->turn_logging_id));
   }
 
   // Create a TURN port that will use a new socket, bound to `network` and
   // using a port in the range between `min_port` and `max_port`.
-  static std::unique_ptr<TurnPort> Create(const CreateRelayPortArgs& args,
+  static std::unique_ptr<TurnPort> Create(CreateRelayPortArgs args,
                                           int min_port,
                                           int max_port) {
     if (!Validate(args)) {
@@ -116,11 +128,20 @@ class TurnPort : public Port {
          .socket_factory = args.socket_factory,
          .network = args.network,
          .ice_username_fragment = args.username,
-         .ice_password = args.password},
+         .ice_password = args.password,
+         .content_name = args.content_name,
+         .component = args.component,
+         .generation = args.generation,
+         .send_retransmit_count_attribute =
+             args.send_retransmit_count_attribute,
+         .lna_permission_factory = args.lna_permission_factory,
+         .ice_tiebreaker = args.ice_tiebreaker,
+         .callbacks = std::move(args.callbacks)},
         min_port, max_port, *args.server_address, args.config->credentials,
         args.relative_priority, args.config->tls_alpn_protocols,
         args.config->tls_elliptic_curves, args.turn_customizer,
-        args.config->tls_cert_verifier));
+        args.config->tls_cert_verifier, args.config->tls_cert_policy,
+        args.config->turn_logging_id));
   }
 
   ~TurnPort() override;
@@ -140,10 +161,8 @@ class TurnPort : public Port {
   virtual TlsCertPolicy GetTlsCertPolicy() const;
   virtual void SetTlsCertPolicy(TlsCertPolicy tls_cert_policy);
 
-  void SetTurnLoggingId(absl::string_view turn_logging_id);
-
-  virtual std::vector<std::string> GetTlsAlpnProtocols() const;
-  virtual std::vector<std::string> GetTlsEllipticCurves() const;
+  virtual const std::vector<std::string>& GetTlsAlpnProtocols() const;
+  virtual const std::vector<std::string>& GetTlsEllipticCurves() const;
 
   // Release a TURN allocation by sending a refresh with lifetime 0.
   // Sets state to STATE_RECEIVEONLY.
@@ -152,12 +171,23 @@ class TurnPort : public Port {
   void PrepareAddress() override;
   Connection* CreateConnection(const Candidate& c,
                                PortInterface::CandidateOrigin origin) override;
+  int SendTo(std::span<const uint8_t> data,
+             const SocketAddress& addr,
+             const AsyncSocketPacketOptions& options,
+             bool payload) override;
+
+  ABSL_DEPRECATE_AND_INLINE()
   int SendTo(const void* data,
              size_t size,
              const SocketAddress& addr,
              const AsyncSocketPacketOptions& options,
-             bool payload) override;
+             bool payload) override {
+    return SendTo(std::span(reinterpret_cast<const uint8_t*>(data), size), addr,
+                  options, payload);
+  }
+
   int SetOption(Socket::Option opt, int value) override;
+
   int GetOption(Socket::Option opt, int* value) override;
   int GetError() override;
 
@@ -202,37 +232,33 @@ class TurnPort : public Port {
 
   void CloseForTest() { Close(); }
 
-  // TODO(solenberg): Tests should be refactored to not peek at internal state.
-  class CallbacksForTest {
-   public:
-    virtual ~CallbacksForTest() {}
-    virtual void OnTurnCreatePermissionResult(int code) = 0;
-    virtual void OnTurnRefreshResult(int code) = 0;
-    virtual void OnTurnPortClosed() = 0;
-  };
-  void SetCallbacksForTest(CallbacksForTest* callbacks);
-
  protected:
-  TurnPort(const PortParametersRef& args,
-           AsyncPacketSocket* socket,
-           const ProtocolAddress& server_address,
-           const RelayCredentials& credentials,
-           int server_priority,
-           const std::vector<std::string>& tls_alpn_protocols,
-           const std::vector<std::string>& tls_elliptic_curves,
-           TurnCustomizer* customizer,
-           SSLCertificateVerifier* tls_cert_verifier = nullptr);
+  TurnPort(
+      PortParametersRef args,
+      AsyncPacketSocket* socket,
+      const ProtocolAddress& server_address,
+      const RelayCredentials& credentials,
+      int server_priority,
+      const std::vector<std::string>& tls_alpn_protocols,
+      const std::vector<std::string>& tls_elliptic_curves,
+      TurnCustomizer* customizer,
+      SSLCertificateVerifier* tls_cert_verifier = nullptr,
+      TlsCertPolicy tls_cert_policy = TlsCertPolicy::TLS_CERT_POLICY_SECURE,
+      absl::string_view turn_logging_id = "");
 
-  TurnPort(const PortParametersRef& args,
-           uint16_t min_port,
-           uint16_t max_port,
-           const ProtocolAddress& server_address,
-           const RelayCredentials& credentials,
-           int server_priority,
-           const std::vector<std::string>& tls_alpn_protocols,
-           const std::vector<std::string>& tls_elliptic_curves,
-           TurnCustomizer* customizer,
-           SSLCertificateVerifier* tls_cert_verifier = nullptr);
+  TurnPort(
+      PortParametersRef args,
+      uint16_t min_port,
+      uint16_t max_port,
+      const ProtocolAddress& server_address,
+      const RelayCredentials& credentials,
+      int server_priority,
+      const std::vector<std::string>& tls_alpn_protocols,
+      const std::vector<std::string>& tls_elliptic_curves,
+      TurnCustomizer* customizer,
+      SSLCertificateVerifier* tls_cert_verifier = nullptr,
+      TlsCertPolicy tls_cert_policy = TlsCertPolicy::TLS_CERT_POLICY_SECURE,
+      absl::string_view turn_logging_id = "");
 
   // NOTE: This method needs to be accessible for StunPort
   // return true if entry was created (i.e channel_number consumed).
@@ -260,9 +286,15 @@ class TurnPort : public Port {
   bool SetAlternateServer(const SocketAddress& address);
   void ResolveTurnAddress(const SocketAddress& address);
   void OnResolveResult(const AsyncDnsResolverResult& result);
+  // Requests Local Network Access permission for connecting to the current
+  // server address, if needed. Runs `on_granted` if the permission is granted
+  // or not needed, and fails the allocation otherwise.
+  void MaybeRequestLocalNetworkAccessPermissionForServer(
+      absl::AnyInvocable<void() &&> on_granted);
+  void OnLocalNetworkAccessPermissionGranted();
 
   void AddRequestAuthInfo(StunMessage* msg);
-  void OnSendStunPacket(const void* data, size_t size, StunRequest* request);
+  void OnSendStunPacket(std::span<const uint8_t> data, StunRequest* request);
   // Stun address from allocate success response.
   // Currently used only for testing.
   void OnStunAddress(const SocketAddress& address);
@@ -271,23 +303,13 @@ class TurnPort : public Port {
   void OnAllocateError(int error_code, absl::string_view reason);
   void OnAllocateRequestTimeout();
 
-  void HandleDataIndication(const char* data,
-                            size_t size,
-                            int64_t packet_time_us);
-  void HandleChannelData(uint16_t channel_id,
-                         const char* data,
-                         size_t size,
-                         int64_t packet_time_us);
-  void DispatchPacket(const char* data,
-                      size_t size,
-                      const SocketAddress& remote_addr,
-                      ProtocolType proto,
-                      int64_t packet_time_us);
+  void HandleDataIndication(const ReceivedIpPacket& packet);
+  void HandleChannelData(uint16_t channel_id, const ReceivedIpPacket& packet);
+  void DispatchPacket(const ReceivedIpPacket& packet, ProtocolType proto);
 
   bool ScheduleRefresh(uint32_t lifetime);
   void SendRequest(StunRequest* request, int delay);
-  int Send(const void* data,
-           size_t size,
+  int Send(std::span<const uint8_t> data,
            const AsyncSocketPacketOptions& options);
   void UpdateHash();
   bool UpdateNonce(StunMessage* response);
@@ -304,8 +326,7 @@ class TurnPort : public Port {
   void MaybeAddTurnLoggingId(StunMessage* message);
 
   void TurnCustomizerMaybeModifyOutgoingStunMessage(StunMessage* message);
-  bool TurnCustomizerAllowChannelData(const void* data,
-                                      size_t size,
+  bool TurnCustomizerAllowChannelData(std::span<const uint8_t> data,
                                       bool payload);
 
   ProtocolAddress server_address_;
@@ -313,16 +334,17 @@ class TurnPort : public Port {
   // A copy needs to be stored as server_address_ will resolve and clear its
   // hostname field.
   std::string ReconstructServerUrl();
-  std::string server_url_;
+  const std::string server_url_;
 
   TlsCertPolicy tls_cert_policy_ = TlsCertPolicy::TLS_CERT_POLICY_SECURE;
-  std::vector<std::string> tls_alpn_protocols_;
-  std::vector<std::string> tls_elliptic_curves_;
-  SSLCertificateVerifier* tls_cert_verifier_;
+  const std::vector<std::string> tls_alpn_protocols_;
+  const std::vector<std::string> tls_elliptic_curves_;
+  SSLCertificateVerifier* const tls_cert_verifier_;
   RelayCredentials credentials_;
   AttemptedServerSet attempted_server_addresses_;
 
   AsyncPacketSocket* socket_;
+  std::unique_ptr<AsyncPacketSocket> owned_socket_;
   SocketOptionsMap socket_options_;
   std::unique_ptr<AsyncDnsResolverInterface> resolver_;
   int error_;
@@ -339,26 +361,21 @@ class TurnPort : public Port {
   PortState state_;
   // By default the value will be set to 0. This value will be used in
   // calculating the candidate priority.
-  int server_priority_;
+  const int server_priority_;
 
   // The number of retries made due to allocate mismatch error.
   size_t allocate_mismatch_retries_;
 
   // Optional TurnCustomizer that can modify outgoing messages. Once set, this
   // must outlive the TurnPort's lifetime.
-  TurnCustomizer* turn_customizer_ = nullptr;
+  TurnCustomizer* const turn_customizer_;
 
   // Optional TurnLoggingId.
   // An identifier set by application that is added to TURN_ALLOCATE_REQUEST
   // and can be used to match client/backend logs.
-  // TODO(jonaso): This should really be initialized in constructor,
-  // but that is currently so terrible. Fix once constructor is changed
-  // to be more easy to work with.
-  std::string turn_logging_id_;
+  const std::string turn_logging_id_;
 
   ScopedTaskSafety task_safety_;
-
-  CallbacksForTest* callbacks_for_test_ = nullptr;
 
   friend class TurnEntry;
   friend class TurnAllocateRequest;
@@ -369,12 +386,5 @@ class TurnPort : public Port {
 
 }  // namespace webrtc
 
-// Re-export symbols from the webrtc namespace for backwards compatibility.
-// TODO(bugs.webrtc.org/4222596): Remove once all references are updated.
-#ifdef WEBRTC_ALLOW_DEPRECATED_NAMESPACES
-namespace cricket {
-using ::webrtc::TurnPort;
-}  // namespace cricket
-#endif  // WEBRTC_ALLOW_DEPRECATED_NAMESPACES
 
 #endif  // P2P_BASE_TURN_PORT_H_

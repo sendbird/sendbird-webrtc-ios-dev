@@ -34,7 +34,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /* Initialize object with provided dependencies and with media support. */
 - (instancetype)initWithMediaAndDependencies:
-    (webrtc::PeerConnectionFactoryDependencies)dependencies;
+    (webrtc::PeerConnectionFactoryDependencies &)dependencies;
 
 /* Initialize object with injectable native audio/video encoder/decoder
  * factories */
@@ -78,9 +78,10 @@ NS_ASSUME_NONNULL_BEGIN
                      networkControllerFactory;
 
 - (instancetype)
-    initWithEncoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
-            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)decoderFactory
-            audioSink:(nullable RTC_OBJC_TYPE(RTCAudioSink) *)audioSink;
+    initWithEncoderFactory:
+        (nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
+            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)
+                               decoderFactory;
 
 /** Initialize an RTCPeerConnection with a configuration, constraints, and
  *  dependencies.

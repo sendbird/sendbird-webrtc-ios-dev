@@ -33,27 +33,6 @@ if (!build_with_chromium) {
       ]
     }
   }
-
-  if (rtc_include_tests) {
-    group("video_analyzer_unittests") {
-      testonly = true
-
-      deps = [
-        ":analyzing_video_sink_test",
-        ":analyzing_video_sinks_helper_test",
-        ":default_video_quality_analyzer_frames_comparator_test",
-        ":default_video_quality_analyzer_metric_names_test",
-        ":default_video_quality_analyzer_stream_state_test",
-        ":default_video_quality_analyzer_test",
-        ":multi_reader_queue_test",
-        ":names_collection_test",
-        ":simulcast_dummy_buffer_helper_test",
-        ":single_process_encoded_image_data_injector_unittest",
-        ":video_dumping_test",
-        ":video_frame_tracking_id_injector_unittest",
-      ]
-    }
-  }
 }
 
 rtc_library("video_dumping") {
@@ -66,6 +45,7 @@ rtc_library("video_dumping") {
     "../../../..:video_frame_writer",
     "../../../../../api/test/video:video_frame_writer",
     "../../../../../api/video:video_frame",
+    "../../../../../rtc_base:checks",
     "../../../../../rtc_base:logging",
     "../../../../../system_wrappers",
     "//third_party/abseil-cpp/absl/strings:string_view",
@@ -90,6 +70,7 @@ rtc_library("single_process_encoded_image_data_injector") {
     ":encoded_image_data_injector_api",
     "../../../../../api/video:encoded_image",
     "../../../../../rtc_base:checks",
+    "../../../../../rtc_base:macromagic",
     "../../../../../rtc_base/synchronization:mutex",
     "//third_party/abseil-cpp/absl/memory",
   ]
@@ -116,7 +97,10 @@ rtc_library("simulcast_dummy_buffer_helper") {
     "simulcast_dummy_buffer_helper.cc",
     "simulcast_dummy_buffer_helper.h",
   ]
-  deps = [ "../../../../../api/video:video_frame" ]
+  deps = [
+    "../../../../../api:scoped_refptr",
+    "../../../../../api/video:video_frame",
+  ]
 }
 
 rtc_library("quality_analyzing_video_decoder") {
@@ -128,13 +112,16 @@ rtc_library("quality_analyzing_video_decoder") {
   deps = [
     ":encoded_image_data_injector_api",
     ":simulcast_dummy_buffer_helper",
+    "../../../../../api:scoped_refptr",
     "../../../../../api:video_quality_analyzer_api",
     "../../../../../api/environment",
     "../../../../../api/video:encoded_image",
     "../../../../../api/video:video_frame",
     "../../../../../api/video_codecs:video_codecs_api",
     "../../../../../modules/video_coding:video_codec_interface",
+    "../../../../../rtc_base:checks",
     "../../../../../rtc_base:logging",
+    "../../../../../rtc_base:macromagic",
     "../../../../../rtc_base/synchronization:mutex",
     "//third_party/abseil-cpp/absl/strings:string_view",
   ]
@@ -148,14 +135,23 @@ rtc_library("quality_analyzing_video_encoder") {
   ]
   deps = [
     ":encoded_image_data_injector_api",
+    "../../../../../api:fec_controller_api",
     "../../../../../api:video_quality_analyzer_api",
     "../../../../../api/environment",
     "../../../../../api/test/pclf:media_configuration",
+    "../../../../../api/video:encoded_image",
+    "../../../../../api/video:resolution",
+    "../../../../../api/video:video_bitrate_allocation",
+    "../../../../../api/video:video_codec_constants",
     "../../../../../api/video:video_frame",
+    "../../../../../api/video:video_frame_type",
     "../../../../../api/video_codecs:video_codecs_api",
     "../../../../../modules/video_coding:video_codec_interface",
     "../../../../../modules/video_coding/svc:scalability_mode_util",
+    "../../../../../rtc_base:checks",
     "../../../../../rtc_base:logging",
+    "../../../../../rtc_base:macromagic",
+    "../../../../../rtc_base:safe_conversions",
     "../../../../../rtc_base/synchronization:mutex",
     "//third_party/abseil-cpp/absl/strings:string_view",
   ]
@@ -184,25 +180,22 @@ rtc_library("example_video_quality_analyzer") {
   ]
 
   deps = [
-    "../../../../../api:array_view",
     "../../../../../api:video_quality_analyzer_api",
     "../../../../../api/video:encoded_image",
     "../../../../../api/video:video_frame",
+    "../../../../../api/video_codecs:video_codecs_api",
+    "../../../../../rtc_base:checks",
     "../../../../../rtc_base:logging",
+    "../../../../../rtc_base:macromagic",
     "../../../../../rtc_base/synchronization:mutex",
+    "//third_party/abseil-cpp/absl/strings:string_view",
   ]
 }
 
 # This target contains implementation details of DefaultVideoQualityAnalyzer,
 # so headers exported by it shouldn't be used in other places.
 rtc_library("default_video_quality_analyzer_internal") {
-  visibility = [
-    ":default_video_quality_analyzer",
-    ":default_video_quality_analyzer_frames_comparator_test",
-    ":default_video_quality_analyzer_stream_state_test",
-    ":names_collection_test",
-    ":video_analyzer",
-  ]
+  visibility = [ ":*" ]
 
   testonly = true
   sources = [
@@ -224,7 +217,6 @@ rtc_library("default_video_quality_analyzer_internal") {
     ":default_video_quality_analyzer_shared",
     ":multi_reader_queue",
     "../..:metric_metadata_keys",
-    "../../../../../api:array_view",
     "../../../../../api:scoped_refptr",
     "../../../../../api/numerics",
     "../../../../../api/units:data_size",
@@ -234,6 +226,7 @@ rtc_library("default_video_quality_analyzer_internal") {
     "../../../../../api/video:video_frame_type",
     "../../../../../common_video",
     "../../../../../rtc_base:checks",
+    "../../../../../rtc_base:macromagic",
     "../../../../../rtc_base:platform_thread",
     "../../../../../rtc_base:rtc_base_tests_utils",
     "../../../../../rtc_base:rtc_event",
@@ -278,7 +271,6 @@ if (!build_with_chromium) {
       "../../../../../rtc_base:logging",
       "../../../../../rtc_base:macromagic",
       "../../../../../rtc_base/synchronization:mutex",
-      "../../../../../rtc_base/synchronization:mutex",
       "../../../../../system_wrappers",
       "//third_party/abseil-cpp/absl/flags:flag",
       "//third_party/abseil-cpp/absl/strings:string_view",
@@ -297,8 +289,9 @@ if (!build_with_chromium) {
       ":default_video_quality_analyzer_shared",
       "../..:metric_metadata_keys",
       "../../../..:test_flags",
-      "../../../../../api:array_view",
+      "../../../../../api:rtc_stats_api",
       "../../../../../api:rtp_packet_info",
+      "../../../../../api:scoped_refptr",
       "../../../../../api:video_quality_analyzer_api",
       "../../../../../api/numerics",
       "../../../../../api/test/metrics:metric",
@@ -374,10 +367,12 @@ if (!build_with_chromium) {
       "../../../..:test_video_capturer",
       "../../../..:video_frame_writer",
       "../../../..:video_test_common",
-      "../../../../../api:array_view",
+      "../../../../../api:rtc_stats_api",
+      "../../../../../api:scoped_refptr",
       "../../../../../api:stats_observer_interface",
       "../../../../../api:video_quality_analyzer_api",
       "../../../../../api/test/pclf:media_configuration",
+      "../../../../../api/test/video:video_frame_writer",
       "../../../../../api/video:video_frame",
       "../../../../../api/video_codecs:video_codecs_api",
       "../../../../../rtc_base:checks",
@@ -404,26 +399,27 @@ rtc_library("default_video_quality_analyzer_shared") {
     "../../../../../api/units:timestamp",
     "../../../../../rtc_base:checks",
     "../../../../../rtc_base:stringutils",
+    "//third_party/abseil-cpp/absl/strings:string_view",
   ]
 }
 
 if (rtc_include_tests) {
-  rtc_library("simulcast_dummy_buffer_helper_test") {
-    testonly = true
+  rtc_cc_test("simulcast_dummy_buffer_helper_test") {
     sources = [ "simulcast_dummy_buffer_helper_test.cc" ]
     deps = [
       ":simulcast_dummy_buffer_helper",
       "../../../..:test_support",
+      "../../../../../api:scoped_refptr",
       "../../../../../api/video:video_frame",
       "../../../../../rtc_base:random",
     ]
   }
 
-  rtc_library("analyzing_video_sink_test") {
-    testonly = true
+  rtc_cc_test("analyzing_video_sink_test") {
     sources = [ "analyzing_video_sink_test.cc" ]
     deps = [
       ":analyzing_video_sink",
+      ":analyzing_video_sinks_helper",
       ":example_video_quality_analyzer",
       "../../../..:fileutils",
       "../../../..:test_support",
@@ -443,32 +439,37 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("analyzing_video_sinks_helper_test") {
-    testonly = true
+  rtc_cc_test("analyzing_video_sinks_helper_test") {
     sources = [ "analyzing_video_sinks_helper_test.cc" ]
     deps = [
       ":analyzing_video_sinks_helper",
       "../../../..:test_support",
       "../../../../../api/test/pclf:media_configuration",
+      "../../../../../api/test/video:video_frame_writer",
+      "../../../../../api/video:video_frame",
     ]
   }
 
-  rtc_library("default_video_quality_analyzer_frames_comparator_test") {
-    testonly = true
+  rtc_cc_test("default_video_quality_analyzer_frames_comparator_test") {
     sources = [ "default_video_quality_analyzer_frames_comparator_test.cc" ]
     deps = [
       ":default_video_quality_analyzer_internal",
       ":default_video_quality_analyzer_shared",
       "../../../..:test_support",
       "../../../../../api:create_frame_generator",
+      "../../../../../api:frame_generator_api",
+      "../../../../../api/numerics",
+      "../../../../../api/units:data_size",
+      "../../../../../api/units:time_delta",
       "../../../../../api/units:timestamp",
+      "../../../../../api/video:video_frame",
+      "../../../../../api/video:video_frame_type",
       "../../../../../rtc_base:stringutils",
       "../../../../../system_wrappers",
     ]
   }
 
-  rtc_library("names_collection_test") {
-    testonly = true
+  rtc_cc_test("names_collection_test") {
     sources = [ "names_collection_test.cc" ]
     deps = [
       ":default_video_quality_analyzer_internal",
@@ -476,8 +477,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("multi_reader_queue_test") {
-    testonly = true
+  rtc_cc_test("multi_reader_queue_test") {
     sources = [ "multi_reader_queue_test.cc" ]
     deps = [
       ":multi_reader_queue",
@@ -485,8 +485,7 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("default_video_quality_analyzer_stream_state_test") {
-    testonly = true
+  rtc_cc_test("default_video_quality_analyzer_stream_state_test") {
     sources = [ "default_video_quality_analyzer_stream_state_test.cc" ]
     deps = [
       ":default_video_quality_analyzer_internal",
@@ -497,16 +496,19 @@ if (rtc_include_tests) {
   }
 
   if (!build_with_chromium) {
-    rtc_library("default_video_quality_analyzer_test") {
-      testonly = true
+    rtc_cc_test("default_video_quality_analyzer_test") {
       sources = [ "default_video_quality_analyzer_test.cc" ]
       deps = [
         ":default_video_quality_analyzer",
         ":default_video_quality_analyzer_shared",
         "../../../..:test_support",
         "../../../../../api:create_frame_generator",
+        "../../../../../api:frame_generator_api",
         "../../../../../api:rtp_packet_info",
+        "../../../../../api:scoped_refptr",
         "../../../../../api:time_controller",
+        "../../../../../api:video_quality_analyzer_api",
+        "../../../../../api/numerics",
         "../../../../../api/test/metrics:global_metrics_logger_and_exporter",
         "../../../../../api/units:time_delta",
         "../../../../../api/units:timestamp",
@@ -514,14 +516,15 @@ if (rtc_include_tests) {
         "../../../../../api/video:video_frame",
         "../../../../../common_video",
         "../../../../../rtc_base:stringutils",
+        "../../../../../rtc_base:threading",
         "../../../../../rtc_tools:video_quality_analysis",
         "../../../../../system_wrappers",
         "../../../../time_controller",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
     }
 
-    rtc_library("default_video_quality_analyzer_metric_names_test") {
-      testonly = true
+    rtc_cc_test("default_video_quality_analyzer_metric_names_test") {
       sources = [ "default_video_quality_analyzer_metric_names_test.cc" ]
       deps = [
         ":default_video_quality_analyzer",
@@ -540,6 +543,7 @@ if (rtc_include_tests) {
         "../../../../../api/video:encoded_image",
         "../../../../../api/video:video_frame",
         "../../../../../common_video",
+        "../../../../../rtc_base:threading",
         "../../../../../rtc_tools:video_quality_analysis",
         "../../../../../system_wrappers",
         "//third_party/abseil-cpp/absl/flags:flag",
@@ -548,8 +552,7 @@ if (rtc_include_tests) {
     }
   }
 
-  rtc_library("video_dumping_test") {
-    testonly = true
+  rtc_cc_test("video_dumping_test") {
     sources = [ "video_dumping_test.cc" ]
     deps = [
       ":video_dumping",
@@ -558,28 +561,32 @@ if (rtc_include_tests) {
       "../../../..:video_frame_writer",
       "../../../..:video_test_support",
       "../../../../../api:scoped_refptr",
+      "../../../../../api/test/video:video_frame_writer",
       "../../../../../api/video:video_frame",
       "../../../../../rtc_base:random",
     ]
   }
 
-  rtc_library("single_process_encoded_image_data_injector_unittest") {
-    testonly = true
+  rtc_cc_test("single_process_encoded_image_data_injector_unittest") {
     sources = [ "single_process_encoded_image_data_injector_unittest.cc" ]
     deps = [
+      ":encoded_image_data_injector_api",
       ":single_process_encoded_image_data_injector",
       "../../../..:test_support",
+      "../../../../../api:scoped_refptr",
       "../../../../../api/video:encoded_image",
       "../../../../../rtc_base:buffer",
+      "../../../../../rtc_base:checks",
     ]
   }
 
-  rtc_library("video_frame_tracking_id_injector_unittest") {
-    testonly = true
+  rtc_cc_test("video_frame_tracking_id_injector_unittest") {
     sources = [ "video_frame_tracking_id_injector_unittest.cc" ]
     deps = [
+      ":encoded_image_data_injector_api",
       ":video_frame_tracking_id_injector",
       "../../../..:test_support",
+      "../../../../../api:scoped_refptr",
       "../../../../../api/video:encoded_image",
       "../../../../../rtc_base:buffer",
     ]

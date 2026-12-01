@@ -10,21 +10,23 @@
 
 #import "RTCTracing.h"
 
+#include "api/environment/environment.h"
+#include "api/environment/environment_factory.h"
 #include "rtc_base/event_tracer.h"
 
 void RTCSetupInternalTracer(void) {
-  // webrtc::tracing::SetupInternalTracer();
+  webrtc::Environment env = webrtc::CreateEnvironment();
+  webrtc::tracing::SetupInternalTracer(env);
 }
 
 BOOL RTCStartInternalCapture(NSString *filePath) {
-  // return webrtc::tracing::StartInternalCapture(filePath.UTF8String);
-  return true;
+  return webrtc::tracing::StartInternalCapture(filePath.UTF8String);
 }
 
 void RTCStopInternalCapture(void) {
-  // webrtc::tracing::StopInternalCapture();
+  webrtc::tracing::StopInternalCapture();
 }
 
 void RTCShutdownInternalTracer(void) {
-  // webrtc::tracing::ShutdownInternalTracer();
+  webrtc::tracing::ShutdownInternalTracer();
 }

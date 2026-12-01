@@ -13,7 +13,12 @@
 
 #include <jni.h>
 
+#include <memory>
+
+#include "api/environment/environment.h"
 #include "api/peer_connection_interface.h"
+#include "api/scoped_refptr.h"
+#include "rtc_base/socket_factory.h"
 #include "rtc_base/thread.h"
 
 namespace webrtc {
@@ -26,7 +31,8 @@ jobject NativeToJavaPeerConnectionFactory(
     std::unique_ptr<SocketFactory> socket_factory,
     std::unique_ptr<Thread> network_thread,
     std::unique_ptr<Thread> worker_thread,
-    std::unique_ptr<Thread> signaling_thread);
+    std::unique_ptr<Thread> signaling_thread,
+    const Environment& env);
 
 }  // namespace jni
 }  // namespace webrtc

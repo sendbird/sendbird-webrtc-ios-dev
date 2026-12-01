@@ -10,59 +10,92 @@
 
 #include "pc/audio_rtp_receiver.h"
 
-#include <stddef.h>
-
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "api/crypto/frame_decryptor_interface.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/strings/string_view.h"
 #include "api/dtls_transport_interface.h"
-#include "api/frame_transformer_interface.h"
 #include "api/make_ref_counted.h"
 #include "api/media_stream_interface.h"
+#include "api/rtc_error.h"
 #include "api/rtp_parameters.h"
-#include "api/rtp_receiver_interface.h"
 #include "api/scoped_refptr.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
-#include "api/transport/rtp/rtp_source.h"
 #include "media/base/media_channel.h"
 #include "pc/audio_track.h"
 #include "pc/media_stream_track_proxy.h"
 #include "pc/remote_audio_source.h"
+#include "pc/rtp_receiver.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/thread.h"
+#include "system_wrappers/include/clock.h"
 
 namespace webrtc {
 
 AudioRtpReceiver::AudioRtpReceiver(
     Thread* worker_thread,
-    std::string receiver_id,
+    absl::string_view receiver_id,
     std::vector<std::string> stream_ids,
-    bool is_unified_plan,
-    VoiceMediaReceiveChannelInterface* voice_channel /*= nullptr*/)
+    absl::AnyInvocable<RTCError()> enable_sframe_at_owner,
+    VoiceMediaReceiveChannelInterface* voice_channel,
+    Clock* clock)
     : AudioRtpReceiver(worker_thread,
                        receiver_id,
                        CreateStreamsFromIds(std::move(stream_ids)),
-                       is_unified_plan,
-                       voice_channel) {}
+                       std::move(enable_sframe_at_owner),
+                       voice_channel,
+                       RemoteAudioSource::OnAudioChannelGoneAction::kSurvive,
+                       clock) {}
 
 AudioRtpReceiver::AudioRtpReceiver(
     Thread* worker_thread,
-    const std::string& receiver_id,
+    absl::string_view receiver_id,
     const std::vector<scoped_refptr<MediaStreamInterface>>& streams,
     bool is_unified_plan,
-    VoiceMediaReceiveChannelInterface* voice_channel /*= nullptr*/)
-    : worker_thread_(worker_thread),
+    VoiceMediaReceiveChannelInterface* media_channel,
+    Clock* clock)
+    : AudioRtpReceiver(worker_thread,
+                       receiver_id,
+                       streams,
+                       nullptr,
+                       media_channel,
+                       RemoteAudioSource::OnAudioChannelGoneAction::kEnd,
+                       clock) {
+  RTC_DCHECK(!is_unified_plan);
+}
+
+AudioRtpReceiver::AudioRtpReceiver(
+    Thread* worker_thread,
+    absl::string_view receiver_id,
+    const std::vector<scoped_refptr<MediaStreamInterface>>& streams,
+    VoiceMediaReceiveChannelInterface* media_channel,
+    Clock* clock)
+    : AudioRtpReceiver(worker_thread,
+                       receiver_id,
+                       streams,
+                       nullptr,
+                       media_channel,
+                       RemoteAudioSource::OnAudioChannelGoneAction::kSurvive,
+                       clock) {}
+
+AudioRtpReceiver::AudioRtpReceiver(
+    Thread* worker_thread,
+    absl::string_view receiver_id,
+    const std::vector<scoped_refptr<MediaStreamInterface>>& streams,
+    absl::AnyInvocable<RTCError()> enable_sframe_at_owner,
+    VoiceMediaReceiveChannelInterface* voice_channel,
+    RemoteAudioSource::OnAudioChannelGoneAction source_gone_action,
+    Clock* clock)
+    : RtpReceiverBase(worker_thread, std::move(enable_sframe_at_owner), clock),
       id_(receiver_id),
-      source_(make_ref_counted<RemoteAudioSource>(
-          worker_thread,
-          is_unified_plan
-              ? RemoteAudioSource::OnAudioChannelGoneAction::kSurvive
-              : RemoteAudioSource::OnAudioChannelGoneAction::kEnd)),
+      source_(make_ref_counted<RemoteAudioSource>(worker_thread,
+                                                  source_gone_action)),
       track_(AudioTrackProxyWithInternal<AudioTrack>::Create(
           Thread::Current(),
           AudioTrack::Create(receiver_id, source_))),
@@ -91,10 +124,11 @@ void AudioRtpReceiver::OnChanged() {
   if (cached_track_enabled_ == enabled)
     return;
   cached_track_enabled_ = enabled;
-  worker_thread_->PostTask(SafeTask(worker_thread_safety_, [this, enabled]() {
-    RTC_DCHECK_RUN_ON(worker_thread_);
-    Reconfigure(enabled);
-  }));
+  worker_thread_->PostTask(SafeTask(worker_thread_safety_,
+                                    [this, enabled, volume = cached_volume_]() {
+                                      RTC_DCHECK_RUN_ON(worker_thread_);
+                                      Reconfigure(enabled, volume);
+                                    }));
 }
 
 void AudioRtpReceiver::SetOutputVolume_w(double volume) {
@@ -115,17 +149,20 @@ void AudioRtpReceiver::OnSetVolume(double volume) {
   RTC_DCHECK_LE(volume, 10);
 
   bool track_enabled = track_->internal()->enabled();
-  worker_thread_->BlockingCall([&]() {
+  // Update the cached_volume_ even when stopped, to allow clients to set
+  // the volume before starting/restarting, eg see crbug.com/1272566.
+  cached_volume_ = volume;
+  // When the track is disabled, the volume of the source, which is the
+  // corresponding WebRtc Voice Engine channel will be 0. So we do not
+  // allow setting the volume to the source when the track is disabled.
+  if (!track_enabled)
+    return;
+
+  // SetVolume() does not return a result, so there's no need to block.
+  worker_thread_->PostTask(SafeTask(worker_thread_safety_, [this, volume]() {
     RTC_DCHECK_RUN_ON(worker_thread_);
-    // Update the cached_volume_ even when stopped, to allow clients to set
-    // the volume before starting/restarting, eg see crbug.com/1272566.
-    cached_volume_ = volume;
-    // When the track is disabled, the volume of the source, which is the
-    // corresponding WebRtc Voice Engine channel will be 0. So we do not
-    // allow setting the volume to the source when the track is disabled.
-    if (track_enabled)
-      SetOutputVolume_w(volume);
-  });
+    SetOutputVolume_w(volume);
+  }));
 }
 
 scoped_refptr<DtlsTransportInterface> AudioRtpReceiver::dtls_transport() const {
@@ -157,43 +194,35 @@ RtpParameters AudioRtpReceiver::GetParameters() const {
              : media_channel_->GetDefaultRtpReceiveParameters();
 }
 
-void AudioRtpReceiver::SetFrameDecryptor(
-    scoped_refptr<FrameDecryptorInterface> frame_decryptor) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
-  frame_decryptor_ = std::move(frame_decryptor);
-  // Special Case: Set the frame decryptor to any value on any existing channel.
-  if (media_channel_ && signaled_ssrc_) {
-    media_channel_->SetFrameDecryptor(*signaled_ssrc_, frame_decryptor_);
-  }
-}
-
-scoped_refptr<FrameDecryptorInterface> AudioRtpReceiver::GetFrameDecryptor()
-    const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
-  return frame_decryptor_;
-}
-
 void AudioRtpReceiver::Stop() {
   RTC_DCHECK_RUN_ON(&signaling_thread_checker_);
   source_->SetState(MediaSourceInterface::kEnded);
   track_->internal()->set_ended();
 }
 
-void AudioRtpReceiver::RestartMediaChannel(std::optional<uint32_t> ssrc) {
+absl::AnyInvocable<void() &&>
+AudioRtpReceiver::GetRestartFunctionForMediaChannel(
+    std::optional<uint32_t> ssrc) {
   RTC_DCHECK_RUN_ON(&signaling_thread_checker_);
+  signaled_ssrc_s_ = ssrc;
   bool enabled = track_->internal()->enabled();
   MediaSourceInterface::SourceState state = source_->state();
-  worker_thread_->BlockingCall([&]() {
-    RTC_DCHECK_RUN_ON(worker_thread_);
-    RestartMediaChannel_w(std::move(ssrc), enabled, state);
-  });
   source_->SetState(MediaSourceInterface::kLive);
+  // Like `enabled`, the volume is a snapshot of the state when the restart
+  // function is created.
+  return [this, ssrc = std::move(ssrc), enabled, state,
+          volume = cached_volume_]() mutable {
+    RTC_DCHECK_RUN_ON(worker_thread_);
+    GetRestartFunctionForMediaChannel_w(std::move(ssrc), enabled, state,
+                                        volume);
+  };
 }
 
-void AudioRtpReceiver::RestartMediaChannel_w(
+void AudioRtpReceiver::GetRestartFunctionForMediaChannel_w(
     std::optional<uint32_t> ssrc,
     bool track_enabled,
-    MediaSourceInterface::SourceState state) {
+    MediaSourceInterface::SourceState state,
+    double volume) {
   RTC_DCHECK_RUN_ON(worker_thread_);
   if (!media_channel_)
     return;  // Can't restart.
@@ -216,25 +245,24 @@ void AudioRtpReceiver::RestartMediaChannel_w(
                                                  delay_.GetMs());
   }
 
-  Reconfigure(track_enabled);
+  Reconfigure(track_enabled, volume);
 }
 
-void AudioRtpReceiver::SetupMediaChannel(uint32_t ssrc) {
+absl::AnyInvocable<void() &&> AudioRtpReceiver::GetSetupForMediaChannel(
+    uint32_t ssrc) {
   RTC_DCHECK_RUN_ON(&signaling_thread_checker_);
-  RestartMediaChannel(ssrc);
+  return GetRestartFunctionForMediaChannel(ssrc);
 }
 
-void AudioRtpReceiver::SetupUnsignaledMediaChannel() {
+absl::AnyInvocable<void() &&>
+AudioRtpReceiver::GetSetupForUnsignaledMediaChannel() {
   RTC_DCHECK_RUN_ON(&signaling_thread_checker_);
-  RestartMediaChannel(std::nullopt);
+  return GetRestartFunctionForMediaChannel(std::nullopt);
 }
 
-std::optional<uint32_t> AudioRtpReceiver::ssrc() const {
+MediaReceiveChannelInterface* AudioRtpReceiver::media_channel() const {
   RTC_DCHECK_RUN_ON(worker_thread_);
-  if (!signaled_ssrc_.has_value() && media_channel_) {
-    return media_channel_->GetUnsignaledSsrc();
-  }
-  return signaled_ssrc_;
+  return media_channel_;
 }
 
 void AudioRtpReceiver::set_stream_ids(std::vector<std::string> stream_ids) {
@@ -282,30 +310,11 @@ void AudioRtpReceiver::SetStreams(
   streams_ = streams;
 }
 
-std::vector<RtpSource> AudioRtpReceiver::GetSources() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
-  auto current_ssrc = ssrc();
-  if (!media_channel_ || !current_ssrc.has_value()) {
-    return {};
-  }
-  return media_channel_->GetSources(current_ssrc.value());
-}
-
-void AudioRtpReceiver::SetFrameTransformer(
-    scoped_refptr<FrameTransformerInterface> frame_transformer) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
-  if (media_channel_) {
-    media_channel_->SetDepacketizerToDecoderFrameTransformer(
-        signaled_ssrc_.value_or(0), frame_transformer);
-  }
-  frame_transformer_ = std::move(frame_transformer);
-}
-
-void AudioRtpReceiver::Reconfigure(bool track_enabled) {
+void AudioRtpReceiver::Reconfigure(bool track_enabled, double volume) {
   RTC_DCHECK_RUN_ON(worker_thread_);
   RTC_DCHECK(media_channel_);
 
-  SetOutputVolume_w(track_enabled ? cached_volume_ : 0);
+  SetOutputVolume_w(track_enabled ? volume : 0);
 
   if (signaled_ssrc_ && frame_decryptor_) {
     // Reattach the frame decryptor if we were reconfigured.
@@ -315,15 +324,6 @@ void AudioRtpReceiver::Reconfigure(bool track_enabled) {
   if (frame_transformer_) {
     media_channel_->SetDepacketizerToDecoderFrameTransformer(
         signaled_ssrc_.value_or(0), frame_transformer_);
-  }
-}
-
-void AudioRtpReceiver::SetObserver(RtpReceiverObserverInterface* observer) {
-  RTC_DCHECK_RUN_ON(&signaling_thread_checker_);
-  observer_ = observer;
-  // Deliver any notifications the observer may have missed by being set late.
-  if (received_first_packet_ && observer_) {
-    observer_->OnFirstPacketReceived(media_type());
   }
 }
 
@@ -348,14 +348,6 @@ void AudioRtpReceiver::SetMediaChannel(
                 : worker_thread_safety_->SetNotAlive();
   media_channel_ =
       static_cast<VoiceMediaReceiveChannelInterface*>(media_channel);
-}
-
-void AudioRtpReceiver::NotifyFirstPacketReceived() {
-  RTC_DCHECK_RUN_ON(&signaling_thread_checker_);
-  if (observer_) {
-    observer_->OnFirstPacketReceived(media_type());
-  }
-  received_first_packet_ = true;
 }
 
 }  // namespace webrtc

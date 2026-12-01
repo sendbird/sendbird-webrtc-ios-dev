@@ -24,22 +24,15 @@ class TurnPortFactory : public RelayPortFactoryInterface {
  public:
   ~TurnPortFactory() override;
 
-  std::unique_ptr<Port> Create(const CreateRelayPortArgs& args,
+  std::unique_ptr<Port> Create(CreateRelayPortArgs&& args,
                                AsyncPacketSocket* udp_socket) override;
 
-  std::unique_ptr<Port> Create(const CreateRelayPortArgs& args,
+  std::unique_ptr<Port> Create(CreateRelayPortArgs&& args,
                                int min_port,
                                int max_port) override;
 };
 
 }  //  namespace webrtc
 
-// Re-export symbols from the webrtc namespace for backwards compatibility.
-// TODO(bugs.webrtc.org/4222596): Remove once all references are updated.
-#ifdef WEBRTC_ALLOW_DEPRECATED_NAMESPACES
-namespace cricket {
-using ::webrtc::TurnPortFactory;
-}  // namespace cricket
-#endif  // WEBRTC_ALLOW_DEPRECATED_NAMESPACES
 
 #endif  // P2P_CLIENT_TURN_PORT_FACTORY_H_

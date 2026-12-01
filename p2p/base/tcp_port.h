@@ -15,13 +15,17 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <span>
+#include <utility>
 
 #include "absl/memory/memory.h"
 #include "absl/strings/string_view.h"
 #include "api/candidate.h"
+#include "api/environment/environment.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/transport/stun.h"
+#include "api/units/time_delta.h"
 #include "p2p/base/connection.h"
 #include "p2p/base/port.h"
 #include "p2p/base/port_interface.h"
@@ -29,11 +33,11 @@
 #include "rtc_base/async_packet_socket.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/containers/flat_map.h"
+#include "rtc_base/net_helper.h"
 #include "rtc_base/network/received_packet.h"
 #include "rtc_base/network/sent_packet.h"
 #include "rtc_base/socket.h"
 #include "rtc_base/socket_address.h"
-#include "rtc_base/third_party/sigslot/sigslot.h"
 #include "rtc_base/weak_ptr.h"
 
 namespace webrtc {
@@ -48,13 +52,13 @@ class TCPConnection;
 // call this TCPPort::OnReadPacket (3 arg) to dispatch to a connection.
 class TCPPort : public Port {
  public:
-  static std::unique_ptr<TCPPort> Create(const PortParametersRef& args,
+  static std::unique_ptr<TCPPort> Create(PortParametersRef args,
                                          uint16_t min_port,
                                          uint16_t max_port,
                                          bool allow_listen) {
     // Using `new` to access a non-public constructor.
     return absl::WrapUnique(
-        new TCPPort(args, min_port, max_port, allow_listen));
+        new TCPPort(std::move(args), min_port, max_port, allow_listen));
   }
 
   ~TCPPort() override;
@@ -74,19 +78,18 @@ class TCPPort : public Port {
   ProtocolType GetProtocol() const override;
 
  protected:
-  TCPPort(const PortParametersRef& args,
+  TCPPort(PortParametersRef args,
           uint16_t min_port,
           uint16_t max_port,
           bool allow_listen);
 
   // Handles sending using the local TCP socket.
-  int SendTo(const void* data,
-             size_t size,
+  int SendTo(std::span<const uint8_t> data,
              const SocketAddress& addr,
              const AsyncSocketPacketOptions& options,
              bool payload) override;
-
   // Accepts incoming TCP connection.
+
   void OnNewConnection(AsyncListenSocket* socket,
                        AsyncPacketSocket* new_socket);
 
@@ -109,7 +112,7 @@ class TCPPort : public Port {
 
   void OnReadyToSend(AsyncPacketSocket* socket);
 
-  bool allow_listen_;
+  const bool allow_listen_;
   std::unique_ptr<AsyncListenSocket> listen_socket_;
   // Options to be applied to accepted sockets.
   // TODO(bugs.webrtc:13065): Configure connect/accept in the same way, but
@@ -123,25 +126,24 @@ class TCPPort : public Port {
   friend class TCPConnection;
 };
 
-class TCPConnection : public Connection, public sigslot::has_slots<> {
+class TCPConnection : public Connection {
  public:
   // Connection is outgoing unless socket is specified
-  TCPConnection(WeakPtr<Port> tcp_port,
+  TCPConnection(const Environment& env,
+                WeakPtr<Port> tcp_port,
                 const Candidate& candidate,
                 AsyncPacketSocket* socket = nullptr);
   ~TCPConnection() override;
 
-  int Send(const void* data,
-           size_t size,
+  int Send(std::span<const uint8_t> data,
            const AsyncSocketPacketOptions& options) override;
   int GetError() override;
 
   AsyncPacketSocket* socket() { return socket_.get(); }
 
-  // Allow test cases to overwrite the default timeout period.
-  int reconnection_timeout() const { return reconnection_timeout_; }
-  void set_reconnection_timeout(int timeout_in_ms) {
-    reconnection_timeout_ = timeout_in_ms;
+  TimeDelta reconnection_timeout() const { return reconnection_timeout_; }
+  void SetReconnectionTimeoutForTesting(TimeDelta timeout) {
+    reconnection_timeout_ = timeout;
   }
 
  protected:
@@ -174,7 +176,7 @@ class TCPConnection : public Connection, public sigslot::has_slots<> {
   void OnDestroyed(Connection* c);
 
   TCPPort* tcp_port() {
-    RTC_DCHECK_EQ(port()->GetProtocol(), webrtc::PROTO_TCP);
+    RTC_DCHECK_EQ(port()->GetProtocol(), PROTO_TCP);
     return static_cast<TCPPort*>(port());
   }
 
@@ -193,21 +195,12 @@ class TCPConnection : public Connection, public sigslot::has_slots<> {
   // will terminate the newly created connection.
   bool pretending_to_be_writable_;
 
-  // Allow test case to overwrite the default timeout period.
-  int reconnection_timeout_;
+  TimeDelta reconnection_timeout_;
 
   ScopedTaskSafety network_safety_;
 };
 
 }  //  namespace webrtc
 
-// Re-export symbols from the webrtc namespace for backwards compatibility.
-// TODO(bugs.webrtc.org/4222596): Remove once all references are updated.
-#ifdef WEBRTC_ALLOW_DEPRECATED_NAMESPACES
-namespace cricket {
-using ::webrtc::TCPConnection;
-using ::webrtc::TCPPort;
-}  // namespace cricket
-#endif  // WEBRTC_ALLOW_DEPRECATED_NAMESPACES
 
 #endif  // P2P_BASE_TCP_PORT_H_

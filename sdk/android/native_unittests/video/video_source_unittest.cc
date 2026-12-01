@@ -10,10 +10,20 @@
 
 #include "sdk/android/native_api/video/video_source.h"
 
+#include <jni.h>
+
+#include <cstdint>
 #include <vector>
 
+#include "api/media_stream_interface.h"
+#include "api/scoped_refptr.h"
+#include "api/video/video_frame.h"
 #include "api/video/video_sink_interface.h"
+#include "api/video/video_source_interface.h"
+#include "rtc_base/thread.h"
 #include "sdk/android/generated_native_unittests_jni/JavaVideoSourceTestHelper_jni.h"
+#include "sdk/android/native_api/jni/jvm.h"
+#include "test/create_test_environment.h"
 #include "test/gtest.h"
 
 namespace webrtc {
@@ -43,7 +53,8 @@ TEST(JavaVideoSourceTest, CreateJavaVideoSource) {
   webrtc::scoped_refptr<JavaVideoTrackSourceInterface> video_track_source =
       CreateJavaVideoSource(
           env, webrtc::ThreadManager::Instance()->CurrentThread(),
-          false /* is_screencast */, true /* align_timestamps */);
+          false /* is_screencast */, true /* align_timestamps */,
+          CreateTestEnvironment());
 
   ASSERT_NE(nullptr, video_track_source);
   EXPECT_NE(nullptr,
@@ -60,7 +71,8 @@ TEST(JavaVideoSourceTest, OnFrameCapturedFrameIsDeliveredToSink) {
   webrtc::scoped_refptr<JavaVideoTrackSourceInterface> video_track_source =
       CreateJavaVideoSource(
           env, webrtc::ThreadManager::Instance()->CurrentThread(),
-          false /* is_screencast */, true /* align_timestamps */);
+          false /* is_screencast */, true /* align_timestamps */,
+          CreateTestEnvironment());
   video_track_source->AddOrUpdateSink(&test_video_sink,
                                       webrtc::VideoSinkWants());
 
@@ -94,7 +106,8 @@ TEST(JavaVideoSourceTest,
   webrtc::scoped_refptr<JavaVideoTrackSourceInterface> video_track_source =
       CreateJavaVideoSource(
           env, webrtc::ThreadManager::Instance()->CurrentThread(),
-          false /* is_screencast */, false /* align_timestamps */);
+          false /* is_screencast */, false /* align_timestamps */,
+          CreateTestEnvironment());
   video_track_source->AddOrUpdateSink(&test_video_sink,
                                       webrtc::VideoSinkWants());
 
@@ -126,7 +139,8 @@ TEST(JavaVideoSourceTest, CapturerStartedSuccessStateBecomesLive) {
   webrtc::scoped_refptr<JavaVideoTrackSourceInterface> video_track_source =
       CreateJavaVideoSource(
           env, webrtc::ThreadManager::Instance()->CurrentThread(),
-          false /* is_screencast */, true /* align_timestamps */);
+          false /* is_screencast */, true /* align_timestamps */,
+          CreateTestEnvironment());
 
   jni::Java_JavaVideoSourceTestHelper_startCapture(
       env, video_track_source->GetJavaVideoCapturerObserver(env),
@@ -144,7 +158,8 @@ TEST(JavaVideoSourceTest, CapturerStartedFailureStateBecomesEnded) {
   webrtc::scoped_refptr<JavaVideoTrackSourceInterface> video_track_source =
       CreateJavaVideoSource(
           env, webrtc::ThreadManager::Instance()->CurrentThread(),
-          false /* is_screencast */, true /* align_timestamps */);
+          false /* is_screencast */, true /* align_timestamps */,
+          CreateTestEnvironment());
 
   jni::Java_JavaVideoSourceTestHelper_startCapture(
       env, video_track_source->GetJavaVideoCapturerObserver(env),
@@ -162,7 +177,8 @@ TEST(JavaVideoSourceTest, CapturerStoppedStateBecomesEnded) {
   webrtc::scoped_refptr<JavaVideoTrackSourceInterface> video_track_source =
       CreateJavaVideoSource(
           env, webrtc::ThreadManager::Instance()->CurrentThread(),
-          false /* is_screencast */, true /* align_timestamps */);
+          false /* is_screencast */, true /* align_timestamps */,
+          CreateTestEnvironment());
 
   jni::Java_JavaVideoSourceTestHelper_startCapture(
       env, video_track_source->GetJavaVideoCapturerObserver(env),
@@ -176,3 +192,5 @@ TEST(JavaVideoSourceTest, CapturerStoppedStateBecomesEnded) {
 
 }  // namespace test
 }  // namespace webrtc
+
+DEFINE_JNI(JavaVideoSourceTestHelper)

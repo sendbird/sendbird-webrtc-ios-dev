@@ -10,6 +10,9 @@
 #ifndef MODULES_DESKTOP_CAPTURE_DESKTOP_CAPTURE_OPTIONS_H_
 #define MODULES_DESKTOP_CAPTURE_DESKTOP_CAPTURE_OPTIONS_H_
 
+#include <cstdint>
+
+#include "api/environment/environment.h"
 #include "api/scoped_refptr.h"
 #include "rtc_base/system/rtc_export.h"
 
@@ -25,7 +28,12 @@
 #include "modules/desktop_capture/mac/desktop_configuration_monitor.h"
 #endif
 
+#if defined(WEBRTC_WIN)
+#include <windows.h>
+#endif
+
 #include "modules/desktop_capture/full_screen_window_detector.h"
+#include "system_wrappers/include/clock.h"
 
 namespace webrtc {
 
@@ -37,14 +45,20 @@ class RTC_EXPORT DesktopCaptureOptions {
   // also initializes X window connection. x_display() will be set to null if
   // X11 connection failed (e.g. DISPLAY isn't set).
   static DesktopCaptureOptions CreateDefault();
+  static DesktopCaptureOptions CreateDefault(const Environment& env);
 
   DesktopCaptureOptions();
+  explicit DesktopCaptureOptions(const Environment& env);
   DesktopCaptureOptions(const DesktopCaptureOptions& options);
   DesktopCaptureOptions(DesktopCaptureOptions&& options);
   ~DesktopCaptureOptions();
 
   DesktopCaptureOptions& operator=(const DesktopCaptureOptions& options);
   DesktopCaptureOptions& operator=(DesktopCaptureOptions&& options);
+
+  Clock& clock() const {
+    return env_.has_value() ? env_->clock() : *Clock::GetRealTimeClock();
+  }
 
 #if defined(WEBRTC_USE_X11)
   const scoped_refptr<SharedXDisplay>& x_display() const { return x_display_; }
@@ -57,14 +71,13 @@ class RTC_EXPORT DesktopCaptureOptions {
   // TODO(zijiehe): Remove both DesktopConfigurationMonitor and
   // FullScreenChromeWindowDetector out of DesktopCaptureOptions. It's not
   // reasonable for external consumers to set these two parameters.
-  const webrtc::scoped_refptr<DesktopConfigurationMonitor>&
-  configuration_monitor() const {
+  const scoped_refptr<DesktopConfigurationMonitor>& configuration_monitor()
+      const {
     return configuration_monitor_;
   }
   // If nullptr is set, ScreenCapturer won't work and WindowCapturer may return
   // inaccurate result from IsOccluded() function.
-  void set_configuration_monitor(
-      webrtc::scoped_refptr<DesktopConfigurationMonitor> m) {
+  void set_configuration_monitor(scoped_refptr<DesktopConfigurationMonitor> m) {
     configuration_monitor_ = m;
   }
 
@@ -191,6 +204,21 @@ class RTC_EXPORT DesktopCaptureOptions {
     allow_wgc_window_capturer_ = allow;
   }
 
+  // This flag wraps the WGC window capturer in a FallbackDesktopCapturerWrapper
+  // that switches to a fallback capturer if WGC fails to select a source or
+  // returns a permanent capture error. The fallback capturer is
+  // CroppingWindowCapturer if allow_cropping_window_capturer is set, and
+  // WindowCapturerWinGdi otherwise.
+  // The switch is permanent: once WGC fails, sources selected later on the
+  // same capturer are captured with the fallback capturer too.
+  // When it's disabled, it just initializes WGC as the only capturer.
+  bool allow_fallback_for_wgc_window_capturer() const {
+    return allow_fallback_for_wgc_window_capturer_;
+  }
+  void set_allow_fallback_for_wgc_window_capturer(bool allow) {
+    allow_fallback_for_wgc_window_capturer_ = allow;
+  }
+
   // This flag enables the WGC capturer for fallback capturer.
   // The flag is useful when the first capturer (eg. WindowCapturerWinGdi) is
   // unreliable in certain devices where WGC is supported, but not used by
@@ -212,6 +240,32 @@ class RTC_EXPORT DesktopCaptureOptions {
   // The flag has no effect if the allow_wgc_capturer flag is false.
   bool wgc_require_border() const { return wgc_require_border_; }
   void set_wgc_require_border(bool require) { wgc_require_border_ = require; }
+
+  // For window capture, set to true to include more application content like
+  // tool tips and drop downs. From the Microsoft developer docs:
+  //
+  // "Secondary Windows are considered to be windows that have either the
+  // WS_POPUP or WS_EX_TOOLWINDOW styles that intersect the main window. The
+  // windows are drawn into the texture the app receives and are clipped if they
+  // go outside the bounds of the main top level window."
+  bool wgc_include_secondary_windows() const {
+    return wgc_include_secondary_windows_;
+  }
+  void set_wgc_include_secondary_windows(bool include) {
+    wgc_include_secondary_windows_ = include;
+  }
+
+  // This flag enables native texture of frame with the WGC capturer.
+  // The flag has no effect if the allow_wgc_capturer flag is false.
+  bool allow_wgc_using_texture() const { return allow_wgc_using_texture_; }
+  void set_allow_wgc_using_texture(bool allow) {
+    allow_wgc_using_texture_ = allow;
+  }
+
+  // The LUID of the GPU adapter to use for D3D11 device creation in the WGC
+  // capturer. A zero LUID means use the system default adapter.
+  LUID d3d_device_luid() const { return d3d_device_luid_; }
+  void set_d3d_device_luid(LUID luid) { d3d_device_luid_ = luid; }
 #endif  // defined(RTC_ENABLE_WIN_WGC)
 #endif  // defined(WEBRTC_WIN)
 
@@ -219,12 +273,10 @@ class RTC_EXPORT DesktopCaptureOptions {
   bool allow_pipewire() const { return allow_pipewire_; }
   void set_allow_pipewire(bool allow) { allow_pipewire_ = allow; }
 
-  const webrtc::scoped_refptr<SharedScreenCastStream>& screencast_stream()
-      const {
+  const scoped_refptr<SharedScreenCastStream>& screencast_stream() const {
     return screencast_stream_;
   }
-  void set_screencast_stream(
-      webrtc::scoped_refptr<SharedScreenCastStream> stream) {
+  void set_screencast_stream(scoped_refptr<SharedScreenCastStream> stream) {
     screencast_stream_ = stream;
   }
 
@@ -250,10 +302,10 @@ class RTC_EXPORT DesktopCaptureOptions {
   // An instance of shared PipeWire ScreenCast stream we share between
   // BaseCapturerPipeWire and MouseCursorMonitorPipeWire as cursor information
   // is sent together with screen content.
-  webrtc::scoped_refptr<SharedScreenCastStream> screencast_stream_;
+  scoped_refptr<SharedScreenCastStream> screencast_stream_;
 #endif
 #if defined(WEBRTC_MAC) && !defined(WEBRTC_IOS)
-  webrtc::scoped_refptr<DesktopConfigurationMonitor> configuration_monitor_;
+  scoped_refptr<DesktopConfigurationMonitor> configuration_monitor_;
   bool allow_iosurface_ = false;
   bool allow_sck_capturer_ = false;
   bool allow_sck_system_picker_ = false;
@@ -268,9 +320,13 @@ class RTC_EXPORT DesktopCaptureOptions {
 #if defined(RTC_ENABLE_WIN_WGC)
   bool allow_wgc_screen_capturer_ = false;
   bool allow_wgc_window_capturer_ = false;
+  bool allow_fallback_for_wgc_window_capturer_ = false;
   bool allow_wgc_capturer_fallback_ = false;
   bool allow_wgc_zero_hertz_ = false;
   bool wgc_require_border_ = false;
+  bool wgc_include_secondary_windows_ = false;
+  bool allow_wgc_using_texture_ = false;
+  LUID d3d_device_luid_ = {};
 #endif
 #endif
 #if defined(WEBRTC_USE_X11)
@@ -281,6 +337,7 @@ class RTC_EXPORT DesktopCaptureOptions {
   bool disable_effects_ = true;
   bool detect_updated_region_ = false;
   bool prefer_cursor_embedded_ = false;
+  std::optional<Environment> env_;
 #if defined(WEBRTC_USE_PIPEWIRE)
   bool allow_pipewire_ = false;
   bool pipewire_use_damage_region_ = true;

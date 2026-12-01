@@ -19,16 +19,19 @@
 #include "rtc_base/strings/string_builder.h"
 #include "test/gtest.h"
 
-static const int16_t vector16[] = {1,
-                                   -15511,
-                                   4323,
-                                   1963,
-                                   WEBRTC_SPL_WORD16_MAX,
-                                   0,
-                                   WEBRTC_SPL_WORD16_MIN + 5,
-                                   -3333,
-                                   345};
-static const size_t kVector16Size = std::size(vector16);
+namespace webrtc {
+namespace {
+
+const int16_t vector16[] = {1,
+                            -15511,
+                            4323,
+                            1963,
+                            WEBRTC_SPL_WORD16_MAX,
+                            0,
+                            WEBRTC_SPL_WORD16_MIN + 5,
+                            -3333,
+                            345};
+const size_t kVector16Size = std::size(vector16);
 
 TEST(SplTest, MacroTest) {
   // Macros with inputs.
@@ -133,7 +136,7 @@ TEST(SplTest, AddSubSatW32) {
           INT32_MIN, std::min<int64_t>(INT32_MAX, static_cast<int64_t>(a) + b));
       const int64_t diff = std::max<int64_t>(
           INT32_MIN, std::min<int64_t>(INT32_MAX, static_cast<int64_t>(a) - b));
-      webrtc::StringBuilder ss;
+      StringBuilder ss;
       ss << a << " +/- " << b << ": sum " << sum << ", diff " << diff;
       SCOPED_TRACE(ss.str());
       EXPECT_EQ(sum, WebRtcSpl_AddSatW32(a, b));
@@ -446,12 +449,6 @@ TEST(SplTest, VectorOperationsTest) {
     EXPECT_EQ((a16[kk] * b16[kk]) >> 6, bTmp16[kk]);
   }
 
-  WebRtcSpl_SqrtOfOneMinusXSquared(b16, kVectorSize, bTmp16);
-  for (size_t kk = 0; kk < kVectorSize - 1; ++kk) {
-    EXPECT_EQ(32767, bTmp16[kk]);
-  }
-  EXPECT_EQ(32749, bTmp16[kVectorSize - 1]);
-
   EXPECT_EQ(0, WebRtcSpl_GetScalingSquare(b16, kVectorSize, 1));
 }
 
@@ -508,6 +505,25 @@ TEST(SplTest, FilterTest) {
   EXPECT_EQ(kVectorSize,
             WebRtcSpl_FilterAR(A5, 5, data_in, kVectorSize, bState, kVectorSize,
                                bStateLow, data_out, bTmp16Low));
+}
+
+TEST(SplTest, FilterMAFastQ12SaturatesAfterOverflow) {
+  const int16_t kCoefficients[] = {32767, 32767, 32767};
+  const int16_t kPositiveInput[] = {32767, 32767, 32767};
+  const int16_t kNegativeInput[] = {-32768, -32768, -32768};
+  int16_t output = 0;
+
+  // The sum is 3221028867. A 32-bit accumulator would wrap and saturate to
+  // the negative limit instead of the positive limit.
+  WebRtcSpl_FilterMAFastQ12(&kPositiveInput[2], &output, kCoefficients,
+                            std::size(kCoefficients), 1);
+  EXPECT_EQ(32767, output);
+
+  // The sum is -3221127168. A 32-bit accumulator would wrap and saturate to
+  // the positive limit instead of the negative limit.
+  WebRtcSpl_FilterMAFastQ12(&kNegativeInput[2], &output, kCoefficients,
+                            std::size(kCoefficients), 1);
+  EXPECT_EQ(-32768, output);
 }
 
 TEST(SplTest, RandTest) {
@@ -618,23 +634,6 @@ TEST(SplTest, SignalProcessingTest) {
   EXPECT_EQ(0, bScale);
 }
 
-TEST(SplTest, FFTTest) {
-  int16_t B[] = {1, 2, 33, 100, 2, 3, 34, 101, 3, 4, 35, 102, 4, 5, 36, 103};
-
-  EXPECT_EQ(0, WebRtcSpl_ComplexFFT(B, 3, 1));
-  //    for (int kk = 0; kk < 16; ++kk) {
-  //        EXPECT_EQ(A[kk], B[kk]);
-  //    }
-  EXPECT_EQ(0, WebRtcSpl_ComplexIFFT(B, 3, 1));
-  //    for (int kk = 0; kk < 16; ++kk) {
-  //        EXPECT_EQ(A[kk], B[kk]);
-  //    }
-  WebRtcSpl_ComplexBitReverse(B, 3);
-  for (int kk = 0; kk < 16; ++kk) {
-    //      EXPECT_EQ(A[kk], B[kk]);
-  }
-}
-
 TEST(SplTest, Resample48WithSaturationTest) {
   // The test resamples 3*kBlockSize number of samples to 2*kBlockSize number
   // of samples.
@@ -677,3 +676,6 @@ TEST(SplTest, Resample48WithSaturationTest) {
     EXPECT_EQ(kRefValue16kHz2, out_vector_w16[i]);
   }
 }
+
+}  // namespace
+}  // namespace webrtc

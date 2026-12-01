@@ -17,6 +17,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
+#include <utility>
 
 #include "absl/memory/memory.h"
 #include "absl/strings/string_view.h"
@@ -24,12 +26,14 @@
 #include "api/candidate.h"
 #include "api/field_trials_view.h"
 #include "api/packet_socket_factory.h"
+#include "api/units/time_delta.h"
 #include "p2p/base/connection.h"
 #include "p2p/base/port.h"
 #include "p2p/base/port_interface.h"
 #include "p2p/base/stun_request.h"
 #include "rtc_base/async_packet_socket.h"
 #include "rtc_base/dscp.h"
+#include "rtc_base/net_helper.h"
 #include "rtc_base/network/received_packet.h"
 #include "rtc_base/network/sent_packet.h"
 #include "rtc_base/network_constants.h"
@@ -39,22 +43,22 @@
 
 namespace webrtc {
 
-// Lifetime chosen for STUN ports on low-cost networks.
-static const int INFINITE_LIFETIME = -1;
 // Lifetime for STUN ports on high-cost networks: 2 minutes
-static const int HIGH_COST_PORT_KEEPALIVE_LIFETIME = 2 * 60 * 1000;
+inline constexpr TimeDelta kHighCostPortKeepaliveLifetime =
+    TimeDelta::Seconds(2 * 60);
 
 // Communicates using the address on the outside of a NAT.
 class RTC_EXPORT UDPPort : public Port {
  public:
   static std::unique_ptr<UDPPort> Create(
-      const PortParametersRef& args,
+      PortParametersRef args,
       AsyncPacketSocket* socket,
       bool emit_local_for_anyaddress,
-      std::optional<int> stun_keepalive_interval) {
+      std::optional<TimeDelta> stun_keepalive_interval) {
     // Using `new` to access a non-public constructor.
-    auto port = absl::WrapUnique(new UDPPort(
-        args, IceCandidateType::kHost, socket, emit_local_for_anyaddress));
+    auto port =
+        absl::WrapUnique(new UDPPort(std::move(args), IceCandidateType::kHost,
+                                     socket, emit_local_for_anyaddress));
     port->set_stun_keepalive_delay(stun_keepalive_interval);
     if (!port->Init()) {
       return nullptr;
@@ -63,15 +67,15 @@ class RTC_EXPORT UDPPort : public Port {
   }
 
   static std::unique_ptr<UDPPort> Create(
-      const PortParametersRef& args,
+      PortParametersRef args,
       uint16_t min_port,
       uint16_t max_port,
       bool emit_local_for_anyaddress,
-      std::optional<int> stun_keepalive_interval) {
+      std::optional<TimeDelta> stun_keepalive_interval) {
     // Using `new` to access a non-public constructor.
-    auto port =
-        absl::WrapUnique(new UDPPort(args, IceCandidateType::kHost, min_port,
-                                     max_port, emit_local_for_anyaddress));
+    auto port = absl::WrapUnique(
+        new UDPPort(std::move(args), IceCandidateType::kHost, min_port,
+                    max_port, emit_local_for_anyaddress));
     port->set_stun_keepalive_delay(stun_keepalive_interval);
     if (!port->Init()) {
       return nullptr;
@@ -104,37 +108,34 @@ class RTC_EXPORT UDPPort : public Port {
 
   void GetStunStats(std::optional<StunStats>* stats) override;
 
-  void set_stun_keepalive_delay(const std::optional<int>& delay);
-  int stun_keepalive_delay() const { return stun_keepalive_delay_; }
+  void set_stun_keepalive_delay(const std::optional<TimeDelta>& delay);
+  TimeDelta stun_keepalive_delay() const { return stun_keepalive_delay_; }
 
   // Visible for testing.
-  int stun_keepalive_lifetime() const { return stun_keepalive_lifetime_; }
-  void set_stun_keepalive_lifetime(int lifetime) {
+  TimeDelta stun_keepalive_lifetime() const { return stun_keepalive_lifetime_; }
+  void set_stun_keepalive_lifetime(TimeDelta lifetime) {
     stun_keepalive_lifetime_ = lifetime;
   }
 
   StunRequestManager& request_manager() { return request_manager_; }
 
  protected:
-  UDPPort(const PortParametersRef& args,
+  UDPPort(PortParametersRef args,
           IceCandidateType type,
           AsyncPacketSocket* socket,
           bool emit_local_for_anyaddress);
-  UDPPort(const PortParametersRef& args,
+  UDPPort(PortParametersRef args,
           IceCandidateType type,
           uint16_t min_port,
           uint16_t max_port,
           bool emit_local_for_anyaddress);
   bool Init();
 
-  int SendTo(const void* data,
-             size_t size,
+  int SendTo(std::span<const uint8_t> data,
              const SocketAddress& addr,
              const AsyncSocketPacketOptions& options,
              bool payload) override;
-
   void UpdateNetworkCost() override;
-
   DiffServCodePoint StunDscpValue() const override;
 
   void OnLocalAddressReady(AsyncPacketSocket* socket,
@@ -149,6 +150,8 @@ class RTC_EXPORT UDPPort : public Port {
 
   void OnReadyToSend(AsyncPacketSocket* socket);
 
+  void OnSocketClose(AsyncPacketSocket* socket, int error);
+
   // This method will send STUN binding request if STUN server address is set.
   void MaybePrepareStunCandidate();
 
@@ -162,7 +165,7 @@ class RTC_EXPORT UDPPort : public Port {
 
  private:
   // A helper class which can be called repeatedly to resolve multiple
-  // addresses, as opposed to webrtc::AsyncDnsResolverInterface, which can only
+  // addresses, as opposed to AsyncDnsResolverInterface, which can only
   // resolve one address per instance.
   class AddressResolver {
    public:
@@ -181,11 +184,11 @@ class RTC_EXPORT UDPPort : public Port {
     typedef std::map<SocketAddress, std::unique_ptr<AsyncDnsResolverInterface>>
         ResolverMap;
 
-    PacketSocketFactory* socket_factory_;
+    PacketSocketFactory* const socket_factory_;
     // The function is called when resolving the specified address is finished.
     // The first argument is the input address, the second argument is the error
     // or 0 if it succeeded.
-    std::function<void(const SocketAddress&, int)> done_;
+    const std::function<void(const SocketAddress&, int)> done_;
     // Resolver may fire callbacks that refer to done_, so ensure
     // that all resolvers are destroyed first.
     ResolverMap resolvers_;
@@ -201,7 +204,7 @@ class RTC_EXPORT UDPPort : public Port {
   void SendStunBindingRequest(const SocketAddress& stun_addr);
 
   // Below methods handles binding request responses.
-  void OnStunBindingRequestSucceeded(int rtt_ms,
+  void OnStunBindingRequestSucceeded(TimeDelta rtt,
                                      const SocketAddress& stun_server_addr,
                                      const SocketAddress& stun_reflected_addr);
   void OnStunBindingOrResolveRequestFailed(
@@ -210,9 +213,9 @@ class RTC_EXPORT UDPPort : public Port {
       absl::string_view reason);
 
   // Sends STUN requests to the server.
-  void OnSendPacket(const void* data, size_t size, StunRequest* req);
+  void SendStunRequest(std::span<const uint8_t> data, StunRequest* req);
 
-  // TODO(mallinaht): Move this up to webrtc::Port when SignalAddressReady is
+  // TODO(mallinaht): Move this up to Port when SignalAddressReady is
   // changed to SignalPortReady.
   void MaybeSetPortCompleteOrError();
 
@@ -220,31 +223,32 @@ class RTC_EXPORT UDPPort : public Port {
 
   // If this is a low-cost network, it will keep on sending STUN binding
   // requests indefinitely to keep the NAT binding alive. Otherwise, stop
-  // sending STUN binding requests after HIGH_COST_PORT_KEEPALIVE_LIFETIME.
-  int GetStunKeepaliveLifetime() {
-    return (network_cost() >= webrtc::kNetworkCostHigh)
-               ? HIGH_COST_PORT_KEEPALIVE_LIFETIME
-               : INFINITE_LIFETIME;
+  // sending STUN binding requests after kHighCostPortKeepaliveLifetime.
+  TimeDelta GetStunKeepaliveLifetime() {
+    return (network_cost() >= kNetworkCostHigh) ? kHighCostPortKeepaliveLifetime
+                                                : TimeDelta::PlusInfinity();
   }
 
   ServerAddresses server_addresses_;
   ServerAddresses bind_request_succeeded_servers_;
   ServerAddresses bind_request_failed_servers_;
   StunRequestManager request_manager_;
+
   AsyncPacketSocket* socket_;
+  std::unique_ptr<AsyncPacketSocket> owned_socket_;
   int error_;
   int send_error_count_ = 0;
   std::unique_ptr<AddressResolver> resolver_;
   bool ready_;
-  int stun_keepalive_delay_;
-  int stun_keepalive_lifetime_ = INFINITE_LIFETIME;
+  TimeDelta stun_keepalive_delay_;
+  TimeDelta stun_keepalive_lifetime_ = TimeDelta::PlusInfinity();
   DiffServCodePoint dscp_;
 
   StunStats stats_;
 
   // This is true by default and false when
   // PORTALLOCATOR_DISABLE_DEFAULT_LOCAL_CANDIDATE is specified.
-  bool emit_local_for_anyaddress_;
+  const bool emit_local_for_anyaddress_;
 
   friend class StunBindingRequest;
 };
@@ -252,16 +256,16 @@ class RTC_EXPORT UDPPort : public Port {
 class StunPort : public UDPPort {
  public:
   static std::unique_ptr<StunPort> Create(
-      const PortParametersRef& args,
+      PortParametersRef args,
       uint16_t min_port,
       uint16_t max_port,
       const ServerAddresses& servers,
-      std::optional<int> stun_keepalive_interval);
+      std::optional<TimeDelta> stun_keepalive_interval);
 
   void PrepareAddress() override;
 
  protected:
-  StunPort(const PortParametersRef& args,
+  StunPort(PortParametersRef args,
            uint16_t min_port,
            uint16_t max_port,
            const ServerAddresses& servers);
@@ -269,15 +273,5 @@ class StunPort : public UDPPort {
 
 }  //  namespace webrtc
 
-// Re-export symbols from the webrtc namespace for backwards compatibility.
-// TODO(bugs.webrtc.org/4222596): Remove once all references are updated.
-#ifdef WEBRTC_ALLOW_DEPRECATED_NAMESPACES
-namespace cricket {
-using ::webrtc::HIGH_COST_PORT_KEEPALIVE_LIFETIME;
-using ::webrtc::INFINITE_LIFETIME;
-using ::webrtc::StunPort;
-using ::webrtc::UDPPort;
-}  // namespace cricket
-#endif  // WEBRTC_ALLOW_DEPRECATED_NAMESPACES
 
 #endif  // P2P_BASE_STUN_PORT_H_

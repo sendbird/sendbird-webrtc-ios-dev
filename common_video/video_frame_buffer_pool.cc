@@ -10,10 +10,22 @@
 
 #include "common_video/include/video_frame_buffer_pool.h"
 
+#include <cstddef>
 #include <limits>
 
 #include "api/make_ref_counted.h"
+#include "api/scoped_refptr.h"
+#include "api/video/i010_buffer.h"
+#include "api/video/i210_buffer.h"
+#include "api/video/i410_buffer.h"
+#include "api/video/i420_buffer.h"
+#include "api/video/i422_buffer.h"
+#include "api/video/i444_buffer.h"
+#include "api/video/nv12_buffer.h"
+#include "api/video/video_frame_buffer.h"
 #include "rtc_base/checks.h"
+#include "rtc_base/race_checker.h"
+#include "rtc_base/ref_counted_object.h"
 
 namespace webrtc {
 
@@ -249,6 +261,10 @@ scoped_refptr<I010Buffer> VideoFrameBufferPool::CreateI010Buffer(int width,
   // Allocate new buffer.
   scoped_refptr<I010Buffer> buffer = I010Buffer::Create(width, height);
 
+  if (zero_initialize_) {
+    buffer->InitializeData();
+  }
+
   buffers_.push_back(buffer);
   return buffer;
 }
@@ -275,6 +291,10 @@ scoped_refptr<I210Buffer> VideoFrameBufferPool::CreateI210Buffer(int width,
   // Allocate new buffer.
   scoped_refptr<I210Buffer> buffer = I210Buffer::Create(width, height);
 
+  if (zero_initialize_) {
+    buffer->InitializeData();
+  }
+
   buffers_.push_back(buffer);
   return buffer;
 }
@@ -300,6 +320,10 @@ scoped_refptr<I410Buffer> VideoFrameBufferPool::CreateI410Buffer(int width,
     return nullptr;
   // Allocate new buffer.
   scoped_refptr<I410Buffer> buffer = I410Buffer::Create(width, height);
+
+  if (zero_initialize_) {
+    buffer->InitializeData();
+  }
 
   buffers_.push_back(buffer);
   return buffer;

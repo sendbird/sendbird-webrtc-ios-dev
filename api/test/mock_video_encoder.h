@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "api/fec_controller_override.h"
@@ -31,7 +32,12 @@ class MockEncodedImageCallback : public EncodedImageCallback {
               OnEncodedImage,
               (const EncodedImage&, const CodecSpecificInfo*),
               (override));
-  MOCK_METHOD(void, OnDroppedFrame, (DropReason reason), (override));
+  MOCK_METHOD(void,
+              OnFrameDropped,
+              (uint32_t rtp_timestamp,
+               int spatial_id,
+               bool is_end_of_temporal_unit),
+              (override));
 };
 
 class MockVideoEncoder : public VideoEncoder {
@@ -63,6 +69,12 @@ class MockVideoEncoder : public VideoEncoder {
               SetRates,
               (const RateControlParameters& parameters),
               (override));
+  MOCK_METHOD(
+      void,
+      SetComplexity,
+      (std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+       ComplexityControlMode complexity_control_mode),
+      (override));
   MOCK_METHOD(void,
               OnPacketLossRateUpdate,
               (float packet_loss_rate),

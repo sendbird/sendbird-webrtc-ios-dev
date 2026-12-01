@@ -10,12 +10,12 @@
 
 #include "api/video_codecs/video_encoder_software_fallback_wrapper.h"
 
-#include <stdint.h>
-
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -144,11 +144,10 @@ std::optional<ForcedFallbackParams> GetForcedFallbackParams(
 
 class VideoEncoderSoftwareFallbackWrapper final : public VideoEncoder {
  public:
-  VideoEncoderSoftwareFallbackWrapper(
-      const FieldTrialsView& field_trials,
-      std::unique_ptr<webrtc::VideoEncoder> sw_encoder,
-      std::unique_ptr<webrtc::VideoEncoder> hw_encoder,
-      bool prefer_temporal_support);
+  VideoEncoderSoftwareFallbackWrapper(const FieldTrialsView& field_trials,
+                                      std::unique_ptr<VideoEncoder> sw_encoder,
+                                      std::unique_ptr<VideoEncoder> hw_encoder,
+                                      bool prefer_temporal_support);
   ~VideoEncoderSoftwareFallbackWrapper() override;
 
   void SetFecControllerOverride(
@@ -172,6 +171,10 @@ class VideoEncoderSoftwareFallbackWrapper final : public VideoEncoder {
   void OnLossNotification(const LossNotification& loss_notification) override;
 
   void SetRates(const RateControlParameters& parameters) override;
+
+  void SetComplexity(
+      std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+      ComplexityControlMode complexity_control_mode) override;
 
   EncoderInfo GetEncoderInfo() const override;
 
@@ -212,6 +215,9 @@ class VideoEncoderSoftwareFallbackWrapper final : public VideoEncoder {
   std::optional<float> packet_loss_;
   std::optional<int64_t> rtt_;
   std::optional<LossNotification> loss_notification_;
+  std::optional<std::vector<VideoCodecComplexity>> complexity_by_spatial_layer_;
+  ComplexityControlMode complexity_control_mode_ =
+      ComplexityControlMode::kConstant;
 
   enum class EncoderState {
     kUninitialized,
@@ -221,8 +227,8 @@ class VideoEncoderSoftwareFallbackWrapper final : public VideoEncoder {
   };
 
   EncoderState encoder_state_;
-  const std::unique_ptr<webrtc::VideoEncoder> encoder_;
-  const std::unique_ptr<webrtc::VideoEncoder> fallback_encoder_;
+  const std::unique_ptr<VideoEncoder> encoder_;
+  const std::unique_ptr<VideoEncoder> fallback_encoder_;
 
   EncodedImageCallback* callback_;
 
@@ -233,8 +239,8 @@ class VideoEncoderSoftwareFallbackWrapper final : public VideoEncoder {
 
 VideoEncoderSoftwareFallbackWrapper::VideoEncoderSoftwareFallbackWrapper(
     const FieldTrialsView& field_trials,
-    std::unique_ptr<webrtc::VideoEncoder> sw_encoder,
-    std::unique_ptr<webrtc::VideoEncoder> hw_encoder,
+    std::unique_ptr<VideoEncoder> sw_encoder,
+    std::unique_ptr<VideoEncoder> hw_encoder,
     bool prefer_temporal_support)
     : encoder_state_(EncoderState::kUninitialized),
       encoder_(std::move(hw_encoder)),
@@ -268,6 +274,10 @@ void VideoEncoderSoftwareFallbackWrapper::PrimeEncoder(
 
   if (loss_notification_.has_value()) {
     encoder->OnLossNotification(loss_notification_.value());
+  }
+  if (complexity_by_spatial_layer_.has_value()) {
+    encoder->SetComplexity(*complexity_by_spatial_layer_,
+                           complexity_control_mode_);
   }
 }
 
@@ -423,8 +433,11 @@ int32_t VideoEncoderSoftwareFallbackWrapper::EncodeWithMainEncoder(
       }
       VideoFrame scaled_frame = frame;
       scaled_frame.set_video_frame_buffer(dst_buffer);
-      scaled_frame.set_update_rect(VideoFrame::UpdateRect{
-          0, 0, scaled_frame.width(), scaled_frame.height()});
+      scaled_frame.set_update_rect(
+          VideoFrame::UpdateRect{.offset_x = 0,
+                                 .offset_y = 0,
+                                 .width = scaled_frame.width(),
+                                 .height = scaled_frame.height()});
       return fallback_encoder_->Encode(scaled_frame, frame_types);
     }
   }
@@ -436,6 +449,16 @@ void VideoEncoderSoftwareFallbackWrapper::SetRates(
     const RateControlParameters& parameters) {
   rate_control_parameters_ = parameters;
   return current_encoder()->SetRates(parameters);
+}
+
+void VideoEncoderSoftwareFallbackWrapper::SetComplexity(
+    std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+    ComplexityControlMode complexity_control_mode) {
+  complexity_by_spatial_layer_.emplace(complexity_by_spatial_layer.begin(),
+                                       complexity_by_spatial_layer.end());
+  complexity_control_mode_ = complexity_control_mode;
+  current_encoder()->SetComplexity(complexity_by_spatial_layer,
+                                   complexity_control_mode);
 }
 
 void VideoEncoderSoftwareFallbackWrapper::OnPacketLossRateUpdate(
@@ -469,6 +492,10 @@ VideoEncoder::EncoderInfo VideoEncoderSoftwareFallbackWrapper::GetEncoderInfo()
   info.apply_alignment_to_all_simulcast_layers =
       fallback_encoder_info.apply_alignment_to_all_simulcast_layers ||
       default_encoder_info.apply_alignment_to_all_simulcast_layers;
+  // The fallback encoder's limit is the one that always holds: frames the
+  // default encoder rejects are routed to it, and the default encoder's own
+  // limit only applies while it is active.
+  info.max_pixels_per_frame = fallback_encoder_info.max_pixels_per_frame;
 
   if (fallback_params_ && fallback_params_->vp8_specific_resolution_switch) {
     info.scaling_settings.min_pixels_per_frame = fallback_params_->min_pixels;

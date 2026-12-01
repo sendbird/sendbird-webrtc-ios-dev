@@ -9,6 +9,7 @@
  */
 
 #include <memory>
+#include <optional>
 
 #import "RTCPeerConnectionFactory+Native.h"
 #import "RTCPeerConnectionFactory+Private.h"
@@ -35,10 +36,13 @@
 #include "api/audio/builtin_audio_processing_builder.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
+#include "api/create_modular_peer_connection_factory.h"
 #include "api/enable_media.h"
+#include "api/environment/environment.h"
+#include "api/environment/environment_factory.h"
+#include "api/media_stream_interface.h"
 #include "api/rtc_event_log/rtc_event_log_factory.h"
-#include "api/task_queue/default_task_queue_factory.h"
-#include "api/transport/field_trial_based_config.h"
+#include "api/scoped_refptr.h"
 #import "components/video_codec/RTCVideoDecoderFactoryH264.h"
 #import "components/video_codec/RTCVideoEncoderFactoryH264.h"
 #include "media/base/media_constants.h"
@@ -48,41 +52,20 @@
 #include "sdk/objc/native/api/video_encoder_factory.h"
 #include "sdk/objc/native/src/objc_video_decoder_factory.h"
 #include "sdk/objc/native/src/objc_video_encoder_factory.h"
+#include "sdk/objc/native/src/objc_video_track_source.h"
 
 #if defined(WEBRTC_IOS)
 #import "sdk/objc/native/api/audio_device_module.h"
-#import "sdk/objc/native/src/audio/audio_source_sink.h"
-#import "sdk/objc/native/src/audio/audio_device_module_ios.h"
-#import "RTCAudioSink.h"
 #endif
 
 @implementation RTC_OBJC_TYPE (RTCPeerConnectionFactory) {
+  std::optional<webrtc::Environment> _env;
   std::unique_ptr<webrtc::Thread> _networkThread;
-  std::unique_ptr<webrtc::Thread> _workerThread;
   std::unique_ptr<webrtc::Thread> _signalingThread;
   BOOL _hasStartedAecDump;
 }
 
 @synthesize nativeFactory = _nativeFactory;
-
-- (webrtc::scoped_refptr<webrtc::AudioDeviceModule>)audioDeviceModule {
-#if defined(WEBRTC_IOS)
-  RTCLogInfo(@"Creating AudioDeviceModule without AudioSourceSink");
-  return webrtc::CreateAudioDeviceModule();
-#else
-  return nullptr;
-#endif
-}
-
-- (webrtc::scoped_refptr<webrtc::AudioDeviceModule>)audioDeviceModuleWithAudioSink:(nullable RTC_OBJC_TYPE(RTCAudioSink) *)audioSink { 
-#if defined(WEBRTC_IOS)
-  RTCLogInfo(@"Creating AudioDeviceModule with AudioSourceSink");
-  webrtc::AudioSourceSink *sink = new webrtc::AudioSourceSink(audioSink);
-  return webrtc::CreateAudioDeviceModule(false, sink);
-#else
-  return nullptr;
-#endif
-}
 
 - (instancetype)init {
   webrtc::PeerConnectionFactoryDependencies dependencies;
@@ -94,34 +77,32 @@
       [[RTC_OBJC_TYPE(RTCVideoEncoderFactoryH264) alloc] init]);
   dependencies.video_decoder_factory = webrtc::ObjCToNativeVideoDecoderFactory(
       [[RTC_OBJC_TYPE(RTCVideoDecoderFactoryH264) alloc] init]);
-  dependencies.adm = [self audioDeviceModule];
-  return [self initWithMediaAndDependencies:std::move(dependencies)];
+  dependencies.env = webrtc::CreateEnvironment();
+#ifdef WEBRTC_IOS
+  dependencies.adm = webrtc::CreateAudioDeviceModule(*dependencies.env);
+#endif
+  return [self initWithMediaAndDependencies:dependencies];
 }
 
 - (instancetype)
-    initWithEncoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
-            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)decoderFactory {
+    initWithEncoderFactory:
+        (nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
+            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)
+                               decoderFactory {
   return [self initWithEncoderFactory:encoderFactory
                        decoderFactory:decoderFactory
-                       audioSink:nullptr];
+                          audioDevice:nil];
 }
 
 - (instancetype)
-    initWithEncoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
-            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)decoderFactory
-                 audioSink:(nullable RTC_OBJC_TYPE(RTCAudioSink) *)audioSink {
-  return [self initWithEncoderFactory:encoderFactory decoderFactory:decoderFactory audioSink:audioSink audioDevice:nil];
-}
-
-- (instancetype)
-    initWithEncoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
-            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)decoderFactory
-                 audioSink:(nullable RTC_OBJC_TYPE(RTCAudioSink) *)audioSink
-               audioDevice:(nullable id<RTC_OBJC_TYPE(RTCAudioDevice)>)audioDevice {
-#ifdef HAVE_NO_MEDIA
-  return [self initWithNoMedia];
-#else
+    initWithEncoderFactory:
+        (nullable id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)encoderFactory
+            decoderFactory:(nullable id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)
+                               decoderFactory
+               audioDevice:
+                   (nullable id<RTC_OBJC_TYPE(RTCAudioDevice)>)audioDevice {
   webrtc::PeerConnectionFactoryDependencies dependencies;
+  dependencies.env = webrtc::CreateEnvironment();
   dependencies.audio_encoder_factory =
       webrtc::CreateBuiltinAudioEncoderFactory();
   dependencies.audio_decoder_factory =
@@ -135,27 +116,24 @@
         webrtc::ObjCToNativeVideoDecoderFactory(decoderFactory);
   }
   if (audioDevice) {
-    dependencies.adm = webrtc::CreateAudioDeviceModule(audioDevice);
+    dependencies.adm =
+        webrtc::CreateAudioDeviceModule(*dependencies.env, audioDevice);
+#ifdef WEBRTC_IOS
   } else {
-    dependencies.adm = [self audioDeviceModuleWithAudioSink:audioSink];
-  }
-  return [self initWithMediaAndDependencies:std::move(dependencies)];
+    dependencies.adm = webrtc::CreateAudioDeviceModule(*dependencies.env);
 #endif
+  }
+  return [self initWithMediaAndDependencies:dependencies];
 }
 
 - (instancetype)initWithNativeDependencies:
-    (webrtc::PeerConnectionFactoryDependencies)dependencies {
+    (webrtc::PeerConnectionFactoryDependencies &)dependencies {
   self = [super init];
   if (self) {
     _networkThread = webrtc::Thread::CreateWithSocketServer();
     _networkThread->SetName("network_thread", _networkThread.get());
     BOOL result = _networkThread->Start();
     RTC_DCHECK(result) << "Failed to start network thread.";
-
-    _workerThread = webrtc::Thread::Create();
-    _workerThread->SetName("worker_thread", _workerThread.get());
-    result = _workerThread->Start();
-    RTC_DCHECK(result) << "Failed to start worker thread.";
 
     _signalingThread = webrtc::Thread::Create();
     _signalingThread->SetName("signaling_thread", _signalingThread.get());
@@ -165,13 +143,13 @@
     // Set fields that are relevant both to 'no media' and 'with media'
     // scenarios.
     dependencies.network_thread = _networkThread.get();
-    dependencies.worker_thread = _workerThread.get();
     dependencies.signaling_thread = _signalingThread.get();
-    if (dependencies.trials == nullptr) {
-      dependencies.trials = std::make_unique<webrtc::FieldTrialBasedConfig>();
+    if (!dependencies.env.has_value()) {
+      dependencies.env = webrtc::CreateEnvironment();
     }
+    _env = dependencies.env;
     if (dependencies.network_monitor_factory == nullptr &&
-        dependencies.trials->IsEnabled("WebRTC-Network-UseNWPathMonitor")) {
+        _env->field_trials().IsEnabled("WebRTC-Network-UseNWPathMonitor")) {
       dependencies.network_monitor_factory =
           webrtc::CreateNetworkMonitorFactory();
     }
@@ -184,8 +162,8 @@
 }
 
 - (instancetype)initWithNoMedia {
-  return [self
-      initWithNativeDependencies:webrtc::PeerConnectionFactoryDependencies()];
+  webrtc::PeerConnectionFactoryDependencies default_deps;
+  return [self initWithNativeDependencies:default_deps];
 }
 
 - (instancetype)
@@ -215,7 +193,7 @@
     dependencies.audio_processing_builder =
         CustomAudioProcessing(std::move(audioProcessingModule));
   }
-  return [self initWithMediaAndDependencies:std::move(dependencies)];
+  return [self initWithMediaAndDependencies:dependencies];
 }
 
 - (instancetype)
@@ -249,17 +227,11 @@
         CustomAudioProcessing(std::move(audioProcessingModule));
   }
   dependencies.network_controller_factory = std::move(networkControllerFactory);
-  return [self initWithMediaAndDependencies:std::move(dependencies)];
+  return [self initWithMediaAndDependencies:dependencies];
 }
 
 - (instancetype)initWithMediaAndDependencies:
-    (webrtc::PeerConnectionFactoryDependencies)dependencies {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  // audio_processing_builder should be used instead in new code.
-  RTC_CHECK(dependencies.audio_processing == nullptr);
-#pragma clang diagnostic pop
-
+    (webrtc::PeerConnectionFactoryDependencies &)dependencies {
 #ifndef WEBRTC_EXCLUDE_AUDIO_PROCESSING_MODULE
   if (dependencies.audio_processing_builder == nullptr) {
     dependencies.audio_processing_builder =
@@ -271,7 +243,7 @@
         std::make_unique<webrtc::RtcEventLogFactory>();
   }
   webrtc::EnableMedia(dependencies);
-  return [self initWithNativeDependencies:std::move(dependencies)];
+  return [self initWithNativeDependencies:dependencies];
 }
 
 - (RTC_OBJC_TYPE(RTCRtpCapabilities) *)rtpSenderCapabilitiesForKind:
@@ -324,19 +296,17 @@
 }
 
 - (RTC_OBJC_TYPE(RTCVideoSource) *)videoSource {
-  return [[RTC_OBJC_TYPE(RTCVideoSource) alloc]
-      initWithFactory:self
-      signalingThread:_signalingThread.get()
-         workerThread:_workerThread.get()];
+  return [self videoSourceForScreenCast:NO];
 }
 
 - (RTC_OBJC_TYPE(RTCVideoSource) *)videoSourceForScreenCast:
     (BOOL)forScreenCast {
   return [[RTC_OBJC_TYPE(RTCVideoSource) alloc]
-      initWithFactory:self
-      signalingThread:_signalingThread.get()
-         workerThread:_workerThread.get()
-         isScreenCast:forScreenCast];
+        initWithFactory:self
+        signalingThread:_signalingThread.get()
+           workerThread:_networkThread.get()
+      nativeVideoSource:webrtc::make_ref_counted<webrtc::ObjCVideoTrackSource>(
+                            *_env, forScreenCast)];
 }
 
 - (RTC_OBJC_TYPE(RTCVideoTrack) *)videoTrackWithSource:
@@ -439,7 +409,9 @@
 }
 
 - (webrtc::Thread *)workerThread {
-  return _workerThread.get();
+  // The network thread also acts as the worker thread. See
+  // https://groups.google.com/g/discuss-webrtc/c/Fs_Hd5XNJh0
+  return _networkThread.get();
 }
 
 - (webrtc::Thread *)networkThread {

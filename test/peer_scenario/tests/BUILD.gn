@@ -9,44 +9,45 @@
 import("../../../webrtc.gni")
 
 if (rtc_include_tests) {
-  rtc_library("tests") {
-    testonly = true
-    sources = [
-      "bwe_ramp_up_test.cc",
-      "l4s_test.cc",
-      "peer_scenario_quality_test.cc",
-      "remote_estimate_test.cc",
-      "unsignaled_stream_test.cc",
-    ]
+  rtc_cc_test("peer_scenario_quality_test") {
+    sources = [ "peer_scenario_quality_test.cc" ]
     deps = [
       "..:peer_scenario",
-      "../../:create_frame_generator_capturer",
-      "../../:field_trial",
-      "../../:test_support",
-      "../../../api:libjingle_peerconnection_api",
-      "../../../api:make_ref_counted",
-      "../../../api:rtc_stats_api",
-      "../../../api:rtp_parameters",
-      "../../../api:rtp_sender_interface",
-      "../../../api:rtp_transceiver_direction",
-      "../../../api:scoped_refptr",
-      "../../../api/test/network_emulation",
-      "../../../api/transport:ecn_marking",
-      "../../../api/units:data_rate",
+      "../..:test_support",
       "../../../api/units:time_delta",
-      "../../../media:stream_params",
+      "../../scenario",
+    ]
+  }
+
+  rtc_cc_test("remote_estimate_test") {
+    sources = [ "remote_estimate_test.cc" ]
+    deps = [
+      "..:peer_scenario",
+      "../..:test_support",
+      "../../../api:audio_options_api",
+      "../../../api:jsep",
+      "../../../api/test/network_emulation",
       "../../../modules/rtp_rtcp:rtp_rtcp_format",
       "../../../pc:media_session",
-      "../../../pc:pc_test_utils",
       "../../../pc:session_description",
       "../../../rtc_base:checks",
-      "../../../rtc_base:logging",
     ]
-    if (rtc_enable_protobuf) {
-      deps += [
-        "../../../api/test/network_emulation:network_config_schedule_proto",
-        "../../../api/test/network_emulation:schedulable_network_node_builder",
-      ]
-    }
+  }
+
+  rtc_cc_test("unsignaled_stream_test") {
+    sources = [ "unsignaled_stream_test.cc" ]
+    deps = [
+      "..:peer_scenario",
+      "../..:test_support",
+      "../../../api:jsep",
+      "../../../api:rtp_header_extension_id",
+      "../../../api:rtp_parameters",
+      "../../../api/test/network_emulation",
+      "../../../api/video:video_frame",
+      "../../../media:stream_params",
+      "../../../modules/rtp_rtcp:rtp_rtcp_format",
+      "../../../pc:session_description",
+      "../../../rtc_base:copy_on_write_buffer",
+    ]
   }
 }

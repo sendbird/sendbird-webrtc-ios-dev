@@ -10,6 +10,7 @@
 
 #include "audio/audio_send_stream.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,8 +26,10 @@
 #include "api/call/bitrate_allocation.h"
 #include "api/crypto/frame_encryptor_interface.h"
 #include "api/environment/environment_factory.h"
+#include "api/field_trials.h"
 #include "api/function_view.h"
 #include "api/make_ref_counted.h"
+#include "api/rtp_header_extension_id.h"
 #include "api/rtp_parameters.h"
 #include "api/scoped_refptr.h"
 #include "api/test/mock_frame_encryptor.h"
@@ -40,6 +43,7 @@
 #include "audio/mock_voe_channel_proxy.h"
 #include "call/audio_state.h"
 #include "call/bitrate_allocator.h"
+#include "call/sframe_options.h"
 #include "call/test/mock_bitrate_allocator.h"
 #include "call/test/mock_rtp_transport_controller_send.h"
 #include "modules/audio_device/include/mock_audio_device.h"
@@ -50,11 +54,11 @@
 #include "modules/rtp_rtcp/mocks/mock_network_link_rtcp_observer.h"
 #include "modules/rtp_rtcp/mocks/mock_rtp_rtcp.h"
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
+#include "test/create_test_field_trials.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 #include "test/mock_audio_encoder.h"
 #include "test/mock_audio_encoder_factory.h"
-#include "test/scoped_key_value_config.h"
 #include "test/time_controller/real_time_controller.h"
 
 namespace webrtc {
@@ -63,54 +67,59 @@ namespace {
 
 using ::testing::_;
 using ::testing::AnyNumber;
+using ::testing::ElementsAreArray;
 using ::testing::Eq;
 using ::testing::Field;
 using ::testing::InSequence;
-using ::testing::Invoke;
 using ::testing::Ne;
 using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::StrEq;
 using ::testing::WithArg;
 
-static const float kTolerance = 0.0001f;
+constexpr float kTolerance = 0.0001f;
 
-const uint32_t kSsrc = 1234;
-const char* kCName = "foo_name";
-const int kAudioLevelId = 2;
-const int kTransportSequenceNumberId = 4;
-const int32_t kEchoDelayMedian = 254;
-const int32_t kEchoDelayStdDev = -3;
-const double kDivergentFilterFraction = 0.2f;
-const double kEchoReturnLoss = -65;
-const double kEchoReturnLossEnhancement = 101;
-const double kResidualEchoLikelihood = -1.0f;
-const double kResidualEchoLikelihoodMax = 23.0f;
-const CallSendStatistics kCallStats = {112, 12, 13456, 17890};
+constexpr uint32_t kSsrc = 1234;
+constexpr char kCName[] = "foo_name";
+constexpr std::array<uint32_t, 2> kCsrcs = {5678, 9012};
+constexpr RtpHeaderExtensionId kAudioLevelId(2);
+constexpr RtpHeaderExtensionId kTransportSequenceNumberId(4);
+constexpr int32_t kEchoDelayMedian = 254;
+constexpr int32_t kEchoDelayStdDev = -3;
+constexpr double kDivergentFilterFraction = 0.2f;
+constexpr double kEchoReturnLoss = -65;
+constexpr double kEchoReturnLossEnhancement = 101;
+constexpr double kResidualEchoLikelihood = -1.0f;
+constexpr double kResidualEchoLikelihoodMax = 23.0f;
+constexpr ChannelSendStatistics kChannelStats = {
+    .round_trip_time = TimeDelta::Millis(112),
+    .payload_bytes_sent = 12,
+    .header_and_padding_bytes_sent = 13456,
+    .retransmitted_bytes_sent = 17890};
 constexpr int kFractionLost = 123;
 constexpr int kCumulativeLost = 567;
 constexpr uint32_t kInterarrivalJitter = 132;
-const int kTelephoneEventPayloadType = 123;
-const int kTelephoneEventPayloadFrequency = 65432;
-const int kTelephoneEventCode = 45;
-const int kTelephoneEventDuration = 6789;
+constexpr int kTelephoneEventPayloadType = 123;
+constexpr int kTelephoneEventPayloadFrequency = 65432;
+constexpr int kTelephoneEventCode = 45;
+constexpr int kTelephoneEventDuration = 6789;
 constexpr int kIsacPayloadType = 103;
 const SdpAudioFormat kIsacFormat = {"isac", 16000, 1};
 const SdpAudioFormat kOpusFormat = {"opus", 48000, 2};
 const SdpAudioFormat kG722Format = {"g722", 8000, 1};
 const AudioCodecSpec kCodecSpecs[] = {
-    {kIsacFormat, {16000, 1, 32000, 10000, 32000}},
-    {kOpusFormat, {48000, 1, 32000, 6000, 510000}},
-    {kG722Format, {16000, 1, 64000}}};
+    {.format = kIsacFormat, .info = {16000, 1, 32000, 10000, 32000}},
+    {.format = kOpusFormat, .info = {48000, 1, 32000, 6000, 510000}},
+    {.format = kG722Format, .info = {16000, 1, 64000}}};
 
 // TODO(dklee): This mirrors calculation in audio_send_stream.cc, which
 // should be made more precise in the future. This can be changed when that
 // logic is more accurate.
-const DataSize kOverheadPerPacket = DataSize::Bytes(20 + 8 + 10 + 12);
-const TimeDelta kMinFrameLength = TimeDelta::Millis(20);
-const TimeDelta kMaxFrameLength = TimeDelta::Millis(120);
-const DataRate kMinOverheadRate = kOverheadPerPacket / kMaxFrameLength;
-const DataRate kMaxOverheadRate = kOverheadPerPacket / kMinFrameLength;
+constexpr DataSize kOverheadPerPacket = DataSize::Bytes(20 + 8 + 10 + 12);
+constexpr TimeDelta kMinFrameLength = TimeDelta::Millis(20);
+constexpr TimeDelta kMaxFrameLength = TimeDelta::Millis(120);
+constexpr DataRate kMinOverheadRate = kOverheadPerPacket / kMaxFrameLength;
+constexpr DataRate kMaxOverheadRate = kOverheadPerPacket / kMinFrameLength;
 
 class MockLimitObserver : public BitrateAllocator::LimitObserver {
  public:
@@ -160,18 +169,18 @@ scoped_refptr<MockAudioEncoderFactory> SetupEncoderFactoryMock() {
   return factory;
 }
 
-struct ConfigHelper {
+class ConfigHelper {
+ public:
   ConfigHelper(bool audio_bwe_enabled,
                bool expect_set_encoder_call,
                bool use_null_audio_processing)
-      : stream_config_(/*send_transport=*/nullptr),
+      : field_trials_(CreateTestFieldTrials()),
+        stream_config_(/*send_transport=*/nullptr),
         audio_processing_(
             use_null_audio_processing
                 ? nullptr
                 : make_ref_counted<NiceMock<MockAudioProcessing>>()),
         audio_encoder_(nullptr) {
-    using ::testing::Invoke;
-
     AudioState::Config config;
     config.audio_mixer = AudioMixerImpl::Create();
     config.audio_processing = audio_processing_;
@@ -187,12 +196,12 @@ struct ConfigHelper {
     stream_config_.send_codec_spec =
         AudioSendStream::Config::SendCodecSpec(kIsacPayloadType, kIsacFormat);
     stream_config_.rtp.ssrc = kSsrc;
+    stream_config_.rtp.csrcs.assign(kCsrcs.begin(), kCsrcs.end());
     stream_config_.rtp.c_name = kCName;
     stream_config_.rtp.extensions.push_back(
         RtpExtension(RtpExtension::kAudioLevelUri, kAudioLevelId));
-    if (audio_bwe_enabled) {
-      AddBweToConfig(&stream_config_);
-    }
+    stream_config_.include_in_congestion_control_allocation = audio_bwe_enabled;
+
     stream_config_.encoder_factory = SetupEncoderFactoryMock();
     stream_config_.min_bitrate_bps = 10000;
     stream_config_.max_bitrate_bps = 65000;
@@ -200,10 +209,9 @@ struct ConfigHelper {
 
   std::unique_ptr<internal::AudioSendStream> CreateAudioSendStream() {
     return std::make_unique<internal::AudioSendStream>(
-        CreateEnvironment(&field_trials, time_controller_.GetClock(),
+        CreateEnvironment(&field_trials_, time_controller_.GetClock(),
                           time_controller_.GetTaskQueueFactory()),
         stream_config_, audio_state_, &rtp_transport_, &bitrate_allocator_,
-        std::nullopt,
         std::unique_ptr<voe::ChannelSendInterface>(channel_send_));
   }
 
@@ -217,34 +225,25 @@ struct ConfigHelper {
   RtpTransportControllerSendInterface* transport() { return &rtp_transport_; }
   MockBitrateAllocator* bitrate_allocator() { return &bitrate_allocator_; }
 
-  static void AddBweToConfig(AudioSendStream::Config* config) {
-    config->rtp.extensions.push_back(RtpExtension(
-        RtpExtension::kTransportSequenceNumberUri, kTransportSequenceNumberId));
-  }
-
   void SetupDefaultChannelSend(bool audio_bwe_enabled) {
     EXPECT_TRUE(channel_send_ == nullptr);
     channel_send_ = new ::testing::StrictMock<MockChannelSend>();
-    EXPECT_CALL(*channel_send_, GetRtpRtcp()).WillRepeatedly(Invoke([this]() {
+    EXPECT_CALL(*channel_send_, GetRtpRtcp()).WillRepeatedly([this]() {
       return &this->rtp_rtcp_;
-    }));
+    });
     EXPECT_CALL(rtp_rtcp_, SSRC).WillRepeatedly(Return(kSsrc));
     EXPECT_CALL(*channel_send_, SetRTCP_CNAME(StrEq(kCName))).Times(1);
     EXPECT_CALL(*channel_send_, SetFrameEncryptor(_)).Times(1);
+    EXPECT_CALL(*channel_send_, SetSframeOptions).Times(1);
     EXPECT_CALL(*channel_send_, SetEncoderToPacketizerFrameTransformer(_))
         .Times(1);
     EXPECT_CALL(rtp_rtcp_, SetExtmapAllowMixed(false)).Times(1);
+    EXPECT_CALL(*channel_send_, SetCsrcs(ElementsAreArray(kCsrcs))).Times(1);
     EXPECT_CALL(*channel_send_,
-                SetSendAudioLevelIndicationStatus(true, kAudioLevelId))
+                SetSendAudioLevelIndicationStatus(kAudioLevelId))
         .Times(1);
     EXPECT_CALL(rtp_transport_, GetRtcpObserver)
         .WillRepeatedly(Return(&rtcp_observer_));
-    if (audio_bwe_enabled) {
-      EXPECT_CALL(rtp_rtcp_,
-                  RegisterRtpHeaderExtension(TransportSequenceNumber::Uri(),
-                                             kTransportSequenceNumberId))
-          .Times(1);
-    }
     EXPECT_CALL(*channel_send_,
                 RegisterSenderCongestionControlObjects(&rtp_transport_))
         .Times(1);
@@ -284,10 +283,6 @@ struct ConfigHelper {
   }
 
   void SetupMockForGetStats(bool use_null_audio_processing) {
-    using ::testing::DoAll;
-    using ::testing::SetArgPointee;
-    using ::testing::SetArgReferee;
-
     std::vector<ReportBlockData> report_blocks;
     ReportBlockData block;
     block.set_source_ssrc(780);
@@ -302,7 +297,7 @@ struct ConfigHelper {
 
     EXPECT_TRUE(channel_send_);
     EXPECT_CALL(*channel_send_, GetRTCPStatistics())
-        .WillRepeatedly(Return(kCallStats));
+        .WillRepeatedly(Return(kChannelStats));
     EXPECT_CALL(*channel_send_, GetRemoteRTCPReportBlocks())
         .WillRepeatedly(Return(report_blocks));
     EXPECT_CALL(*channel_send_, GetANAStatistics())
@@ -326,9 +321,10 @@ struct ConfigHelper {
     }
   }
 
-  test::ScopedKeyValueConfig field_trials;
+  FieldTrials& field_trials() { return field_trials_; }
 
  private:
+  FieldTrials field_trials_;
   RealTimeController time_controller_;
   scoped_refptr<AudioState> audio_state_;
   AudioSendStream::Config stream_config_;
@@ -365,6 +361,7 @@ std::unique_ptr<AudioFrame> CreateAudioFrame1kHzSineWave(int16_t audio_level,
 TEST(AudioSendStreamTest, ConfigToString) {
   AudioSendStream::Config config(/*send_transport=*/nullptr);
   config.rtp.ssrc = kSsrc;
+  config.rtp.csrcs.assign(kCsrcs.begin(), kCsrcs.end());
   config.rtp.c_name = kCName;
   config.min_bitrate_bps = 12000;
   config.max_bitrate_bps = 34000;
@@ -380,9 +377,9 @@ TEST(AudioSendStreamTest, ConfigToString) {
       RtpExtension(RtpExtension::kAudioLevelUri, kAudioLevelId));
   config.rtcp_report_interval_ms = 2500;
   EXPECT_EQ(
-      "{rtp: {ssrc: 1234, extmap-allow-mixed: true, extensions: [{uri: "
-      "urn:ietf:params:rtp-hdrext:ssrc-audio-level, id: 2}], "
-      "c_name: foo_name}, rtcp_report_interval_ms: 2500, "
+      "{rtp: {ssrc: 1234, csrcs: [5678, 9012], extmap-allow-mixed: true, "
+      "extensions: [{uri: urn:ietf:params:rtp-hdrext:ssrc-audio-level, "
+      "id: 2}], c_name: foo_name}, rtcp_report_interval_ms: 2500, "
       "send_transport: null, "
       "min_bitrate_bps: 12000, max_bitrate_bps: 34000, has "
       "audio_network_adaptor_config: false, has_dscp: true, "
@@ -390,7 +387,7 @@ TEST(AudioSendStreamTest, ConfigToString) {
       "enable_non_sender_rtt: false, cng_payload_type: 42, "
       "red_payload_type: 43, payload_type: 103, "
       "format: {name: isac, clockrate_hz: 16000, num_channels: 1, "
-      "parameters: {}}}}",
+      "parameters: {}}}, sframe_required: false}",
       config.ToString());
 }
 
@@ -421,6 +418,19 @@ TEST(AudioSendStreamTest, SetMuted) {
   }
 }
 
+TEST(AudioSendStreamTest, SetCsrcs) {
+  for (bool use_null_audio_processing : {false, true}) {
+    ConfigHelper helper(false, true, use_null_audio_processing);
+    auto send_stream = helper.CreateAudioSendStream();
+
+    std::vector<uint32_t> updated_csrcs = {4, 5, 6};
+    helper.config().rtp.csrcs = updated_csrcs;
+    EXPECT_CALL(*helper.channel_send(),
+                SetCsrcs(ElementsAreArray(updated_csrcs)));
+    send_stream->Reconfigure(helper.config(), nullptr);
+  }
+}
+
 TEST(AudioSendStreamTest, AudioBweCorrectObjectsOnChannelProxy) {
   for (bool use_null_audio_processing : {false, true}) {
     ConfigHelper helper(true, true, use_null_audio_processing);
@@ -442,17 +452,17 @@ TEST(AudioSendStreamTest, GetStats) {
     helper.SetupMockForGetStats(use_null_audio_processing);
     AudioSendStream::Stats stats = send_stream->GetStats(true);
     EXPECT_EQ(kSsrc, stats.local_ssrc);
-    EXPECT_EQ(kCallStats.payload_bytes_sent, stats.payload_bytes_sent);
-    EXPECT_EQ(kCallStats.header_and_padding_bytes_sent,
+    EXPECT_EQ(kChannelStats.payload_bytes_sent, stats.payload_bytes_sent);
+    EXPECT_EQ(kChannelStats.header_and_padding_bytes_sent,
               stats.header_and_padding_bytes_sent);
-    EXPECT_EQ(kCallStats.packetsSent, stats.packets_sent);
+    EXPECT_EQ(kChannelStats.packets_sent, stats.packets_sent);
     EXPECT_EQ(stats.packets_lost, kCumulativeLost);
     EXPECT_FLOAT_EQ(stats.fraction_lost, Q8ToFloat(kFractionLost));
     EXPECT_EQ(kIsacFormat.name, stats.codec_name);
     EXPECT_EQ(stats.jitter_ms,
               static_cast<int32_t>(kInterarrivalJitter /
                                    (kIsacFormat.clockrate_hz / 1000)));
-    EXPECT_EQ(kCallStats.rttMs, stats.rtt_ms);
+    EXPECT_EQ(kChannelStats.round_trip_time.ms(), stats.rtt_ms);
     EXPECT_EQ(0, stats.audio_level);
     EXPECT_EQ(0, stats.total_input_energy);
     EXPECT_EQ(0, stats.total_input_duration);
@@ -535,10 +545,10 @@ TEST(AudioSendStreamTest, SendCodecAppliesAudioNetworkAdaptor) {
                                  const SdpAudioFormat& format) {
           auto mock_encoder = SetupAudioEncoderMock(format);
           EXPECT_CALL(*mock_encoder,
-                      EnableAudioNetworkAdaptor(StrEq(kAnaConfigString), _))
+                      EnableAudioNetworkAdaptor(StrEq(kAnaConfigString)))
               .WillOnce(Return(true));
           EXPECT_CALL(*mock_encoder,
-                      EnableAudioNetworkAdaptor(StrEq(kAnaReconfigString), _))
+                      EnableAudioNetworkAdaptor(StrEq(kAnaReconfigString)))
               .WillOnce(Return(true));
           return mock_encoder;
         }));
@@ -567,7 +577,7 @@ TEST(AudioSendStreamTest, AudioNetworkAdaptorReceivesOverhead) {
               *mock_encoder,
               OnReceivedOverhead(Eq(kOverheadPerPacket.bytes<size_t>())));
           EXPECT_CALL(*mock_encoder,
-                      EnableAudioNetworkAdaptor(StrEq(kAnaConfigString), _))
+                      EnableAudioNetworkAdaptor(StrEq(kAnaConfigString)))
               .WillOnce(Return(true));
           // Note: Overhead is received AFTER ANA has been enabled.
           EXPECT_CALL(
@@ -630,7 +640,6 @@ TEST(AudioSendStreamTest, DoesNotPassHigherBitrateThanMaxBitrate) {
         DataRate::BitsPerSec(helper.config().max_bitrate_bps + 5000);
     update.packet_loss_ratio = 0;
     update.round_trip_time = TimeDelta::Millis(50);
-    update.bwe_period = TimeDelta::Millis(6000);
     send_stream->OnBitrateUpdated(update);
   }
 }
@@ -654,8 +663,8 @@ TEST(AudioSendStreamTest, SSBweTargetInRangeRespected) {
 TEST(AudioSendStreamTest, SSBweFieldTrialMinRespected) {
   for (bool use_null_audio_processing : {false, true}) {
     ConfigHelper helper(true, true, use_null_audio_processing);
-    ScopedKeyValueConfig field_trials(
-        helper.field_trials, "WebRTC-Audio-Allocation/min:6kbps,max:64kbps/");
+    helper.field_trials().Set("WebRTC-Audio-Allocation",
+                              "min:6kbps,max:64kbps");
     auto send_stream = helper.CreateAudioSendStream();
     EXPECT_CALL(
         *helper.channel_send(),
@@ -670,8 +679,8 @@ TEST(AudioSendStreamTest, SSBweFieldTrialMinRespected) {
 TEST(AudioSendStreamTest, SSBweFieldTrialMaxRespected) {
   for (bool use_null_audio_processing : {false, true}) {
     ConfigHelper helper(true, true, use_null_audio_processing);
-    ScopedKeyValueConfig field_trials(
-        helper.field_trials, "WebRTC-Audio-Allocation/min:6kbps,max:64kbps/");
+    helper.field_trials().Set("WebRTC-Audio-Allocation",
+                              "min:6kbps,max:64kbps");
     auto send_stream = helper.CreateAudioSendStream();
     EXPECT_CALL(
         *helper.channel_send(),
@@ -686,8 +695,7 @@ TEST(AudioSendStreamTest, SSBweFieldTrialMaxRespected) {
 TEST(AudioSendStreamTest, SSBweWithOverhead) {
   for (bool use_null_audio_processing : {false, true}) {
     ConfigHelper helper(true, true, use_null_audio_processing);
-    ScopedKeyValueConfig field_trials(helper.field_trials,
-                                      "WebRTC-Audio-LegacyOverhead/Disabled/");
+    helper.field_trials().Set("WebRTC-Audio-LegacyOverhead", "Disabled");
     EXPECT_CALL(*helper.rtp_rtcp(), ExpectedPerPacketOverhead)
         .WillRepeatedly(Return(kOverheadPerPacket.bytes<size_t>()));
     EXPECT_CALL(*helper.channel_send(), RegisterPacketOverhead);
@@ -707,10 +715,9 @@ TEST(AudioSendStreamTest, SSBweWithOverhead) {
 TEST(AudioSendStreamTest, SSBweWithOverheadMinRespected) {
   for (bool use_null_audio_processing : {false, true}) {
     ConfigHelper helper(true, true, use_null_audio_processing);
-    ScopedKeyValueConfig field_trials(
-        helper.field_trials,
-        "WebRTC-Audio-LegacyOverhead/Disabled/"
-        "WebRTC-Audio-Allocation/min:6kbps,max:64kbps/");
+    helper.field_trials().Set("WebRTC-Audio-LegacyOverhead", "Disabled");
+    helper.field_trials().Set("WebRTC-Audio-Allocation",
+                              "min:6kbps,max:64kbps");
     EXPECT_CALL(*helper.rtp_rtcp(), ExpectedPerPacketOverhead)
         .WillRepeatedly(Return(kOverheadPerPacket.bytes<size_t>()));
     EXPECT_CALL(*helper.channel_send(), RegisterPacketOverhead);
@@ -728,10 +735,9 @@ TEST(AudioSendStreamTest, SSBweWithOverheadMinRespected) {
 TEST(AudioSendStreamTest, SSBweWithOverheadMaxRespected) {
   for (bool use_null_audio_processing : {false, true}) {
     ConfigHelper helper(true, true, use_null_audio_processing);
-    ScopedKeyValueConfig field_trials(
-        helper.field_trials,
-        "WebRTC-Audio-LegacyOverhead/Disabled/"
-        "WebRTC-Audio-Allocation/min:6kbps,max:64kbps/");
+    helper.field_trials().Set("WebRTC-Audio-LegacyOverhead", "Disabled");
+    helper.field_trials().Set("WebRTC-Audio-Allocation",
+                              "min:6kbps,max:64kbps");
     EXPECT_CALL(*helper.rtp_rtcp(), ExpectedPerPacketOverhead)
         .WillRepeatedly(Return(kOverheadPerPacket.bytes<size_t>()));
     EXPECT_CALL(*helper.channel_send(), RegisterPacketOverhead);
@@ -746,23 +752,6 @@ TEST(AudioSendStreamTest, SSBweWithOverheadMaxRespected) {
   }
 }
 
-TEST(AudioSendStreamTest, ProbingIntervalOnBitrateUpdated) {
-  for (bool use_null_audio_processing : {false, true}) {
-    ConfigHelper helper(false, true, use_null_audio_processing);
-    auto send_stream = helper.CreateAudioSendStream();
-
-    EXPECT_CALL(*helper.channel_send(),
-                OnBitrateAllocation(Field(&BitrateAllocationUpdate::bwe_period,
-                                          Eq(TimeDelta::Millis(5000)))));
-    BitrateAllocationUpdate update;
-    update.target_bitrate =
-        DataRate::BitsPerSec(helper.config().max_bitrate_bps + 5000);
-    update.packet_loss_ratio = 0;
-    update.round_trip_time = TimeDelta::Millis(50);
-    update.bwe_period = TimeDelta::Millis(5000);
-    send_stream->OnBitrateUpdated(update);
-  }
-}
 
 // Test that AudioSendStream doesn't recreate the encoder unnecessarily.
 TEST(AudioSendStreamTest, DontRecreateEncoder) {
@@ -785,16 +774,73 @@ TEST(AudioSendStreamTest, DontRecreateEncoder) {
   }
 }
 
+TEST(AudioSendStreamTest, ConfiguresTransportCcIfExtensionNegotiated) {
+  ConfigHelper helper(true, true, false);
+  helper.config().rtp.extensions.push_back(RtpExtension(
+      RtpExtension::kTransportSequenceNumberUri, kTransportSequenceNumberId));
+
+  EXPECT_CALL(*helper.rtp_rtcp(),
+              RegisterRtpHeaderExtension(TransportSequenceNumber::Uri(),
+                                         kTransportSequenceNumberId))
+      .Times(1);
+  auto send_stream = helper.CreateAudioSendStream();
+}
+
 TEST(AudioSendStreamTest, ReconfigureTransportCcResetsFirst) {
   for (bool use_null_audio_processing : {false, true}) {
     ConfigHelper helper(false, true, use_null_audio_processing);
     auto send_stream = helper.CreateAudioSendStream();
     auto new_config = helper.config();
-    ConfigHelper::AddBweToConfig(&new_config);
+    new_config.rtp.extensions.push_back(RtpExtension(
+        RtpExtension::kTransportSequenceNumberUri, kTransportSequenceNumberId));
 
     EXPECT_CALL(*helper.rtp_rtcp(),
                 RegisterRtpHeaderExtension(TransportSequenceNumber::Uri(),
                                            kTransportSequenceNumberId))
+        .Times(1);
+    {
+      ::testing::InSequence seq;
+      EXPECT_CALL(*helper.channel_send(), ResetSenderCongestionControlObjects())
+          .Times(1);
+      EXPECT_CALL(*helper.channel_send(),
+                  RegisterSenderCongestionControlObjects(helper.transport()))
+          .Times(1);
+    }
+
+    send_stream->Reconfigure(new_config, nullptr);
+  }
+}
+
+TEST(AudioSendStreamTest, ReconfigureTransportCcDeregistersExtension) {
+  for (bool use_null_audio_processing : {false, true}) {
+    ConfigHelper helper(false, true, use_null_audio_processing);
+    helper.config().rtp.extensions.push_back(RtpExtension(
+        RtpExtension::kTransportSequenceNumberUri, kTransportSequenceNumberId));
+
+    EXPECT_CALL(*helper.rtp_rtcp(),
+                RegisterRtpHeaderExtension(TransportSequenceNumber::Uri(),
+                                           kTransportSequenceNumberId))
+        .Times(1);
+    auto send_stream = helper.CreateAudioSendStream();
+
+    // Reconfigure with a different transport-cc extension ID.
+    constexpr RtpHeaderExtensionId kNewTransportSequenceNumberId(
+        kTransportSequenceNumberId.value() + 1);
+    auto new_config = helper.config();
+    new_config.rtp.extensions.clear();
+    new_config.rtp.extensions.push_back(
+        RtpExtension(RtpExtension::kAudioLevelUri, kAudioLevelId));
+    new_config.rtp.extensions.push_back(
+        RtpExtension(RtpExtension::kTransportSequenceNumberUri,
+                     kNewTransportSequenceNumberId));
+
+    // Expect deregistration before re-registration with the new ID.
+    EXPECT_CALL(*helper.rtp_rtcp(), DeregisterSendRtpHeaderExtension(
+                                        TransportSequenceNumber::Uri()))
+        .Times(1);
+    EXPECT_CALL(*helper.rtp_rtcp(),
+                RegisterRtpHeaderExtension(TransportSequenceNumber::Uri(),
+                                           kNewTransportSequenceNumberId))
         .Times(1);
     {
       ::testing::InSequence seq;
@@ -820,7 +866,11 @@ TEST(AudioSendStreamTest, OnTransportOverheadChanged) {
     EXPECT_CALL(*helper.channel_send(), RegisterPacketOverhead);
 
     const size_t transport_overhead_per_packet_bytes = 333;
-    send_stream->SetTransportOverhead(transport_overhead_per_packet_bytes);
+    BitrateAllocationUpdate update;
+    update.packet_overhead =
+        DataSize::Bytes(transport_overhead_per_packet_bytes);
+    EXPECT_CALL(*helper.channel_send(), OnBitrateAllocation);
+    send_stream->OnBitrateUpdated(update);
 
     EXPECT_EQ(transport_overhead_per_packet_bytes,
               send_stream->TestOnlyGetPerPacketOverheadBytes());
@@ -838,15 +888,21 @@ TEST(AudioSendStreamTest, DoesntCallEncoderWhenOverheadUnchanged) {
     // CallEncoder will be called on overhead change.
     EXPECT_CALL(*helper.channel_send(), CallEncoder);
     const size_t transport_overhead_per_packet_bytes = 333;
-    send_stream->SetTransportOverhead(transport_overhead_per_packet_bytes);
+    BitrateAllocationUpdate update;
+    update.packet_overhead =
+        DataSize::Bytes(transport_overhead_per_packet_bytes);
+    EXPECT_CALL(*helper.channel_send(), OnBitrateAllocation).Times(3);
+    send_stream->OnBitrateUpdated(update);
 
     // Set the same overhead again, CallEncoder should not be called again.
     EXPECT_CALL(*helper.channel_send(), CallEncoder).Times(0);
-    send_stream->SetTransportOverhead(transport_overhead_per_packet_bytes);
+    send_stream->OnBitrateUpdated(update);
 
     // New overhead, call CallEncoder again
     EXPECT_CALL(*helper.channel_send(), CallEncoder);
-    send_stream->SetTransportOverhead(transport_overhead_per_packet_bytes + 1);
+    update.packet_overhead =
+        DataSize::Bytes(transport_overhead_per_packet_bytes + 1);
+    send_stream->OnBitrateUpdated(update);
   }
 }
 
@@ -892,12 +948,12 @@ TEST(AudioSendStreamTest, OnAudioAndTransportOverheadChanged) {
     auto new_config = helper.config();
 
     const size_t transport_overhead_per_packet_bytes = 333;
-    send_stream->SetTransportOverhead(transport_overhead_per_packet_bytes);
-
     BitrateAllocationUpdate update;
     update.target_bitrate =
         DataRate::BitsPerSec(helper.config().max_bitrate_bps) +
         kMaxOverheadRate;
+    update.packet_overhead =
+        DataSize::Bytes(transport_overhead_per_packet_bytes);
     EXPECT_CALL(*helper.channel_send(), OnBitrateAllocation);
     send_stream->OnBitrateUpdated(update);
 
@@ -938,16 +994,32 @@ TEST(AudioSendStreamTest, ReconfigureWithFrameEncryptor) {
   }
 }
 
+TEST(AudioSendStreamTest, ReconfigureWithSframeOptions) {
+  ConfigHelper helper(/*audio_bwe_enabled=*/false,
+                      /*expect_set_encoder_call=*/true,
+                      /*use_null_audio_processing=*/false);
+  std::unique_ptr<internal::AudioSendStream> send_stream =
+      helper.CreateAudioSendStream();
+  AudioSendStream::Config new_config = helper.config();
+  const SframeSendOptions options = {.required = true};
+  new_config.sframe_options = options;
+
+  EXPECT_CALL(*helper.channel_send(), SetSframeOptions(Eq(options))).Times(1);
+  send_stream->Reconfigure(new_config, nullptr);
+
+  EXPECT_CALL(*helper.channel_send(), SetSframeOptions).Times(0);
+  send_stream->Reconfigure(new_config, nullptr);
+}
+
 TEST(AudioSendStreamTest, DefaultsHonorsPriorityBitrate) {
   ConfigHelper helper(true, true, true);
-  ScopedKeyValueConfig field_trials(helper.field_trials,
-                                    "WebRTC-Audio-Allocation/prio_rate:20/");
+  helper.field_trials().Set("WebRTC-Audio-Allocation", "prio_rate:20");
   auto send_stream = helper.CreateAudioSendStream();
   EXPECT_CALL(*helper.bitrate_allocator(), AddObserver(send_stream.get(), _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](BitrateAllocatorObserver*, MediaStreamAllocationConfig config) {
             EXPECT_EQ(config.priority_bitrate_bps, 20000);
-          }));
+          });
   EXPECT_CALL(*helper.channel_send(), StartSend());
   send_stream->Start();
   EXPECT_CALL(*helper.channel_send(), StopSend());
@@ -970,15 +1042,14 @@ TEST(AudioSendStreamTest, DefaultsToContributeUnusedBitrate) {
 
 TEST(AudioSendStreamTest, OverridesPriorityBitrate) {
   ConfigHelper helper(true, true, true);
-  ScopedKeyValueConfig field_trials(helper.field_trials,
-                                    "WebRTC-Audio-Allocation/prio_rate:20/"
-                                    "WebRTC-Audio-PriorityBitrate/Disabled/");
+  helper.field_trials().Set("WebRTC-Audio-Allocation", "prio_rate:20");
+  helper.field_trials().Set("WebRTC-Audio-PriorityBitrate", "Disabled");
   auto send_stream = helper.CreateAudioSendStream();
   EXPECT_CALL(*helper.bitrate_allocator(), AddObserver(send_stream.get(), _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](BitrateAllocatorObserver*, MediaStreamAllocationConfig config) {
             EXPECT_EQ(config.priority_bitrate_bps, 0);
-          }));
+          });
   EXPECT_CALL(*helper.channel_send(), StartSend());
   send_stream->Start();
   EXPECT_CALL(*helper.channel_send(), StopSend());
@@ -998,13 +1069,49 @@ TEST(AudioSendStreamTest, UseEncoderBitrateRange) {
       }));
   auto send_stream = helper.CreateAudioSendStream();
   EXPECT_CALL(*helper.bitrate_allocator(), AddObserver(send_stream.get(), _))
-      .WillOnce(Invoke(
+      .WillOnce(
           [&](BitrateAllocatorObserver*, MediaStreamAllocationConfig config) {
             EXPECT_EQ(config.min_bitrate_bps, bitrate_range.first.bps());
             EXPECT_EQ(config.max_bitrate_bps, bitrate_range.second.bps());
-          }));
+          });
   EXPECT_CALL(*helper.channel_send(), StartSend());
   send_stream->Start();
+  EXPECT_CALL(*helper.channel_send(), StopSend());
+  send_stream->Stop();
+}
+
+// Verifies that ReconfigureBitrateObserver() preserves the
+// BitrateAllocator registration when the WebRTC-Audio-ABWENoTWCC field trial
+// is enabled and TWCC is not negotiated for audio (i.e.
+// `include_in_congestion_control_allocation` is false). The Start() path
+// already short-circuits on `allocate_audio_without_feedback_`; this test
+// ensures the Reconfigure() path applies the same short-circuit.
+TEST(AudioSendStreamTest, AbweNoTwccTrialKeepsBaRegistrationOnReconfigure) {
+  ConfigHelper helper(/*audio_bwe_enabled=*/false,
+                      /*expect_set_encoder_call=*/true,
+                      /*use_null_audio_processing=*/true);
+  helper.field_trials().Set("WebRTC-Audio-ABWENoTWCC", "Enabled");
+  auto send_stream = helper.CreateAudioSendStream();
+
+  // Start() registers the stream with the BitrateAllocator.
+  EXPECT_CALL(*helper.bitrate_allocator(), AddObserver(send_stream.get(), _))
+      .Times(1);
+  EXPECT_CALL(*helper.channel_send(), StartSend());
+  send_stream->Start();
+
+  // Reconfigure with a different bitrate range. The observer should be
+  // re-added (update path) and must not be removed.
+  auto new_config = helper.config();
+  new_config.min_bitrate_bps = 12000;
+  new_config.max_bitrate_bps = 80000;
+  EXPECT_CALL(*helper.bitrate_allocator(), AddObserver(send_stream.get(), _))
+      .Times(1);
+  EXPECT_CALL(*helper.bitrate_allocator(), RemoveObserver(send_stream.get()))
+      .Times(0);
+  send_stream->Reconfigure(new_config, nullptr);
+
+  EXPECT_CALL(*helper.bitrate_allocator(), RemoveObserver(send_stream.get()))
+      .Times(1);
   EXPECT_CALL(*helper.channel_send(), StopSend());
   send_stream->Stop();
 }

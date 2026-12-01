@@ -196,8 +196,7 @@ RTC_OBJC_EXPORT
 @property(nonatomic, readonly) RTCIceConnectionState iceConnectionState;
 @property(nonatomic, readonly) RTCPeerConnectionState connectionState;
 @property(nonatomic, readonly) RTCIceGatheringState iceGatheringState;
-@property(nonatomic, readonly, copy) RTC_OBJC_TYPE(RTCConfiguration) *
-    configuration;
+@property(nonatomic, readonly) RTC_OBJC_TYPE(RTCConfiguration) * configuration;
 
 /** Gets all RTCRtpSenders associated with this peer connection.
  *  Note: reading this property returns different instances of RTCRtpSender.
@@ -361,27 +360,6 @@ RTC_OBJC_EXPORT
                       maxSizeInBytes:(int64_t)maxSizeInBytes;
 - (void)stopRtcEventLog;
 
-/** Enables or disables audio playout/recording. When enabled while the audio
- *  device is not playing/recording, WebRTC initializes and starts it again,
- *  for example after the audio unit failed to start.
- *  Same as PeerConnectionInterface::SetAudioPlayout/SetAudioRecording
- *  (Android: PeerConnection.setAudioPlayout/setAudioRecording).
- *
- *  - The setting applies to the audio state shared by every peer connection
- *    created from the same RTCPeerConnectionFactory, not only to this one.
- *    For example, setAudioPlayout:NO also stops playout for the others.
- *  - NO stays in effect: after NO, a newly added audio stream does not start
- *    the audio device until YES is called again.
- *  - Blocks until WebRTC's worker thread handles it, so call it off the main
- *    thread. Do not call it from
- *    -audioSession:audioUnitStartFailedWithError:, which runs on the worker
- *    thread inside the failed start; dispatch to another queue instead, and
- *    restore the audio session category (playAndRecord) before calling YES,
- *    or the start fails again.
- */
-- (void)setAudioPlayout:(BOOL)playout;
-- (void)setAudioRecording:(BOOL)recording;
-
 @end
 
 @interface RTC_OBJC_TYPE (RTCPeerConnection)
@@ -410,7 +388,6 @@ RTC_OBJC_EXPORT
 typedef void (^RTCStatisticsCompletionHandler)(
     RTC_OBJC_TYPE(RTCStatisticsReport) *);
 
-RTC_OBJC_EXPORT
 @interface RTC_OBJC_TYPE (RTCPeerConnection)
 (Stats)
 

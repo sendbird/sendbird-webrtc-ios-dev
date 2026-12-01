@@ -14,14 +14,18 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <cstdint>
+#include <string>
+
 #include "absl/strings/string_view.h"
+#include "api/audio_codecs/audio_format.h"
 #include "api/environment/environment.h"
 #include "api/neteq/neteq.h"
 #include "modules/audio_coding/acm2/acm_resampler.h"
 #include "modules/audio_coding/include/audio_coding_module.h"
+#include "modules/audio_coding/include/audio_coding_module_typedefs.h"
 #include "modules/audio_coding/test/PCMFile.h"
 #include "modules/audio_coding/test/RTPFile.h"
-#include "modules/include/module_common_types.h"
 
 namespace webrtc {
 
@@ -31,7 +35,7 @@ namespace webrtc {
 class TestPacketization : public AudioPacketizationCallback {
  public:
   TestPacketization(RTPStream* rtpStream, uint16_t frequency);
-  ~TestPacketization();
+  ~TestPacketization() override;
   int32_t SendData(AudioFrameType frameType,
                    uint8_t payloadType,
                    uint32_t timeStamp,
@@ -89,6 +93,7 @@ class Receiver {
 
  private:
   PCMFile _pcmFile;
+  std::string _out_file_name;
   int16_t* _playoutBuffer;
   uint16_t _playoutLengthSmpls;
   int32_t _frequency;

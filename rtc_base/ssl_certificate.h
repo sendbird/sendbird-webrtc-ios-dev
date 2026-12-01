@@ -24,6 +24,7 @@
 
 #include "absl/strings/string_view.h"
 #include "rtc_base/buffer.h"
+#include "rtc_base/checks.h"
 #include "rtc_base/system/rtc_export.h"
 
 namespace webrtc {
@@ -126,26 +127,34 @@ class RTC_EXPORT SSLCertChain final {
 
 // SSLCertificateVerifier provides a simple interface to allow third parties to
 // define their own certificate verification code. It is completely independent
-// from the underlying SSL implementation.
+// from the underlying SSL implementation. Even if the verifier accepts a chain,
+// the SSL adapter rejects it if any presented certificate has a distrusted
+// public key (see openssl::IsDistrustedCertificate()).
 class SSLCertificateVerifier {
  public:
   virtual ~SSLCertificateVerifier() = default;
-  // Returns true if the certificate is valid, else false. It is up to the
-  // implementer to define what a valid certificate looks like.
-  virtual bool Verify(const SSLCertificate& certificate) = 0;
+
+  // Verify a complete certificate chain (leaf first, then intermediates).
+  // Default implementation verifies only the leaf certificate for backward
+  // compatibility. New implementations should override VerifyChain() to perform
+  // full chain validation.
+  virtual bool VerifyChain(const SSLCertChain& chain) {
+    if (chain.GetSize() == 0) {
+      return false;
+    }
+    return Verify(chain.Get(0));
+  }
+
+  // Legacy method for verifying a single certificate (the leaf).
+  // TODO(webrtc:451744857): Remove this method once all clients have migrated
+  // to VerifyChain().
+  virtual bool Verify(const SSLCertificate& certificate) {
+    RTC_CHECK_NOTREACHED();
+    return false;
+  }
 };
 
 }  //  namespace webrtc
 
-// Re-export symbols from the webrtc namespace for backwards compatibility.
-// TODO(bugs.webrtc.org/4222596): Remove once all references are updated.
-#ifdef WEBRTC_ALLOW_DEPRECATED_NAMESPACES
-namespace rtc {
-using ::webrtc::SSLCertChain;
-using ::webrtc::SSLCertificate;
-using ::webrtc::SSLCertificateStats;
-using ::webrtc::SSLCertificateVerifier;
-}  // namespace rtc
-#endif  // WEBRTC_ALLOW_DEPRECATED_NAMESPACES
 
 #endif  // RTC_BASE_SSL_CERTIFICATE_H_
