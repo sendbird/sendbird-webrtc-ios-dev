@@ -10,6 +10,20 @@
 
 #include "sdk/android/native_api/video/video_source.h"
 
+#include <jni.h>
+
+#include <optional>
+
+#include "api/environment/environment.h"
+#include "api/make_ref_counted.h"
+#include "api/media_stream_interface.h"
+#include "api/scoped_refptr.h"
+#include "api/video/recordable_encoded_frame.h"
+#include "api/video/video_frame.h"
+#include "api/video/video_sink_interface.h"
+#include "api/video/video_source_interface.h"
+#include "rtc_base/thread.h"
+#include "sdk/android/native_api/jni/scoped_java_ref.h"
 #include "sdk/android/src/jni/android_video_track_source.h"
 #include "sdk/android/src/jni/native_capturer_observer.h"
 
@@ -23,17 +37,19 @@ namespace {
 // VideoTrackSourceInterface.
 class JavaVideoTrackSourceImpl : public JavaVideoTrackSourceInterface {
  public:
-  JavaVideoTrackSourceImpl(JNIEnv* env,
+  JavaVideoTrackSourceImpl(JNIEnv* jni,
                            Thread* signaling_thread,
                            bool is_screencast,
-                           bool align_timestamps)
+                           bool align_timestamps,
+                           std::optional<Environment> env)
       : android_video_track_source_(
             make_ref_counted<jni::AndroidVideoTrackSource>(signaling_thread,
-                                                           env,
+                                                           jni,
                                                            is_screencast,
-                                                           align_timestamps)),
+                                                           align_timestamps,
+                                                           env)),
         native_capturer_observer_(jni::CreateJavaNativeCapturerObserver(
-            env,
+            jni,
             android_video_track_source_)) {}
 
   ScopedJavaLocalRef<jobject> GetJavaVideoCapturerObserver(
@@ -92,9 +108,9 @@ class JavaVideoTrackSourceImpl : public JavaVideoTrackSourceInterface {
   bool SupportsEncodedOutput() const override { return false; }
   void GenerateKeyFrame() override {}
   void AddEncodedSink(
-      VideoSinkInterface<webrtc::RecordableEncodedFrame>* sink) override {}
+      VideoSinkInterface<RecordableEncodedFrame>* sink) override {}
   void RemoveEncodedSink(
-      VideoSinkInterface<webrtc::RecordableEncodedFrame>* sink) override {}
+      VideoSinkInterface<RecordableEncodedFrame>* sink) override {}
 
   scoped_refptr<jni::AndroidVideoTrackSource> android_video_track_source_;
   ScopedJavaGlobalRef<jobject> native_capturer_observer_;
@@ -106,9 +122,10 @@ scoped_refptr<JavaVideoTrackSourceInterface> CreateJavaVideoSource(
     JNIEnv* jni,
     Thread* signaling_thread,
     bool is_screencast,
-    bool align_timestamps) {
+    bool align_timestamps,
+    std::optional<Environment> env) {
   return make_ref_counted<JavaVideoTrackSourceImpl>(
-      jni, signaling_thread, is_screencast, align_timestamps);
+      jni, signaling_thread, is_screencast, align_timestamps, env);
 }
 
 }  // namespace webrtc

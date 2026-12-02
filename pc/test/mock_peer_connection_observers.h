@@ -24,10 +24,9 @@
 #include <utility>
 #include <vector>
 
-#include "api/candidate.h"
+#include "absl/functional/any_invocable.h"
 #include "api/data_channel_interface.h"
 #include "api/jsep.h"
-#include "api/jsep_ice_candidate.h"
 #include "api/legacy_stats_types.h"
 #include "api/make_ref_counted.h"
 #include "api/media_stream_interface.h"
@@ -36,14 +35,20 @@
 #include "api/rtp_receiver_interface.h"
 #include "api/rtp_transceiver_interface.h"
 #include "api/scoped_refptr.h"
+#include "api/sequence_checker.h"
 #include "api/set_local_description_observer_interface.h"
 #include "api/set_remote_description_observer_interface.h"
 #include "api/stats/rtc_stats_collector_callback.h"
 #include "api/stats/rtc_stats_report.h"
+#include "api/task_queue/pending_task_safety_flag.h"
+#include "api/task_queue/task_queue_base.h"
 #include "pc/stream_collection.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/string_encode.h"
 #include "rtc_base/synchronization/mutex.h"
+#include "rtc_base/system/plan_b_only.h"
+#include "rtc_base/task_queue_for_test.h"
+#include "rtc_base/thread.h"
 #include "rtc_base/thread_annotations.h"
 
 namespace webrtc {
@@ -78,7 +83,7 @@ class MockPeerConnectionObserver : public PeerConnectionObserver {
   };
 
   MockPeerConnectionObserver() : remote_streams_(StreamCollection::Create()) {}
-  virtual ~MockPeerConnectionObserver() {}
+  ~MockPeerConnectionObserver() override {}
   void SetPeerConnectionInterface(PeerConnectionInterface* pc) {
     pc_ = pc;
     if (pc) {
@@ -92,17 +97,19 @@ class MockPeerConnectionObserver : public PeerConnectionObserver {
     state_ = new_state;
   }
 
-  MediaStreamInterface* RemoteStream(const std::string& label) {
+  PLAN_B_ONLY MediaStreamInterface* RemoteStream(const std::string& label) {
     return remote_streams_->find(label);
   }
-  StreamCollectionInterface* remote_streams() const {
+  PLAN_B_ONLY StreamCollectionInterface* remote_streams() const {
     return remote_streams_.get();
   }
-  void OnAddStream(scoped_refptr<MediaStreamInterface> stream) override {
+  PLAN_B_ONLY void OnAddStream(
+      scoped_refptr<MediaStreamInterface> stream) override {
     last_added_stream_ = stream;
     remote_streams_->AddStream(stream);
   }
-  void OnRemoveStream(scoped_refptr<MediaStreamInterface> stream) override {
+  PLAN_B_ONLY void OnRemoveStream(
+      scoped_refptr<MediaStreamInterface> stream) override {
     last_removed_stream_ = stream;
     remote_streams_->RemoveStream(stream.get());
   }
@@ -135,19 +142,48 @@ class MockPeerConnectionObserver : public PeerConnectionObserver {
     ice_gathering_complete_ =
         new_state == PeerConnectionInterface::kIceGatheringComplete;
     callback_triggered_ = true;
+    if (ice_gathering_complete_ && ice_gathering_complete_callback_) {
+      // In case the callback modifies `ice_gathering_complete_callback_`.
+      auto cb = std::move(ice_gathering_complete_callback_);
+      ice_gathering_complete_callback_ = nullptr;
+      std::move(cb)();
+    }
   }
-  void OnIceCandidate(const IceCandidateInterface* candidate) override {
+
+  void SetIceGatheringCompleteCallback(absl::AnyInvocable<void() &&> callback) {
+    ice_gathering_complete_callback_ = std::move(callback);
+  }
+  void OnIceCandidate(const IceCandidate* candidate) override {
     RTC_DCHECK(pc_);
-    candidates_.push_back(std::make_unique<JsepIceCandidate>(
+    candidates_.push_back(std::make_unique<IceCandidate>(
         candidate->sdp_mid(), candidate->sdp_mline_index(),
         candidate->candidate()));
     callback_triggered_ = true;
+    if (on_ice_candidate_callback_) {
+      absl::AnyInvocable<void() &&> cb = std::move(on_ice_candidate_callback_);
+      on_ice_candidate_callback_ = nullptr;
+      std::move(cb)();
+    }
   }
 
-  void OnIceCandidatesRemoved(
-      const std::vector<Candidate>& candidates) override {
-    num_candidates_removed_++;
+  void SetOnIceCandidateCallback(absl::AnyInvocable<void() &&> callback) {
+    on_ice_candidate_callback_ = std::move(callback);
+  }
+
+  void OnIceCandidateRemoved(const IceCandidate* candidate) override {
+    ++num_candidates_removed_;
     callback_triggered_ = true;
+    if (on_ice_candidate_removed_callback_) {
+      absl::AnyInvocable<void() &&> cb =
+          std::move(on_ice_candidate_removed_callback_);
+      on_ice_candidate_removed_callback_ = nullptr;
+      std::move(cb)();
+    }
+  }
+
+  void SetOnIceCandidateRemovedCallback(
+      absl::AnyInvocable<void() &&> callback) {
+    on_ice_candidate_removed_callback_ = std::move(callback);
   }
 
   void OnIceConnectionReceivingChange(bool receiving) override {
@@ -198,18 +234,18 @@ class MockPeerConnectionObserver : public PeerConnectionObserver {
 
   // Returns the id of the last added stream.
   // Empty string if no stream have been added.
-  std::string GetLastAddedStreamId() {
-    if (last_added_stream_.get())
+  PLAN_B_ONLY std::string GetLastAddedStreamId() {
+    if (last_added_stream_)
       return last_added_stream_->id();
     return "";
   }
-  std::string GetLastRemovedStreamId() {
-    if (last_removed_stream_.get())
+  PLAN_B_ONLY std::string GetLastRemovedStreamId() {
+    if (last_removed_stream_)
       return last_removed_stream_->id();
     return "";
   }
 
-  IceCandidateInterface* last_candidate() {
+  IceCandidate* last_candidate() {
     if (candidates_.empty()) {
       return nullptr;
     } else {
@@ -217,16 +253,16 @@ class MockPeerConnectionObserver : public PeerConnectionObserver {
     }
   }
 
-  std::vector<const IceCandidateInterface*> GetAllCandidates() {
-    std::vector<const IceCandidateInterface*> candidates;
+  std::vector<const IceCandidate*> GetAllCandidates() {
+    std::vector<const IceCandidate*> candidates;
     for (const auto& candidate : candidates_) {
       candidates.push_back(candidate.get());
     }
     return candidates;
   }
 
-  std::vector<IceCandidateInterface*> GetCandidatesByMline(int mline_index) {
-    std::vector<IceCandidateInterface*> candidates;
+  std::vector<IceCandidate*> GetCandidatesByMline(int mline_index) {
+    std::vector<IceCandidate*> candidates;
     for (const auto& candidate : candidates_) {
       if (candidate->sdp_mline_index() == mline_index) {
         candidates.push_back(candidate.get());
@@ -237,6 +273,8 @@ class MockPeerConnectionObserver : public PeerConnectionObserver {
 
   bool legacy_renegotiation_needed() const { return renegotiation_needed_; }
   void clear_legacy_renegotiation_needed() { renegotiation_needed_ = false; }
+
+  bool ice_gathering_complete() const { return ice_gathering_complete_; }
 
   bool has_negotiation_needed_event() {
     return latest_negotiation_needed_event_.has_value();
@@ -250,12 +288,15 @@ class MockPeerConnectionObserver : public PeerConnectionObserver {
 
   scoped_refptr<PeerConnectionInterface> pc_;
   PeerConnectionInterface::SignalingState state_;
-  std::vector<std::unique_ptr<IceCandidateInterface>> candidates_;
+  std::vector<std::unique_ptr<IceCandidate>> candidates_;
   scoped_refptr<DataChannelInterface> last_datachannel_;
   scoped_refptr<StreamCollection> remote_streams_;
   bool renegotiation_needed_ = false;
   std::optional<uint32_t> latest_negotiation_needed_event_;
   bool ice_gathering_complete_ = false;
+  absl::AnyInvocable<void() &&> ice_gathering_complete_callback_;
+  absl::AnyInvocable<void() &&> on_ice_candidate_callback_;
+  absl::AnyInvocable<void() &&> on_ice_candidate_removed_callback_;
   bool ice_connected_ = false;
   bool callback_triggered_ = false;
   int num_added_tracks_ = 0;
@@ -275,41 +316,46 @@ class MockCreateSessionDescriptionObserver
  public:
   MockCreateSessionDescriptionObserver()
       : called_(false),
-        error_("MockCreateSessionDescriptionObserver not called") {}
-  virtual ~MockCreateSessionDescriptionObserver() {}
+        error_("MockCreateSessionDescriptionObserver not called"),
+        desc_(nullptr) {}
+  explicit MockCreateSessionDescriptionObserver(
+      absl::AnyInvocable<void()> quit_closure)
+      : quit_closure_(std::move(quit_closure)),
+        called_(false),
+        error_("MockCreateSessionDescriptionObserver not called"),
+        desc_(nullptr) {}
+  ~MockCreateSessionDescriptionObserver() override {}
   void OnSuccess(SessionDescriptionInterface* desc) override {
-    MutexLock lock(&mutex_);
     called_ = true;
     error_ = "";
     desc_.reset(desc);
+    if (quit_closure_)
+      std::move(quit_closure_)();
   }
   void OnFailure(RTCError error) override {
-    MutexLock lock(&mutex_);
     called_ = true;
     error_ = error.message();
+    if (quit_closure_)
+      std::move(quit_closure_)();
   }
   bool called() const {
-    MutexLock lock(&mutex_);
     return called_;
   }
   bool result() const {
-    MutexLock lock(&mutex_);
     return error_.empty();
   }
   const std::string& error() const {
-    MutexLock lock(&mutex_);
     return error_;
   }
   std::unique_ptr<SessionDescriptionInterface> MoveDescription() {
-    MutexLock lock(&mutex_);
     return std::move(desc_);
   }
 
  private:
-  mutable Mutex mutex_;
-  bool called_ RTC_GUARDED_BY(mutex_);
-  std::string error_ RTC_GUARDED_BY(mutex_);
-  std::unique_ptr<SessionDescriptionInterface> desc_ RTC_GUARDED_BY(mutex_);
+  absl::AnyInvocable<void()> quit_closure_;
+  bool called_;
+  std::string error_;
+  std::unique_ptr<SessionDescriptionInterface> desc_;
 };
 
 class MockSetSessionDescriptionObserver : public SetSessionDescriptionObserver {
@@ -353,42 +399,72 @@ class MockSetSessionDescriptionObserver : public SetSessionDescriptionObserver {
   std::string error_;
 };
 
-class FakeSetLocalDescriptionObserver
-    : public SetLocalDescriptionObserverInterface {
+// Base implementation class for fake local/remote description
+// observer classes. Handles the case where the usage of the observer class
+// is not on the same thread as the callback comes in on. In that case
+// a task is posted to the original test thread to set the error variable.
+// This is to be compatible with polling `WaitUntil` loops that poll the
+// `called()` state from the test thread. If the callback were to be
+// allowed to change the called() state, then we'd be checking and modifying
+// the state of the `error_` variable on two different thread without
+// synchronization, which is a problem.
+class FakeDescriptionObserver {
  public:
-  bool called() const { return error_.has_value(); }
+  FakeDescriptionObserver() : thread_(Thread::Current()) {
+    RTC_DCHECK(thread_);
+  }
+
+  bool called() const {
+    RTC_DCHECK_RUN_ON(thread_);
+    return error_.has_value();
+  }
+
   RTCError& error() {
+    RTC_DCHECK_RUN_ON(thread_);
     RTC_DCHECK(error_.has_value());
     return *error_;
   }
 
-  // SetLocalDescriptionObserverInterface implementation.
-  void OnSetLocalDescriptionComplete(RTCError error) override {
-    error_ = std::move(error);
+ protected:
+  void OnCallback(RTCError error) {
+    if (Thread::Current() == thread_) {
+      RTC_DCHECK_RUN_ON(thread_);
+      error_ = std::move(error);
+    } else {
+      thread_->PostTask([this, error = std::move(error)]() mutable {
+        RTC_DCHECK_RUN_ON(thread_);
+        error_ = std::move(error);
+      });
+    }
   }
 
  private:
-  // Set on complete, on success this is set to an RTCError::OK() error.
-  std::optional<RTCError> error_;
+  Thread* const thread_;
+  std::optional<RTCError> error_ RTC_GUARDED_BY(thread_);
+};
+
+class FakeSetLocalDescriptionObserver
+    : public SetLocalDescriptionObserverInterface,
+      public FakeDescriptionObserver {
+ public:
+  FakeSetLocalDescriptionObserver() = default;
+
+ private:
+  void OnSetLocalDescriptionComplete(RTCError error) override {
+    OnCallback(std::move(error));
+  }
 };
 
 class FakeSetRemoteDescriptionObserver
-    : public SetRemoteDescriptionObserverInterface {
+    : public SetRemoteDescriptionObserverInterface,
+      public FakeDescriptionObserver {
  public:
-  bool called() const { return error_.has_value(); }
-  RTCError& error() {
-    RTC_DCHECK(error_.has_value());
-    return *error_;
-  }
-
-  // SetRemoteDescriptionObserverInterface implementation.
-  void OnSetRemoteDescriptionComplete(RTCError error) override {
-    error_ = std::move(error);
-  }
+  FakeSetRemoteDescriptionObserver() = default;
 
  private:
-  // Set on complete, on success this is set to an RTCError::OK() error.
-  std::optional<RTCError> error_;
+  void OnSetRemoteDescriptionComplete(RTCError error) override {
+    OnCallback(std::move(error));
+  }
 };
 
 class MockDataChannelObserver : public DataChannelObserver {
@@ -398,66 +474,142 @@ class MockDataChannelObserver : public DataChannelObserver {
     bool binary;
   };
 
-  explicit MockDataChannelObserver(DataChannelInterface* channel)
-      : channel_(channel) {
-    channel_->RegisterObserver(this);
-    states_.push_back(channel_->state());
+  MockDataChannelObserver(TaskQueueBase* network_thread,
+                          DataChannelInterface* channel)
+      : signaling_thread_(TaskQueueBase::Current()),
+        network_thread_(network_thread),
+        channel_(channel) {
+    RTC_DCHECK(signaling_thread_ != nullptr);
+    RTC_DCHECK(network_thread_ != nullptr);
+    // Record the initial state and register on the network thread so that a
+    // state change can't happen in between.
+    SendTask(network_thread_, [&] {
+      RTC_DCHECK_RUN_ON(network_thread_);
+      states_.push_back(channel_->state());
+      channel_->RegisterObserver(this);
+    });
   }
-  virtual ~MockDataChannelObserver() { channel_->UnregisterObserver(); }
+  ~MockDataChannelObserver() override { channel_->UnregisterObserver(); }
 
-  void OnBufferedAmountChange(uint64_t previous_amount) override {}
+  void OnBufferedAmountChange(uint64_t previous_amount) override {
+    RTC_DCHECK_RUN_ON(network_thread_);
+  }
+  void OnMaxMessageSize(int max_message_size) override {
+    RTC_DCHECK_RUN_ON(network_thread_);
+  }
 
   void OnStateChange() override {
-    states_.push_back(channel_->state());
-    if (state_change_callback_) {
-      state_change_callback_(states_.back());
-    }
+    RTC_DCHECK_RUN_ON(network_thread_);
+    DataChannelInterface::DataState new_state = channel_->state();
+    states_.push_back(new_state);
+    signaling_thread_->PostTask(
+        SafeTask(signaling_safety_.flag(), [this, new_state] {
+          RTC_DCHECK_RUN_ON(signaling_thread_);
+          if (state_change_callback_) {
+            state_change_callback_(new_state);
+          }
+        }));
   }
 
   void OnMessage(const DataBuffer& buffer) override {
+    RTC_DCHECK_RUN_ON(network_thread_);
     messages_.push_back(
-        {std::string(buffer.data.data<char>(), buffer.data.size()),
-         buffer.binary});
+        {.data = std::string(buffer.data.data<char>(), buffer.data.size()),
+         .binary = buffer.binary});
+    signaling_thread_->PostTask(
+        SafeTask(signaling_safety_.flag(), [this, buffer] {
+          RTC_DCHECK_RUN_ON(signaling_thread_);
+          if (on_message_callback_) {
+            on_message_callback_(buffer);
+          }
+        }));
   }
+
+  bool IsOkToCallOnTheNetworkThread() override { return true; }
 
   bool IsOpen() const { return state() == DataChannelInterface::kOpen; }
-  std::vector<Message> messages() const { return messages_; }
+  std::vector<Message> messages() const {
+    std::vector<Message> result;
+    SendTask(network_thread_, [&] {
+      RTC_DCHECK_RUN_ON(network_thread_);
+      result = messages_;
+    });
+    return result;
+  }
   std::string last_message() const {
-    if (messages_.empty())
-      return {};
-
-    return messages_.back().data;
+    std::string result;
+    SendTask(network_thread_, [&] {
+      RTC_DCHECK_RUN_ON(network_thread_);
+      result = messages_.empty() ? std::string() : messages_.back().data;
+    });
+    return result;
   }
   bool last_message_is_binary() const {
-    if (messages_.empty())
-      return false;
-    return messages_.back().binary;
+    bool result;
+    SendTask(network_thread_, [&] {
+      RTC_DCHECK_RUN_ON(network_thread_);
+      result = !messages_.empty() && messages_.back().binary;
+    });
+    return result;
   }
-  size_t received_message_count() const { return messages_.size(); }
+  size_t received_message_count() const {
+    size_t result;
+    SendTask(network_thread_, [&] {
+      RTC_DCHECK_RUN_ON(network_thread_);
+      result = messages_.size();
+    });
+    return result;
+  }
 
-  DataChannelInterface::DataState state() const { return states_.back(); }
-  const std::vector<DataChannelInterface::DataState>& states() const {
-    return states_;
+  DataChannelInterface::DataState state() const {
+    DataChannelInterface::DataState result;
+    SendTask(network_thread_, [&] {
+      RTC_DCHECK_RUN_ON(network_thread_);
+      result = states_.back();
+    });
+    return result;
+  }
+  std::vector<DataChannelInterface::DataState> states() const {
+    std::vector<DataChannelInterface::DataState> result;
+    SendTask(network_thread_, [&] {
+      RTC_DCHECK_RUN_ON(network_thread_);
+      result = states_;
+    });
+    return result;
   }
 
   void set_state_change_callback(
       std::function<void(DataChannelInterface::DataState)> func) {
+    RTC_DCHECK_RUN_ON(signaling_thread_);
     state_change_callback_ = std::move(func);
   }
 
+  void set_on_message_callback(
+      absl::AnyInvocable<void(const DataBuffer&)> func) {
+    RTC_DCHECK_RUN_ON(signaling_thread_);
+    on_message_callback_ = std::move(func);
+  }
+
  private:
-  scoped_refptr<DataChannelInterface> channel_;
-  std::vector<DataChannelInterface::DataState> states_;
-  std::vector<Message> messages_;
-  std::function<void(DataChannelInterface::DataState)> state_change_callback_;
+  TaskQueueBase* const signaling_thread_;
+  TaskQueueBase* const network_thread_;
+  const scoped_refptr<DataChannelInterface> channel_;
+  std::vector<DataChannelInterface::DataState> states_
+      RTC_GUARDED_BY(network_thread_);
+  std::vector<Message> messages_ RTC_GUARDED_BY(network_thread_);
+  std::function<void(DataChannelInterface::DataState)> state_change_callback_
+      RTC_GUARDED_BY(signaling_thread_);
+  absl::AnyInvocable<void(const DataBuffer&)> on_message_callback_
+      RTC_GUARDED_BY(signaling_thread_);
+  ScopedTaskSafety signaling_safety_;
 };
 
 class MockStatsObserver : public StatsObserver {
  public:
   MockStatsObserver() : called_(false), stats_() {}
-  virtual ~MockStatsObserver() {}
+  ~MockStatsObserver() override {}
 
-  virtual void OnComplete(const StatsReports& reports) {
+  void OnComplete(const StatsReports& reports) override {
     RTC_CHECK(!called_);
     called_ = true;
     stats_.Clear();

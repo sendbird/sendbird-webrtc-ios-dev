@@ -22,6 +22,8 @@
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
+#include "api/video/corruption_detection/frame_instrumentation_evaluation.h"
 #include "api/video/video_codec_type.h"
 #include "api/video/video_content_type.h"
 #include "api/video/video_frame.h"
@@ -37,7 +39,6 @@
 #include "rtc_base/numerics/running_statistics.h"
 #include "rtc_base/numerics/sample_counter.h"
 #include "rtc_base/rate_statistics.h"
-#include "rtc_base/rate_tracker.h"
 #include "rtc_base/system/no_unique_address.h"
 #include "rtc_base/thread_annotations.h"
 #include "video/stats_counter.h"
@@ -55,7 +56,8 @@ struct VideoFrameMetaData;
 
 class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
                                public RtcpCnameCallback,
-                               public RtcpPacketTypeCounterObserver {
+                               public RtcpPacketTypeCounterObserver,
+                               public CorruptionScoreObserver {
  public:
   ReceiveStatisticsProxy(uint32_t remote_ssrc,
                          Clock* clock,
@@ -68,7 +70,8 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
                       std::optional<uint8_t> qp,
                       TimeDelta decode_time,
                       VideoContentType content_type,
-                      VideoFrameType frame_type);
+                      VideoFrameType frame_type,
+                      const TimingFrameInfo& timing_frame_info);
 
   // Called asyncronously on the worker thread as a result of a call to the
   // above OnDecodedFrame method, which is called back on the thread where
@@ -80,6 +83,7 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
                       TimeDelta assembly_time,
                       VideoContentType content_type,
                       VideoFrameType frame_type);
+  void OnTimingFrameInfoUpdated(const TimingFrameInfo& info);
 
   void OnSyncOffsetUpdated(int64_t video_playout_ntp_ms,
                            int64_t sync_offset_ms,
@@ -91,6 +95,8 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
   void OnPreDecode(VideoCodecType codec_type, int qp);
 
   void OnUniqueFramesCounted(int num_unique_frames);
+
+  void OnPlayoutDelay(std::optional<VideoPlayoutDelay> playout_delay);
 
   // Indicates video stream has been paused (no incoming packets).
   void OnStreamInactive();
@@ -109,13 +115,12 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
                                    int jitter_delay_ms,
                                    int min_playout_delay_ms,
                                    int render_delay_ms) override;
-  void OnTimingFrameInfoUpdated(const TimingFrameInfo& info) override;
 
   // Implements RtcpCnameCallback.
   void OnCname(uint32_t ssrc, absl::string_view cname) override;
 
   void OnCorruptionScore(double corruption_score,
-                         VideoContentType content_type);
+                         VideoContentType content_type) override;
 
   // Implements RtcpPacketTypeCounterObserver.
   void RtcpPacketTypesCounterUpdated(
@@ -144,8 +149,6 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
     ContentSpecificStats();
     ~ContentSpecificStats();
 
-    void Add(const ContentSpecificStats& other);
-
     SampleCounter e2e_delay_counter;
     SampleCounter interframe_delay_counter;
     int64_t flow_duration_ms = 0;
@@ -165,7 +168,7 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
       int64_t now_ms) const;
 
   Clock* const clock_;
-  const int64_t start_ms_;
+  const Timestamp start_;
 
   // Note: The `stats_.rtp_stats` member is not used or populated by this class.
   mutable VideoReceiveStreamInterface::Stats stats_
@@ -174,8 +177,8 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
   const uint32_t remote_ssrc_;
   RateStatistics decode_fps_estimator_ RTC_GUARDED_BY(main_thread_);
   RateStatistics renders_fps_estimator_ RTC_GUARDED_BY(main_thread_);
-  RateTracker render_fps_tracker_ RTC_GUARDED_BY(main_thread_);
-  RateTracker render_pixel_tracker_ RTC_GUARDED_BY(main_thread_);
+  Timestamp first_frame_rendered_ RTC_GUARDED_BY(main_thread_);
+  int64_t total_render_sqrt_pixels_ RTC_GUARDED_BY(main_thread_);
   SampleCounter sync_offset_counter_ RTC_GUARDED_BY(main_thread_);
   SampleCounter decode_time_counter_ RTC_GUARDED_BY(main_thread_);
   SampleCounter jitter_delay_counter_ RTC_GUARDED_BY(main_thread_);
@@ -201,7 +204,7 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
   std::optional<int64_t> last_decoded_frame_time_ms_
       RTC_GUARDED_BY(main_thread_);
   size_t num_delayed_frames_rendered_ RTC_GUARDED_BY(main_thread_);
-  int64_t sum_missed_render_deadline_ms_ RTC_GUARDED_BY(main_thread_);
+  TimeDelta sum_missed_render_deadline_ RTC_GUARDED_BY(main_thread_);
   // Mutable because calling Max() on MovingMaxCounter is not const. Yet it is
   // called from const GetStats().
   mutable MovingMaxCounter<TimingFrameInfo> timing_frame_info_counter_
@@ -211,6 +214,7 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
       RTC_GUARDED_BY(main_thread_);
   std::optional<int64_t> last_estimated_playout_time_ms_
       RTC_GUARDED_BY(main_thread_);
+  int playout_delay_mode_bitmask_ RTC_GUARDED_BY(main_thread_) = 0;
 
   // The thread on which this instance is constructed and some of its main
   // methods are invoked on such as GetStats().

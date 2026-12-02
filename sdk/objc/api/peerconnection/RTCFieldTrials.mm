@@ -14,14 +14,13 @@
 
 #import "base/RTCLogging.h"
 
-#include "system_wrappers/include/field_trial.h"
+#include "api/environment/deprecated_global_field_trials.h"
 
 NSString *const kRTCFieldTrialAudioForceABWENoTWCCKey =
     @"WebRTC-Audio-ABWENoTWCC";
 NSString *const kRTCFieldTrialFlexFec03AdvertisedKey =
     @"WebRTC-FlexFEC-03-Advertised";
 NSString *const kRTCFieldTrialFlexFec03Key = @"WebRTC-FlexFEC-03";
-NSString *const kRTCFieldTrialH264HighProfileKey = @"WebRTC-H264HighProfile";
 NSString *const kRTCFieldTrialMinimizeResamplingOnMobileKey =
     @"WebRTC-Audio-MinimizeResamplingOnMobile";
 NSString *const kRTCFieldTrialUseNWPathMonitor =
@@ -58,5 +57,5 @@ void RTCInitFieldTrialDictionary(
     RTCLogError(@"Failed to convert field trial string.");
     return;
   }
-  webrtc::field_trial::InitFieldTrialsFromString(gFieldTrialInitString);
+  webrtc::DeprecatedGlobalFieldTrials::Set(gFieldTrialInitString);
 }

@@ -10,11 +10,20 @@
 
 #include "sdk/android/src/jni/video_frame.h"
 
+#include <jni.h>
+
+#include <cstdint>
+
+#include "api/make_ref_counted.h"
 #include "api/scoped_refptr.h"
-#include "common_video/include/video_frame_buffer.h"
+#include "api/video/video_frame.h"
+#include "api/video/video_frame_buffer.h"
+#include "api/video/video_rotation.h"
+#include "rtc_base/checks.h"
 #include "rtc_base/time_utils.h"
 #include "sdk/android/generated_video_jni/VideoFrame_jni.h"
-#include "sdk/android/src/jni/jni_helpers.h"
+#include "sdk/android/native_api/jni/scoped_java_ref.h"
+#include "sdk/android/src/jni/jvm.h"
 #include "sdk/android/src/jni/wrapped_native_i420_buffer.h"
 
 namespace webrtc {
@@ -302,8 +311,12 @@ ScopedJavaLocalRef<jobject> NativeToJavaVideoFrame(JNIEnv* jni,
         jni, j_video_frame_buffer, static_cast<jint>(frame.rotation()),
         static_cast<jlong>(frame.timestamp_us() * kNumNanosecsPerMicrosec));
   } else {
+    auto i420_buffer = buffer->ToI420();
+    if (!i420_buffer) {
+      return nullptr;
+    }
     return Java_VideoFrame_Constructor(
-        jni, WrapI420Buffer(jni, buffer->ToI420()),
+        jni, WrapI420Buffer(jni, i420_buffer),
         static_cast<jint>(frame.rotation()),
         static_cast<jlong>(frame.timestamp_us() * kNumNanosecsPerMicrosec));
   }
@@ -315,3 +328,5 @@ void ReleaseJavaVideoFrame(JNIEnv* jni, const JavaRef<jobject>& j_video_frame) {
 
 }  // namespace jni
 }  // namespace webrtc
+
+DEFINE_JNI(VideoFrame)

@@ -12,39 +12,55 @@
 #define VIDEO_VIDEO_STREAM_ENCODER_H_
 
 #include <atomic>
-#include <map>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <memory>
-#include <string>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/container/inlined_vector.h"
 #include "api/adaptation/resource.h"
 #include "api/environment/environment.h"
+#include "api/fec_controller_override.h"
+#include "api/rtp_parameters.h"
 #include "api/rtp_sender_interface.h"
+#include "api/scoped_refptr.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
+#include "api/task_queue/task_queue_base.h"
 #include "api/units/data_rate.h"
+#include "api/units/data_size.h"
+#include "api/units/timestamp.h"
+#include "api/video/corruption_detection/frame_instrumentation_generator.h"
 #include "api/video/encoded_image.h"
+#include "api/video/video_adaptation_counters.h"
+#include "api/video/video_adaptation_reason.h"
+#include "api/video/video_bitrate_allocation.h"
 #include "api/video/video_bitrate_allocator.h"
-#include "api/video/video_rotation.h"
-#include "api/video/video_sink_interface.h"
+#include "api/video/video_frame.h"
+#include "api/video/video_frame_buffer.h"
+#include "api/video/video_frame_type.h"
+#include "api/video/video_source_interface.h"
 #include "api/video/video_stream_encoder_settings.h"
 #include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_encoder.h"
+#include "api/video_codecs/video_encoder_factory.h"
 #include "call/adaptation/adaptation_constraint.h"
-#include "call/adaptation/resource_adaptation_processor.h"
 #include "call/adaptation/resource_adaptation_processor_interface.h"
 #include "call/adaptation/video_source_restrictions.h"
+#include "call/adaptation/video_stream_adapter.h"
 #include "call/adaptation/video_stream_input_state_provider.h"
 #include "modules/video_coding/utility/frame_dropper.h"
 #include "modules/video_coding/utility/qp_parser.h"
+#include "rtc_base/experiments/encoder_speed_experiment.h"
 #include "rtc_base/experiments/rate_control_settings.h"
-#include "rtc_base/numerics/exp_filter.h"
-#include "rtc_base/race_checker.h"
-#include "rtc_base/rate_statistics.h"
+#include "rtc_base/synchronization/mutex.h"
 #include "rtc_base/thread_annotations.h"
+#include "video/adaptation/overuse_frame_detector.h"
 #include "video/adaptation/video_stream_encoder_resource_manager.h"
-#include "video/corruption_detection/frame_instrumentation_generator.h"
+#include "video/config/video_encoder_config.h"
 #include "video/encoder_bitrate_adjuster.h"
 #include "video/frame_cadence_adapter.h"
 #include "video/frame_encode_metadata_writer.h"
@@ -67,32 +83,39 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
                            private EncodedImageCallback,
                            public VideoSourceRestrictionsListener {
  public:
-  // TODO(bugs.webrtc.org/12000): Reporting of VideoBitrateAllocation is being
-  // deprecated. Instead VideoLayersAllocation should be reported.
   enum class BitrateAllocationCallbackType {
-    kVideoBitrateAllocation,
-    kVideoBitrateAllocationWhenScreenSharing,
+    kNone,
     kVideoLayersAllocation
   };
+
+  // Adaptation resources and constraints to register while constructing the
+  // encoder. Only used by tests; production code leaves this empty.
+  // TODO(eshr): Move all adaptation tests out of VideoStreamEncoder tests.
+  struct AdaptationInjectionsForTest {
+    std::vector<std::pair<scoped_refptr<Resource>, VideoAdaptationReason>>
+        resources;
+    std::vector<AdaptationConstraint*> constraints;
+  };
+
   VideoStreamEncoder(
       const Environment& env,
       uint32_t number_of_cores,
       VideoStreamEncoderObserver* encoder_stats_observer,
-      const VideoStreamEncoderSettings& settings,
+      VideoStreamEncoderSettings settings,
       std::unique_ptr<OveruseFrameDetector> overuse_detector,
       std::unique_ptr<FrameCadenceAdapterInterface> frame_cadence_adapter,
-      std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter>
-          encoder_queue,
+      std::unique_ptr<TaskQueueBase, TaskQueueDeleter> encoder_queue,
       BitrateAllocationCallbackType allocation_cb_type,
-      webrtc::VideoEncoderFactory::EncoderSelectorInterface* encoder_selector =
-          nullptr);
+      scoped_refptr<VideoEncoderFactory::EncoderSelectorInterface>
+          encoder_selector = nullptr,
+      EncoderSwitchRequestCallback encoder_switch_request_callback = nullptr,
+      AdaptationInjectionsForTest adaptation_injections_for_test = {});
   ~VideoStreamEncoder() override;
 
   VideoStreamEncoder(const VideoStreamEncoder&) = delete;
   VideoStreamEncoder& operator=(const VideoStreamEncoder&) = delete;
 
   void AddAdaptationResource(scoped_refptr<Resource> resource) override;
-  std::vector<scoped_refptr<Resource>> GetAdaptationResources() override;
 
   void SetSource(VideoSourceInterface<VideoFrame>* source,
                  const DegradationPreference& degradation_preference) override;
@@ -121,8 +144,7 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
       const VideoEncoder::LossNotification& loss_notification) override;
 
   void OnBitrateUpdated(DataRate target_bitrate,
-                        DataRate stable_target_bitrate,
-                        DataRate target_headroom,
+                        DataRate link_allocation,
                         uint8_t fraction_lost,
                         int64_t round_trip_time_ms,
                         double cwnd_reduce_ratio) override;
@@ -130,29 +152,18 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
   DataRate UpdateTargetBitrate(DataRate target_bitrate,
                                double cwnd_reduce_ratio);
 
+  void OnFramePrepared(size_t frame_identifier);
+  void OnFramePreparedOnEncoderQueue(size_t frame_identifier)
+      RTC_RUN_ON(encoder_queue_);
+
  protected:
   friend class VideoStreamEncoderFrameCadenceRestrictionTest;
-
-  // Used for testing. For example the `ScalingObserverInterface` methods must
-  // be called on `encoder_queue_`.
-  TaskQueueBase* encoder_queue() { return encoder_queue_.get(); }
 
   void OnVideoSourceRestrictionsUpdated(
       VideoSourceRestrictions restrictions,
       const VideoAdaptationCounters& adaptation_counters,
       scoped_refptr<Resource> reason,
       const VideoSourceRestrictions& unfiltered_restrictions) override;
-
-  // Used for injected test resources.
-  // TODO(eshr): Move all adaptation tests out of VideoStreamEncoder tests.
-  void InjectAdaptationResource(scoped_refptr<Resource> resource,
-                                VideoAdaptationReason reason);
-  void InjectAdaptationConstraint(AdaptationConstraint* adaptation_constraint);
-
-  void AddRestrictionsListenerForTesting(
-      VideoSourceRestrictionsListener* restrictions_listener);
-  void RemoveRestrictionsListenerForTesting(
-      VideoSourceRestrictionsListener* restrictions_listener);
 
  private:
   class CadenceCallback : public FrameCadenceAdapterInterface::Callback {
@@ -191,8 +202,7 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
     EncoderRateSettings(const VideoBitrateAllocation& bitrate,
                         double framerate_fps,
                         DataRate bandwidth_allocation,
-                        DataRate encoder_target,
-                        DataRate stable_encoder_target);
+                        DataRate encoder_target);
     bool operator==(const EncoderRateSettings& rhs) const;
     bool operator!=(const EncoderRateSettings& rhs) const;
 
@@ -204,7 +214,20 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
     // |using last_encoder_rate_setings_->bitrate.get_sum_bps()|, may trick it
     // into thinking the available bitrate has decreased since the last call.
     DataRate encoder_target;
-    DataRate stable_encoder_target;
+  };
+
+  class PreparedFramesProcessor
+      : public VideoFrameBuffer::PreparedFrameHandler {
+   public:
+    explicit PreparedFramesProcessor(VideoStreamEncoder* parent);
+
+    void StopCallbacks();
+
+    void OnFramePrepared(size_t frame_identifier) override;
+
+   private:
+    VideoStreamEncoder* parent_ RTC_GUARDED_BY(lock_);
+    Mutex lock_;
   };
 
   class DegradationPreferenceManager;
@@ -217,11 +240,15 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
   void OnDiscardedFrame();
   void RequestRefreshFrame();
 
+  void MaybePrepareVideoFrame(const VideoFrame& frame,
+                              int64_t time_when_posted_in_ms);
+
   void MaybeEncodeVideoFrame(const VideoFrame& frame,
                              int64_t time_when_posted_in_ms);
 
   void EncodeVideoFrame(const VideoFrame& frame,
                         int64_t time_when_posted_in_ms);
+
   // Indicates whether frame should be dropped because the pixel count is too
   // large for the current bitrate configuration.
   bool DropDueToSize(uint32_t pixel_count) const RTC_RUN_ON(encoder_queue_);
@@ -231,7 +258,9 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
       const EncodedImage& encoded_image,
       const CodecSpecificInfo* codec_specific_info) override;
 
-  void OnDroppedFrame(EncodedImageCallback::DropReason reason) override;
+  void OnFrameDropped(uint32_t rtp_timestamp,
+                      int spatial_id,
+                      bool is_end_of_temporal_unit) override;
 
   bool EncoderPaused() const;
   void TraceFrameDropStart();
@@ -273,16 +302,14 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
 
   EncoderSink* sink_ = nullptr;
   const VideoStreamEncoderSettings settings_;
+  EncoderSwitchRequestCallback encoder_switch_request_callback_;
   const BitrateAllocationCallbackType allocation_cb_type_;
   const RateControlSettings rate_control_settings_;
 
-  webrtc::VideoEncoderFactory::EncoderSelectorInterface* const
-      encoder_selector_from_constructor_;
-  std::unique_ptr<VideoEncoderFactory::EncoderSelectorInterface> const
-      encoder_selector_from_factory_;
-  // Pointing to either encoder_selector_from_constructor_ or
-  // encoder_selector_from_factory_ but can be nullptr.
-  VideoEncoderFactory::EncoderSelectorInterface* const encoder_selector_;
+  // Pointing to either encoder_selector from constructor or
+  // encoder_selector from_factory_ but can be nullptr.
+  const scoped_refptr<VideoEncoderFactory::EncoderSelectorInterface>
+      encoder_selector_;
 
   VideoStreamEncoderObserver* const encoder_stats_observer_;
   // Adapter that avoids public inheritance of the cadence adapter's callback
@@ -375,7 +402,7 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
   // turn this into a simple bool `pending_keyframe_request_`.
   std::vector<VideoFrameType> next_frame_types_ RTC_GUARDED_BY(encoder_queue_);
 
-  FrameEncodeMetadataWriter frame_encode_metadata_writer_{this};
+  FrameEncodeMetadataWriter frame_encode_metadata_writer_{env_, this};
 
   // Provides video stream input states: current resolution and frame rate.
   VideoStreamInputStateProvider input_state_provider_;
@@ -411,9 +438,6 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
   VideoSourceSinkController video_source_sink_controller_
       RTC_GUARDED_BY(worker_queue_);
 
-  // Default bitrate limits in EncoderInfoSettings allowed.
-  const bool default_limits_allowed_;
-
   // QP parser is used to extract QP value from encoded frame when that is not
   // provided by encoder.
   QpParser qp_parser_;
@@ -424,12 +448,15 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
   // there's no need to continue encoding the same repeated frame.
   QualityConvergenceController quality_convergence_controller_
       RTC_GUARDED_BY(encoder_queue_);
+  // TODO(crbug.com/328598314): Remove once the feature is fully deployed.
+  const bool qcm_ignore_enhancement_temporal_layers_;
 
   // Enables encoder switching on initialization failures.
   bool switch_encoder_on_init_failures_;
 
   const std::optional<int> vp9_low_tier_core_threshold_;
   const std::optional<int> experimental_encoder_thread_limit_;
+  const EncoderSpeedExperiment speed_experiment_;
 
   // This is a copy of restrictions (glorified max_pixel_count) set by
   // OnVideoSourceRestrictionsUpdated. It is used to scale down encoding
@@ -442,7 +469,7 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
       RTC_GUARDED_BY(encoder_queue_);
 
   // Used to cancel any potentially pending tasks to the worker thread.
-  // Refrenced by tasks running on `encoder_queue_` so need to be destroyed
+  // Referenced by tasks running on `encoder_queue_` so need to be destroyed
   // after stopping that queue. Must be created and destroyed on
   // `worker_queue_`.
   ScopedTaskSafety task_safety_;
@@ -452,6 +479,21 @@ class VideoStreamEncoder : public VideoStreamEncoderInterface,
   //  Required for automatic corruption detection.
   std::unique_ptr<FrameInstrumentationGenerator>
       frame_instrumentation_generator_;
+
+  scoped_refptr<PreparedFramesProcessor> prepared_frames_processor_;
+
+  size_t frame_counter_ = 0;
+
+  struct PreparingFrame {
+    const VideoFrame frame;
+    bool can_send;
+    size_t frame_id;
+    int64_t time_when_posted_us;
+  };
+
+  std::deque<PreparingFrame> pending_mapped_frames_;
+
+  std::atomic<bool> is_stopped_ = false;
 };
 
 }  // namespace webrtc

@@ -19,7 +19,9 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/strings/string_view.h"
 #include "api/data_channel_interface.h"
 #include "api/make_ref_counted.h"
 #include "api/priority.h"
@@ -28,7 +30,6 @@
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/transport/data_channel_transport_interface.h"
-#include "media/sctp/sctp_transport_internal.h"
 #include "pc/data_channel_utils.h"
 #include "pc/proxy.h"
 #include "pc/sctp_utils.h"
@@ -36,7 +37,6 @@
 #include "rtc_base/copy_on_write_buffer.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/ssl_stream_adapter.h"
-#include "rtc_base/system/unused.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/thread_annotations.h"
 #include "rtc_base/weak_ptr.h"
@@ -45,9 +45,9 @@ namespace webrtc {
 
 namespace {
 
-static size_t kMaxQueuedReceivedDataBytes = 16 * 1024 * 1024;
+size_t kMaxQueuedReceivedDataBytes = 16 * 1024 * 1024;
 
-static std::atomic<int> g_unique_id{0};
+std::atomic<int> g_unique_id{0};
 
 int GenerateUniqueId() {
   return ++g_unique_id;
@@ -65,8 +65,7 @@ BYPASS_PROXY_CONSTMETHOD0(std::optional<int>, maxRetransmitsOpt)
 BYPASS_PROXY_CONSTMETHOD0(std::optional<int>, maxPacketLifeTime)
 BYPASS_PROXY_CONSTMETHOD0(std::string, protocol)
 BYPASS_PROXY_CONSTMETHOD0(bool, negotiated)
-// Can't bypass the proxy since the id may change.
-PROXY_SECONDARY_CONSTMETHOD0(int, id)
+BYPASS_PROXY_CONSTMETHOD0(int, id)
 BYPASS_PROXY_CONSTMETHOD0(PriorityValue, priority)
 BYPASS_PROXY_CONSTMETHOD0(DataState, state)
 BYPASS_PROXY_CONSTMETHOD0(RTCError, error)
@@ -84,8 +83,11 @@ BYPASS_PROXY_METHOD2(void,
 END_PROXY_MAP(DataChannel)
 }  // namespace
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 InternalDataChannelInit::InternalDataChannelInit(const DataChannelInit& base)
     : DataChannelInit(base), open_handshake_role(kOpener) {
+#pragma clang diagnostic pop
   // If the channel is externally negotiated, do not send the OPEN message.
   if (base.negotiated) {
     open_handshake_role = kNone;
@@ -138,7 +140,7 @@ bool InternalDataChannelInit::IsValid() const {
 std::optional<StreamId> SctpSidAllocator::AllocateSid(SSLRole role) {
   RTC_DCHECK_RUN_ON(&sequence_checker_);
   int potential_sid = (role == SSL_CLIENT) ? 0 : 1;
-  while (potential_sid <= static_cast<int>(kMaxSctpSid)) {
+  while (potential_sid <= max_sid_) {
     StreamId sid(potential_sid);
     if (used_sids_.insert(sid).second)
       return sid;
@@ -158,6 +160,12 @@ void SctpSidAllocator::ReleaseSid(StreamId sid) {
   used_sids_.erase(sid);
 }
 
+struct SctpDataChannel::CachedState {
+  int id;
+  DataChannelInterface::DataState state;
+  RTCError error;
+};
+
 // A DataChannelObserver implementation that offers backwards compatibility with
 // implementations that aren't yet ready to be called back on the network
 // thread. This implementation posts events to the signaling thread where
@@ -176,148 +184,89 @@ void SctpSidAllocator::ReleaseSid(StreamId sid) {
 // and the ObserverAdapter no longer be necessary.
 class SctpDataChannel::ObserverAdapter : public DataChannelObserver {
  public:
-  explicit ObserverAdapter(
-      SctpDataChannel* channel,
-      scoped_refptr<PendingTaskSafetyFlag> signaling_safety)
-      : channel_(channel), signaling_safety_(std::move(signaling_safety)) {}
-
-  bool IsInsideCallback() const {
+  ObserverAdapter(SctpDataChannel* channel, DataChannelObserver* delegate)
+      : delegate_(delegate),
+        channel_(channel),
+        controller_safety_(channel->controller_safety_) {
     RTC_DCHECK_RUN_ON(signaling_thread());
-    return cached_getters_ != nullptr;
-  }
-
-  DataChannelInterface::DataState cached_state() const {
-    RTC_DCHECK_RUN_ON(signaling_thread());
-    RTC_DCHECK(IsInsideCallback());
-    return cached_getters_->state();
-  }
-
-  RTCError cached_error() const {
-    RTC_DCHECK_RUN_ON(signaling_thread());
-    RTC_DCHECK(IsInsideCallback());
-    return cached_getters_->error();
-  }
-
-  void SetDelegate(DataChannelObserver* delegate) {
-    RTC_DCHECK_RUN_ON(signaling_thread());
-    delegate_ = delegate;
-    safety_.reset(PendingTaskSafetyFlag::CreateDetached());
-  }
-
-  static void DeleteOnSignalingThread(
-      std::unique_ptr<ObserverAdapter> observer) {
-    auto* signaling_thread = observer->signaling_thread();
-    if (!signaling_thread->IsCurrent())
-      signaling_thread->PostTask([observer = std::move(observer)]() {});
+    RTC_DCHECK(delegate_);
   }
 
  private:
-  class CachedGetters {
-   public:
-    explicit CachedGetters(ObserverAdapter* adapter)
-        : adapter_(adapter),
-          cached_state_(adapter_->channel_->state()),
-          cached_error_(adapter_->channel_->error()) {
-      RTC_DCHECK_RUN_ON(adapter->network_thread());
-    }
-
-    ~CachedGetters() {
-      if (!was_dropped_) {
-        RTC_DCHECK_RUN_ON(adapter_->signaling_thread());
-        RTC_DCHECK_EQ(adapter_->cached_getters_, this);
-        adapter_->cached_getters_ = nullptr;
-      }
-    }
-
-    bool PrepareForCallback() {
-      RTC_DCHECK_RUN_ON(adapter_->signaling_thread());
-      RTC_DCHECK(was_dropped_);
-      was_dropped_ = false;
-      adapter_->cached_getters_ = this;
-      return adapter_->delegate_ && adapter_->signaling_safety_->alive();
-    }
-
-    RTCError error() { return cached_error_; }
-    DataChannelInterface::DataState state() { return cached_state_; }
-
-   private:
-    ObserverAdapter* const adapter_;
-    bool was_dropped_ = true;
-    const DataChannelInterface::DataState cached_state_;
-    const RTCError cached_error_;
-  };
-
   void OnStateChange() override {
     RTC_DCHECK_RUN_ON(network_thread());
-    signaling_thread()->PostTask(
-        SafeTask(safety_.flag(),
-                 [this, cached_state = std::make_unique<CachedGetters>(this)] {
-                   RTC_DCHECK_RUN_ON(signaling_thread());
-                   if (cached_state->PrepareForCallback())
-                     delegate_->OnStateChange();
-                 }));
+    RTC_DCHECK_EQ(signaling_thread(), channel_->signaling_thread_);
+    channel_->CacheStateAndCallBackOnSignalingThread(
+        SafeTask(safety_.flag(), [this] {
+          RTC_DCHECK_RUN_ON(signaling_thread());
+          if (controller_safety_->alive()) {
+            delegate_->OnStateChange();
+          }
+        }));
   }
 
   void OnMessage(const DataBuffer& buffer) override {
     RTC_DCHECK_RUN_ON(network_thread());
-    signaling_thread()->PostTask(SafeTask(
-        safety_.flag(), [this, buffer = buffer,
-                         cached_state = std::make_unique<CachedGetters>(this)] {
+    channel_->CacheStateAndCallBackOnSignalingThread(
+        SafeTask(safety_.flag(), [this, buffer = buffer] {
           RTC_DCHECK_RUN_ON(signaling_thread());
-          if (cached_state->PrepareForCallback())
+          if (controller_safety_->alive()) {
             delegate_->OnMessage(buffer);
+          }
         }));
   }
 
   void OnBufferedAmountChange(uint64_t sent_data_size) override {
     RTC_DCHECK_RUN_ON(network_thread());
-    signaling_thread()->PostTask(SafeTask(
-        safety_.flag(), [this, sent_data_size,
-                         cached_state = std::make_unique<CachedGetters>(this)] {
+    channel_->CacheStateAndCallBackOnSignalingThread(
+        SafeTask(safety_.flag(), [this, sent_data_size] {
           RTC_DCHECK_RUN_ON(signaling_thread());
-          if (cached_state->PrepareForCallback())
+          if (controller_safety_->alive()) {
             delegate_->OnBufferedAmountChange(sent_data_size);
+          }
         }));
   }
 
   bool IsOkToCallOnTheNetworkThread() override { return true; }
 
   Thread* signaling_thread() const { return signaling_thread_; }
-  Thread* network_thread() const { return channel_->network_thread_; }
+  Thread* network_thread() const { return network_thread_; }
 
-  DataChannelObserver* delegate_ RTC_GUARDED_BY(signaling_thread()) = nullptr;
+  DataChannelObserver* const delegate_ RTC_GUARDED_BY(signaling_thread());
   SctpDataChannel* const channel_;
+  // Keep a copy of controller_safety_ to safely check PC alive state on the
+  // signaling thread without dereferencing `channel_`, which might be deleted.
+  const scoped_refptr<PendingTaskSafetyFlag> controller_safety_;
   // Make sure to keep our own signaling_thread_ pointer to avoid dereferencing
   // `channel_` in the `RTC_DCHECK_RUN_ON` checks on the signaling thread.
   Thread* const signaling_thread_{channel_->signaling_thread_};
+  Thread* const network_thread_{channel_->network_thread_};
   ScopedTaskSafety safety_;
-  scoped_refptr<PendingTaskSafetyFlag> signaling_safety_;
-  CachedGetters* cached_getters_ RTC_GUARDED_BY(signaling_thread()) = nullptr;
 };
 
 // static
-scoped_refptr<SctpDataChannel> SctpDataChannel::Create(
+absl_nonnull scoped_refptr<SctpDataChannel> SctpDataChannel::Create(
     WeakPtr<SctpDataChannelControllerInterface> controller,
-    const std::string& label,
+    absl::string_view label,
     bool connected_to_transport,
     const InternalDataChannelInit& config,
+    std::optional<int> max_message_size,
+    scoped_refptr<PendingTaskSafetyFlag> controller_safety,
     Thread* signaling_thread,
     Thread* network_thread) {
   RTC_DCHECK(config.IsValid());
-  return make_ref_counted<SctpDataChannel>(config, std::move(controller), label,
-                                           connected_to_transport,
-                                           signaling_thread, network_thread);
+  return make_ref_counted<SctpDataChannel>(
+      config, std::move(controller), label, connected_to_transport,
+      max_message_size, std::move(controller_safety), signaling_thread,
+      network_thread);
 }
 
 // static
-scoped_refptr<DataChannelInterface> SctpDataChannel::CreateProxy(
-    scoped_refptr<SctpDataChannel> channel,
-    scoped_refptr<PendingTaskSafetyFlag> signaling_safety) {
+absl_nonnull scoped_refptr<DataChannelInterface> SctpDataChannel::CreateProxy(
+    scoped_refptr<SctpDataChannel> channel) {
   // Copy thread params to local variables before `std::move()`.
   auto* signaling_thread = channel->signaling_thread_;
   auto* network_thread = channel->network_thread_;
-  channel->observer_adapter_ = std::make_unique<ObserverAdapter>(
-      channel.get(), std::move(signaling_safety));
   return DataChannelProxy::Create(signaling_thread, network_thread,
                                   std::move(channel));
 }
@@ -325,8 +274,10 @@ scoped_refptr<DataChannelInterface> SctpDataChannel::CreateProxy(
 SctpDataChannel::SctpDataChannel(
     const InternalDataChannelInit& config,
     WeakPtr<SctpDataChannelControllerInterface> controller,
-    const std::string& label,
+    absl::string_view label,
     bool connected_to_transport,
+    std::optional<int> max_message_size,
+    scoped_refptr<PendingTaskSafetyFlag> controller_safety,
     Thread* signaling_thread,
     Thread* network_thread)
     : signaling_thread_(signaling_thread),
@@ -341,15 +292,17 @@ SctpDataChannel::SctpDataChannel(
       negotiated_(config.negotiated),
       ordered_(config.ordered),
       observer_(nullptr),
-      controller_(std::move(controller)) {
+      max_message_size_(max_message_size),
+      controller_(std::move(controller)),
+      controller_safety_(std::move(controller_safety)) {
   RTC_DCHECK_RUN_ON(network_thread_);
   // Since we constructed on the network thread we can't (yet) check the
   // `controller_` pointer since doing so will trigger a thread check.
-  RTC_UNUSED(network_thread_);
   RTC_DCHECK(config.IsValid());
 
-  if (connected_to_transport)
+  if (connected_to_transport) {
     network_safety_->SetAlive();
+  }
 
   switch (config.open_handshake_role) {
     case InternalDataChannelInit::kNone:  // pre-negotiated
@@ -364,15 +317,13 @@ SctpDataChannel::SctpDataChannel(
   }
 }
 
-SctpDataChannel::~SctpDataChannel() {
-  if (observer_adapter_)
-    ObserverAdapter::DeleteOnSignalingThread(std::move(observer_adapter_));
-}
+SctpDataChannel::~SctpDataChannel() = default;
 
 void SctpDataChannel::RegisterObserver(DataChannelObserver* observer) {
   // Note: at this point, we do not know on which thread we're being called
   // from since this method bypasses the proxy. On Android in particular,
   // registration methods are called from unknown threads.
+  RTC_DCHECK(observer);
 
   // Check if we should set up an observer adapter that will make sure that
   // callbacks are delivered on the signaling thread rather than directly
@@ -383,8 +334,8 @@ void SctpDataChannel::RegisterObserver(DataChannelObserver* observer) {
   if (!observer->IsOkToCallOnTheNetworkThread()) {
     RTC_LOG(LS_WARNING) << "DataChannelObserver - adapter needed";
     auto prepare_observer = [&]() {
-      RTC_DCHECK(observer_adapter_) << "CreateProxy hasn't been called";
-      observer_adapter_->SetDelegate(observer);
+      RTC_DCHECK_RUN_ON(signaling_thread_);
+      observer_adapter_ = std::make_unique<ObserverAdapter>(this, observer);
       return observer_adapter_.get();
     };
     // Instantiate the adapter in the right context and then substitute the
@@ -396,16 +347,13 @@ void SctpDataChannel::RegisterObserver(DataChannelObserver* observer) {
     }
   }
 
-  // Now do the observer registration on the network thread. In the common case,
-  // we'll do this asynchronously via `PostTask()`. For that reason we grab
-  // a reference to ourselves while the task is in flight. We can't use
-  // `SafeTask(network_safety_, ...)` for this since we can't assume that we
-  // have a transport (network_safety_ represents the transport connection).
-  scoped_refptr<SctpDataChannel> me(this);
-  auto register_observer = [me = std::move(me), observer = observer] {
-    RTC_DCHECK_RUN_ON(me->network_thread_);
-    me->observer_ = observer;
-    me->DeliverQueuedReceivedData();
+  auto register_observer = [this, observer] {
+    RTC_DCHECK_RUN_ON(network_thread_);
+    observer_ = observer;
+    if (max_message_size_) {
+      observer_->OnMaxMessageSize(*max_message_size_);
+    }
+    DeliverQueuedReceivedData();
   };
 
   if (network_thread_ == current_thread) {
@@ -442,8 +390,8 @@ void SctpDataChannel::UnregisterObserver() {
   }
 
   auto clear_observer = [&]() {
-    if (observer_adapter_)
-      observer_adapter_->SetDelegate(nullptr);
+    RTC_DCHECK_RUN_ON(signaling_thread_);
+    observer_adapter_.reset();
   };
 
   if (current_thread != signaling_thread_) {
@@ -483,8 +431,22 @@ bool SctpDataChannel::negotiated() const {
 }
 
 int SctpDataChannel::id() const {
-  RTC_DCHECK_RUN_ON(network_thread_);
-  return id_n_.has_value() ? id_n_->stream_id_int() : -1;
+  const auto* current_thread = Thread::Current();
+  if (current_thread == signaling_thread_) {
+    RTC_DCHECK_RUN_ON(signaling_thread_);
+    if (cached_state_) {
+      return cached_state_->id;
+    }
+  }
+
+  auto return_id = [&] {
+    RTC_DCHECK_RUN_ON(network_thread_);
+    return id_n_.has_value() ? id_n_->stream_id_int() : -1;
+  };
+
+  return current_thread == network_thread_
+             ? return_id()
+             : network_thread_->BlockingCall(std::move(return_id));
 }
 
 PriorityValue SctpDataChannel::priority() const {
@@ -519,9 +481,11 @@ SctpDataChannel::DataState SctpDataChannel::state() const {
   // fetch a different state value (since pending messages might cause the
   // state to change in the meantime).
   const auto* current_thread = Thread::Current();
-  if (current_thread == signaling_thread_ && observer_adapter_ &&
-      observer_adapter_->IsInsideCallback()) {
-    return observer_adapter_->cached_state();
+  if (current_thread == signaling_thread_) {
+    RTC_DCHECK_RUN_ON(signaling_thread_);
+    if (cached_state_) {
+      return cached_state_->state;
+    }
   }
 
   auto return_state = [&] {
@@ -536,9 +500,11 @@ SctpDataChannel::DataState SctpDataChannel::state() const {
 
 RTCError SctpDataChannel::error() const {
   const auto* current_thread = Thread::Current();
-  if (current_thread == signaling_thread_ && observer_adapter_ &&
-      observer_adapter_->IsInsideCallback()) {
-    return observer_adapter_->cached_error();
+  if (current_thread == signaling_thread_) {
+    RTC_DCHECK_RUN_ON(signaling_thread_);
+    if (cached_state_) {
+      return cached_state_->error;
+    }
   }
 
   auto return_error = [&] {
@@ -574,13 +540,12 @@ uint64_t SctpDataChannel::bytes_received() const {
 bool SctpDataChannel::Send(const DataBuffer& buffer) {
   RTC_DCHECK_RUN_ON(network_thread_);
   RTCError err = SendImpl(buffer);
-  if (err.type() == RTCErrorType::INVALID_STATE ||
-      err.type() == RTCErrorType::RESOURCE_EXHAUSTED) {
-    return false;
+  if (!err.ok() && err.type() != RTCErrorType::INVALID_STATE &&
+      err.type() != RTCErrorType::RESOURCE_EXHAUSTED &&
+      err.type() != RTCErrorType::NETWORK_ERROR) {
+    RTC_LOG(LS_INFO) << "Unexpected error code: " << err;
   }
-
-  // Always return true for SCTP DataChannel per the spec.
-  return true;
+  return err.ok();
 }
 
 // RTC_RUN_ON(network_thread_);
@@ -606,14 +571,19 @@ void SctpDataChannel::SendAsync(
   // thread. So we always post to the network thread (even if the current thread
   // might be the network thread - in theory a call could even come from within
   // the `on_complete` callback).
-  network_thread_->PostTask(SafeTask(
-      network_safety_, [this, buffer = std::move(buffer),
-                        on_complete = std::move(on_complete)]() mutable {
-        RTC_DCHECK_RUN_ON(network_thread_);
-        RTCError err = SendImpl(std::move(buffer));
-        if (on_complete)
-          std::move(on_complete)(err);
-      }));
+  network_thread_->PostTask([this, network_safety = network_safety_,
+                             buffer = std::move(buffer),
+                             on_complete = std::move(on_complete)]() mutable {
+    // Once closed, the channel may already have been deleted on the signaling
+    // thread, so only touch `this` while `network_safety` is alive.
+    RTCError err(RTCErrorType::INVALID_STATE);
+    if (network_safety->alive()) {
+      RTC_DCHECK_RUN_ON(network_thread_);
+      err = SendImpl(std::move(buffer));
+    }
+    if (on_complete)
+      std::move(on_complete)(std::move(err));
+  });
 }
 
 void SctpDataChannel::SetSctpSid_n(StreamId sid) {
@@ -679,12 +649,43 @@ void SctpDataChannel::OnBufferedAmountLow() {
   }
 }
 
+void SctpDataChannel::OnMaxMessageSize(int max_message_size) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+
+  max_message_size_ = max_message_size;
+  if (observer_) {
+    observer_->OnMaxMessageSize(max_message_size);
+  }
+}
+
 DataChannelStats SctpDataChannel::GetStats() const {
   RTC_DCHECK_RUN_ON(network_thread_);
-  DataChannelStats stats{internal_id_,        id(),         label(),
-                         protocol(),          state(),      messages_sent(),
-                         messages_received(), bytes_sent(), bytes_received()};
+  DataChannelStats stats{.internal_id = internal_id_,
+                         .id = id(),
+                         .label = label(),
+                         .protocol = protocol(),
+                         .state = state(),
+                         .messages_sent = messages_sent(),
+                         .messages_received = messages_received(),
+                         .bytes_sent = bytes_sent(),
+                         .bytes_received = bytes_received()};
   return stats;
+}
+
+void SctpDataChannel::CacheStateAndCallBackOnSignalingThread(
+    absl::AnyInvocable<void() &&> callback) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  scoped_refptr<SctpDataChannel> me(this);
+  signaling_thread_->PostTask(
+      [me = std::move(me),
+       cache = CachedState{.id = id(), .state = state_, .error = error_},
+       callback = std::move(callback)]() mutable {
+        RTC_DCHECK_RUN_ON(me->signaling_thread_);
+        RTC_DCHECK(!me->cached_state_);
+        me->cached_state_ = &cache;
+        std::move(callback)();
+        me->cached_state_ = nullptr;
+      });
 }
 
 void SctpDataChannel::OnDataReceived(DataMessageType type,
@@ -730,7 +731,7 @@ void SctpDataChannel::OnDataReceived(DataMessageType type,
   if (state_ == kOpen && observer_) {
     ++messages_received_;
     bytes_received_ += buffer->size();
-    observer_->OnMessage(*buffer.get());
+    observer_->OnMessage(*buffer);
   } else {
     if (queued_received_data_.byte_count() + payload.size() >
         kMaxQueuedReceivedDataBytes) {
@@ -753,6 +754,11 @@ void SctpDataChannel::OnTransportReady() {
   RTC_DCHECK(id_n_.has_value());
 
   UpdateState();
+}
+
+void SctpDataChannel::PostOnTransportReady() {
+  network_thread_->PostTask(
+      SafeTask(network_safety_, [this] { OnTransportReady(); }));
 }
 
 void SctpDataChannel::CloseAbruptlyWithError(RTCError error) {
@@ -794,11 +800,15 @@ void SctpDataChannel::UpdateState() {
           WriteDataChannelOpenMessage(label_, protocol_, priority_, ordered_,
                                       max_retransmits_, max_retransmit_time_,
                                       &payload);
-          SendControlMessage(payload);
+          if (!SendControlMessage(payload)) {
+            return;
+          }
         } else if (handshake_state_ == kHandshakeShouldSendAck) {
           CopyOnWriteBuffer payload;
           WriteDataChannelOpenAckMessage(&payload);
-          SendControlMessage(payload);
+          if (!SendControlMessage(payload)) {
+            return;
+          }
         }
         if (handshake_state_ == kHandshakeReady ||
             handshake_state_ == kHandshakeWaitingForAck) {
@@ -848,10 +858,17 @@ void SctpDataChannel::SetState(DataState state) {
   }
 
   state_ = state;
+  if (state_ == kClosed) {
+    network_safety_->SetNotAlive();
+  }
+
   if (observer_) {
     observer_->OnStateChange();
   }
 
+  // When notified of `kClosed`, the controller hands its reference to the
+  // channel over to the signaling thread, where the channel may get deleted at
+  // any time. Callers must not access members after the channel has closed.
   if (controller_)
     controller_->OnChannelStateChanged(this, state_);
 }
@@ -952,10 +969,11 @@ RTCError SctpDataChannel::SendDataMessage(const DataBuffer& buffer,
   RTC_LOG(LS_ERROR) << "Closing the DataChannel due to a failure to send data, "
                        "send_result = "
                     << ToString(error_.type()) << ":" << error_.message();
-  CloseAbruptlyWithError(
-      RTCError(RTCErrorType::NETWORK_ERROR, "Failure to send data"));
-
-  return error_;
+  // Return a copy of the error rather than `error_`, since the channel may get
+  // deleted on the signaling thread as soon as it's closed (see `SetState()`).
+  RTCError error(RTCErrorType::NETWORK_ERROR, "Failure to send data");
+  CloseAbruptlyWithError(error);
+  return error;
 }
 
 // RTC_RUN_ON(network_thread_).

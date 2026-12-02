@@ -8,8 +8,7 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -22,10 +21,15 @@
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
 #include "api/audio_options.h"
 #include "api/data_channel_interface.h"
+#include "api/environment/environment.h"
 #include "api/make_ref_counted.h"
+#include "api/media_stream_interface.h"
+#include "api/media_types.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtp_receiver_interface.h"
 #include "api/rtp_sender_interface.h"
+#include "api/rtp_transceiver_direction.h"
+#include "api/rtp_transceiver_interface.h"
 #include "api/scoped_refptr.h"
 #include "api/stats/attribute.h"
 #include "api/stats/rtc_stats.h"
@@ -40,45 +44,52 @@
 #include "rtc_base/thread.h"
 #include "rtc_base/trace_event.h"
 #include "rtc_base/virtual_socket_server.h"
+#include "test/create_test_environment.h"
+#include "test/create_test_field_trials.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
+#include "test/run_loop.h"
 #include "test/wait_until.h"
 
 using ::testing::Contains;
+using ::testing::IsTrue;
+using ::testing::SizeIs;
 
 namespace webrtc {
 
 namespace {
 
-const int64_t kGetStatsTimeoutMs = 10000;
+constexpr int64_t kGetStatsTimeoutMs = 20000;
 
 class RTCStatsIntegrationTest : public ::testing::Test {
  public:
   RTCStatsIntegrationTest()
-      : network_thread_(new Thread(&virtual_socket_server_)),
-        worker_thread_(Thread::Create()) {
+      : env_(CreateTestEnvironment()),
+        network_thread_(new Thread(&virtual_socket_server_)) {
     RTC_CHECK(network_thread_->Start());
-    RTC_CHECK(worker_thread_->Start());
 
     caller_ = make_ref_counted<PeerConnectionTestWrapper>(
-        "caller", &virtual_socket_server_, network_thread_.get(),
-        worker_thread_.get());
+        "caller", env_, &virtual_socket_server_, network_thread_.get());
     callee_ = make_ref_counted<PeerConnectionTestWrapper>(
-        "callee", &virtual_socket_server_, network_thread_.get(),
-        worker_thread_.get());
+        "callee", env_, &virtual_socket_server_, network_thread_.get());
   }
 
-  void StartCall() {
-    // Create PeerConnections and "connect" sigslots
+  void StartCall() { StartCall(""); }
+  void StartCall(const char* field_trial_string) {
+    // Create PeerConnections
     PeerConnectionInterface::RTCConfiguration config;
     config.sdp_semantics = SdpSemantics::kUnifiedPlan;
     PeerConnectionInterface::IceServer ice_server;
     ice_server.uri = "stun:1.1.1.1:3478";
     config.servers.push_back(ice_server);
-    EXPECT_TRUE(caller_->CreatePc(config, CreateBuiltinAudioEncoderFactory(),
-                                  CreateBuiltinAudioDecoderFactory()));
-    EXPECT_TRUE(callee_->CreatePc(config, CreateBuiltinAudioEncoderFactory(),
-                                  CreateBuiltinAudioDecoderFactory()));
+    EXPECT_TRUE(
+        caller_->CreatePc(config, CreateBuiltinAudioEncoderFactory(),
+                          CreateBuiltinAudioDecoderFactory(),
+                          CreateTestFieldTrialsPtr(field_trial_string)));
+    EXPECT_TRUE(
+        callee_->CreatePc(config, CreateBuiltinAudioEncoderFactory(),
+                          CreateBuiltinAudioDecoderFactory(),
+                          CreateTestFieldTrialsPtr(field_trial_string)));
     PeerConnectionTestWrapper::Connect(caller_.get(), callee_.get());
 
     // Get user media for audio and video
@@ -121,37 +132,32 @@ class RTCStatsIntegrationTest : public ::testing::Test {
   }
 
  protected:
-  static scoped_refptr<const RTCStatsReport> GetStats(
-      PeerConnectionInterface* pc) {
-    scoped_refptr<RTCStatsObtainer> stats_obtainer = RTCStatsObtainer::Create();
+  scoped_refptr<const RTCStatsReport> GetStats(PeerConnectionInterface* pc) {
+    scoped_refptr<RTCStatsObtainer> stats_obtainer =
+        RTCStatsObtainer::Create(nullptr, [this]() { run_loop_.Quit(); });
     pc->GetStats(stats_obtainer.get());
-    EXPECT_THAT(
-        WaitUntil([&] { return stats_obtainer->report() != nullptr; },
-                  ::testing::IsTrue(),
-                  {.timeout = webrtc::TimeDelta::Millis(kGetStatsTimeoutMs)}),
-        IsRtcOk());
+    run_loop_.RunFor(TimeDelta::Millis(kGetStatsTimeoutMs));
+    EXPECT_TRUE(stats_obtainer->report());
     return stats_obtainer->report();
   }
 
   template <typename T>
-  static scoped_refptr<const RTCStatsReport> GetStats(
-      PeerConnectionInterface* pc,
-      scoped_refptr<T> selector) {
-    scoped_refptr<RTCStatsObtainer> stats_obtainer = RTCStatsObtainer::Create();
+  scoped_refptr<const RTCStatsReport> GetStats(PeerConnectionInterface* pc,
+                                               scoped_refptr<T> selector) {
+    scoped_refptr<RTCStatsObtainer> stats_obtainer =
+        RTCStatsObtainer::Create(nullptr, [this]() { run_loop_.Quit(); });
     pc->GetStats(selector, stats_obtainer);
-    EXPECT_THAT(
-        WaitUntil([&] { return stats_obtainer->report() != nullptr; },
-                  ::testing::IsTrue(),
-                  {.timeout = webrtc::TimeDelta::Millis(kGetStatsTimeoutMs)}),
-        IsRtcOk());
+    run_loop_.RunFor(TimeDelta::Millis(kGetStatsTimeoutMs));
+    EXPECT_TRUE(stats_obtainer->report());
     return stats_obtainer->report();
   }
 
+  test::RunLoop run_loop_;
+  const Environment env_;
   // `network_thread_` uses `virtual_socket_server_` so they must be
   // constructed/destructed in the correct order.
   VirtualSocketServer virtual_socket_server_;
   std::unique_ptr<Thread> network_thread_;
-  std::unique_ptr<Thread> worker_thread_;
   scoped_refptr<PeerConnectionTestWrapper> caller_;
   scoped_refptr<PeerConnectionTestWrapper> callee_;
 };
@@ -512,6 +518,7 @@ class RTCStatsReportVerifier {
     verifier.TestAttributeIsUndefined(candidate.related_port);
     verifier.TestAttributeIsDefined(candidate.username_fragment);
     verifier.TestAttributeIsUndefined(candidate.tcp_type);
+    verifier.TestAttributeIsUndefined(candidate.network_slice);
     return verifier.ExpectAllAttributesSuccessfullyTested();
   }
 
@@ -559,6 +566,18 @@ class RTCStatsReportVerifier {
         inbound_stream.remote_id, RTCRemoteOutboundRtpStreamStats::kType);
     verifier.TestAttributeIsDefined(inbound_stream.mid);
     verifier.TestAttributeIsDefined(inbound_stream.track_identifier);
+    // TODO: bugs.webrtc.org/42225697 - move to RTCReceivedRtpStreamStats
+    // when wiring the RFC 8888 feedback to stats.
+    verifier.TestAttributeIsNonNegative<int64_t>(
+        inbound_stream.packets_received_with_ect1);
+    verifier.TestAttributeIsNonNegative<int64_t>(
+        inbound_stream.packets_received_with_ce);
+    // TODO: bugs.webrtc.org/437303401 - test two attributes below are defined
+    // when RFC8888 CongestionControlFeedback is negotiated.
+    verifier.TestAttributeIsUndefined<int64_t>(
+        inbound_stream.packets_reported_as_lost);
+    verifier.TestAttributeIsUndefined<int64_t>(
+        inbound_stream.packets_reported_as_lost_but_recovered);
     if (inbound_stream.kind.has_value() && *inbound_stream.kind == "video") {
       verifier.TestAttributeIsNonNegative<uint64_t>(inbound_stream.qp_sum);
       verifier.TestAttributeIsDefined(inbound_stream.decoder_implementation);
@@ -568,6 +587,7 @@ class RTCStatsReportVerifier {
       verifier.TestAttributeIsUndefined(inbound_stream.decoder_implementation);
       verifier.TestAttributeIsUndefined(inbound_stream.power_efficient_decoder);
     }
+
     // As long as the corruption detection RTP header extension is not activated
     // it should not aggregate any corruption score. The tests where this header
     // extension is enabled are located in pc/peer_connection_integrationtest.cc
@@ -780,8 +800,12 @@ class RTCStatsReportVerifier {
       verifier.TestAttributeIsNonNegative<uint32_t>(outbound_stream.pli_count);
       if (*outbound_stream.frames_encoded > 0) {
         verifier.TestAttributeIsNonNegative<uint64_t>(outbound_stream.qp_sum);
+        verifier.TestAttributeIsDefined(outbound_stream.psnr_sum);
+        verifier.TestAttributeIsNonNegative(outbound_stream.psnr_measurements);
       } else {
         verifier.TestAttributeIsUndefined(outbound_stream.qp_sum);
+        verifier.TestAttributeIsUndefined(outbound_stream.psnr_sum);
+        verifier.TestAttributeIsUndefined(outbound_stream.psnr_measurements);
       }
     } else {
       verifier.TestAttributeIsUndefined(outbound_stream.fir_count);
@@ -789,7 +813,10 @@ class RTCStatsReportVerifier {
       verifier.TestAttributeIsIDReference(outbound_stream.media_source_id,
                                           RTCAudioSourceStats::kType);
       verifier.TestAttributeIsUndefined(outbound_stream.qp_sum);
+      verifier.TestAttributeIsUndefined(outbound_stream.psnr_sum);
+      verifier.TestAttributeIsUndefined(outbound_stream.psnr_measurements);
     }
+
     verifier.TestAttributeIsNonNegative<uint32_t>(outbound_stream.nack_count);
     verifier.TestAttributeIsOptionalIDReference(
         outbound_stream.remote_id, RTCRemoteInboundRtpStreamStats::kType);
@@ -802,13 +829,13 @@ class RTCStatsReportVerifier {
     verifier.TestAttributeIsNonNegative<uint64_t>(
         outbound_stream.retransmitted_bytes_sent);
     verifier.TestAttributeIsNonNegative<double>(outbound_stream.target_bitrate);
+    verifier.TestAttributeIsNonNegative<int64_t>(
+        outbound_stream.packets_sent_with_ect1);
     if (outbound_stream.kind.has_value() && *outbound_stream.kind == "video") {
       verifier.TestAttributeIsDefined(outbound_stream.frames_encoded);
       verifier.TestAttributeIsDefined(outbound_stream.key_frames_encoded);
       verifier.TestAttributeIsNonNegative<double>(
           outbound_stream.total_encode_time);
-      verifier.TestAttributeIsNonNegative<uint64_t>(
-          outbound_stream.total_encoded_bytes_target);
       verifier.TestAttributeIsDefined(
           outbound_stream.quality_limitation_reason);
       verifier.TestAttributeIsDefined(
@@ -852,8 +879,6 @@ class RTCStatsReportVerifier {
       verifier.TestAttributeIsUndefined(outbound_stream.key_frames_encoded);
       verifier.TestAttributeIsUndefined(outbound_stream.total_encode_time);
       verifier.TestAttributeIsUndefined(
-          outbound_stream.total_encoded_bytes_target);
-      verifier.TestAttributeIsUndefined(
           outbound_stream.quality_limitation_reason);
       verifier.TestAttributeIsUndefined(
           outbound_stream.quality_limitation_durations);
@@ -892,11 +917,34 @@ class RTCStatsReportVerifier {
     verifier.TestAttributeIsIDReference(remote_inbound_stream.local_id,
                                         RTCOutboundRtpStreamStats::kType);
     verifier.TestAttributeIsNonNegative<double>(
-        remote_inbound_stream.round_trip_time);
-    verifier.TestAttributeIsNonNegative<double>(
         remote_inbound_stream.total_round_trip_time);
     verifier.TestAttributeIsNonNegative<int32_t>(
         remote_inbound_stream.round_trip_time_measurements);
+    // `round_trip_time_measurements` should always be defined since it's a
+    // counter and it is implemented, but if it isn't the only sensible
+    // interpretation for missing value is "no measurements", i.e. 0. If missing
+    // the `verifier` will mark the attribute as such above and fail the test.
+    if (remote_inbound_stream.round_trip_time_measurements.value_or(0) > 0) {
+      verifier.TestAttributeIsNonNegative<double>(
+          remote_inbound_stream.round_trip_time);
+    } else {
+      // It's possible to have an RTCP report without any round trip time
+      // measurements yet, in which case this value is undefined.
+      verifier.TestAttributeIsUndefined(remote_inbound_stream.round_trip_time);
+    }
+    // TODO: bugs.webrtc.org/42225697 - move to RTCReceivedRtpStreamStats
+    // when wiring the RFC 8888 feedback to stats.
+    verifier.TestAttributeIsUndefined<int64_t>(
+        remote_inbound_stream.packets_received_with_ect1);
+    verifier.TestAttributeIsUndefined<int64_t>(
+        remote_inbound_stream.packets_received_with_ce);
+    verifier.TestAttributeIsUndefined<int64_t>(
+        remote_inbound_stream.packets_reported_as_lost);
+    verifier.TestAttributeIsUndefined<int64_t>(
+        remote_inbound_stream.packets_reported_as_lost_but_recovered);
+    verifier.TestAttributeIsUndefined<int64_t>(
+        remote_inbound_stream.packets_with_bleached_ect1_marking);
+
     return verifier.ExpectAllAttributesSuccessfullyTested();
   }
 
@@ -989,6 +1037,8 @@ class RTCStatsReportVerifier {
     verifier.TestAttributeIsDefined(transport.ice_role);
     verifier.TestAttributeIsDefined(transport.ice_local_username_fragment);
     verifier.TestAttributeIsDefined(transport.ice_state);
+    // TODO: bugs.webrtc.org/437303401 - Flip when enabling L4S by default.
+    verifier.TestAttributeIsUndefined(transport.ccfb_messages_received);
     return verifier.ExpectAllAttributesSuccessfullyTested();
   }
 
@@ -1037,12 +1087,94 @@ TEST_F(RTCStatsIntegrationTest, GetStatsFromCallee) {
            inbound_stats.front()->round_trip_time.has_value() &&
            inbound_stats.front()->round_trip_time_measurements.has_value();
   };
-  EXPECT_THAT(
+  EXPECT_TRUE(
       WaitUntil([&] { return GetStatsReportAndReturnTrueIfRttIsDefined(); },
-                ::testing::IsTrue(),
-                {.timeout = webrtc::TimeDelta::Millis(kMaxWaitMs)}),
-      IsRtcOk());
+                {.timeout = TimeDelta::Millis(kMaxWaitMs)}));
   RTCStatsReportVerifier(report.get()).VerifyReport({});
+}
+
+// A recvonly audio endpoint measures non-sender RTT (RRTR/DLRR) once rcvr-rtt
+// is negotiated, surfacing round_trip_time on remote-outbound-rtp. The SDP
+// negotiation itself is covered by the negotiation CL.
+TEST_F(RTCStatsIntegrationTest, RcvrRttNegotiatedEnablesAudioRtt) {
+  PeerConnectionInterface::RTCConfiguration config;
+  config.sdp_semantics = SdpSemantics::kUnifiedPlan;
+  PeerConnectionInterface::IceServer ice_server;
+  ice_server.uri = "stun:1.1.1.1:3478";
+  config.servers.push_back(ice_server);
+  EXPECT_TRUE(caller_->CreatePc(config, CreateBuiltinAudioEncoderFactory(),
+                                CreateBuiltinAudioDecoderFactory()));
+  EXPECT_TRUE(callee_->CreatePc(config, CreateBuiltinAudioEncoderFactory(),
+                                CreateBuiltinAudioDecoderFactory()));
+  PeerConnectionTestWrapper::Connect(caller_.get(), callee_.get());
+
+  // Caller sends audio; callee adds nothing, so it is negotiated recvonly.
+  caller_->GetAndAddUserMedia(true, AudioOptions(), false);
+  caller_->CreateOffer(PeerConnectionInterface::RTCOfferAnswerOptions());
+  EXPECT_TRUE(caller_->WaitForConnection());
+  EXPECT_TRUE(callee_->WaitForConnection());
+
+  // The recvonly callee should measure non-sender RTT.
+  // TODO(bugs.webrtc.org/516205747): runs against the virtual socket server
+  // with a real clock (a valid RTT needs an RRTR exchange plus three SR
+  // blocks), so this takes a few seconds; switch to a simulated clock when
+  // the fixture supports it.
+  scoped_refptr<const RTCStatsReport> report;
+  constexpr TimeDelta kMaxWait = TimeDelta::Seconds(10);
+  EXPECT_TRUE(WaitUntil(
+      [&] {
+        report = GetStatsFromCallee();
+        for (const auto* stats :
+             report->GetStatsOfType<RTCRemoteOutboundRtpStreamStats>()) {
+          if (stats->round_trip_time_measurements.value_or(0) > 0u) {
+            return true;
+          }
+        }
+        return false;
+      },
+      {.timeout = kMaxWait}));
+}
+
+// With rcvr-rtt negotiated, a recvonly endpoint must report non-sender RTT on
+// both the audio and video remote-outbound-rtp stats (video resolves the
+// bugs.webrtc.org/12529 stats gap).
+TEST_F(RTCStatsIntegrationTest, RcvrRttNegotiatedEnablesVideoRtt) {
+  PeerConnectionInterface::RTCConfiguration config;
+  config.sdp_semantics = SdpSemantics::kUnifiedPlan;
+  PeerConnectionInterface::IceServer ice_server;
+  ice_server.uri = "stun:1.1.1.1:3478";
+  config.servers.push_back(ice_server);
+  EXPECT_TRUE(caller_->CreatePc(config, CreateBuiltinAudioEncoderFactory(),
+                                CreateBuiltinAudioDecoderFactory()));
+  EXPECT_TRUE(callee_->CreatePc(config, CreateBuiltinAudioEncoderFactory(),
+                                CreateBuiltinAudioDecoderFactory()));
+  PeerConnectionTestWrapper::Connect(caller_.get(), callee_.get());
+
+  // Caller sends audio and video; callee adds nothing, so it is recvonly.
+  caller_->GetAndAddUserMedia(true, AudioOptions(), true);
+  caller_->CreateOffer(PeerConnectionInterface::RTCOfferAnswerOptions());
+  EXPECT_TRUE(caller_->WaitForConnection());
+  EXPECT_TRUE(callee_->WaitForConnection());
+
+  // TODO(bugs.webrtc.org/516205747): Switch to a simulated clock when the
+  // fixture supports it. See the audio test above for more details.
+  scoped_refptr<const RTCStatsReport> report;
+  constexpr TimeDelta kMaxWait = TimeDelta::Seconds(10);
+  // Both the audio and video remote-outbound-rtp must report a non-sender
+  // RTT measurement, so at least two streams carry one.
+  EXPECT_TRUE(WaitUntil(
+      [&] {
+        report = GetStatsFromCallee();
+        int with_rtt = 0;
+        for (const auto* stats :
+             report->GetStatsOfType<RTCRemoteOutboundRtpStreamStats>()) {
+          if (stats->round_trip_time_measurements.value_or(0) > 0u) {
+            ++with_rtt;
+          }
+        }
+        return with_rtt >= 2;
+      },
+      {.timeout = kMaxWait}));
 }
 
 // These tests exercise the integration of the stats selection algorithm inside
@@ -1124,10 +1256,11 @@ TEST_F(RTCStatsIntegrationTest,
 TEST_F(RTCStatsIntegrationTest, GetsStatsWhileClosingPeerConnection) {
   StartCall();
 
-  scoped_refptr<RTCStatsObtainer> stats_obtainer = RTCStatsObtainer::Create();
+  scoped_refptr<RTCStatsObtainer> stats_obtainer =
+      RTCStatsObtainer::Create(nullptr, [&]() { run_loop_.Quit(); });
   caller_->pc()->GetStats(stats_obtainer.get());
   caller_->pc()->Close();
-
+  run_loop_.Run();
   ASSERT_TRUE(stats_obtainer->report());
 }
 
@@ -1186,6 +1319,241 @@ TEST_F(RTCStatsIntegrationTest, GetStatsContainsNoDuplicateAttributes) {
       attribute_names.insert(attribute.name());
     }
   }
+}
+
+TEST_F(RTCStatsIntegrationTest, GetStatsAfterClose) {
+  StartCall();
+
+  caller_->pc()->Close();
+
+  scoped_refptr<const RTCStatsReport> report = GetStatsFromCaller();
+  ASSERT_EQ(report->size(), 1u);
+  EXPECT_EQ(report->begin()->type(), RTCPeerConnectionStats::kType);
+}
+
+TEST_F(RTCStatsIntegrationTest, ExperimentalTransportCcfbStats) {
+  // CCFB negotiation is asymmetric: the generator sets the flag but doesn't
+  // add it to codecs' feedback_params, while the parser adds it to codecs'
+  // feedback_params. This causes false positive munging detection (71, 86)
+  // during the internal SetLocalDescription roundtrip in
+  // PeerConnectionTestWrapper.
+  StartCall(
+      "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/"
+      "WebRTC-NoSdpMangleAllowForTesting/Enabled,71,86/");
+
+  // This assumes all other stats are ok and tests the stats which should be
+  // different under the field trial.
+  scoped_refptr<const RTCStatsReport> report = GetStatsFromCaller();
+  for (const RTCStats& stats : *report) {
+    if (stats.type() == RTCTransportStats::kType) {
+      const RTCTransportStats& transport(stats.cast_to<RTCTransportStats>());
+      RTCStatsVerifier verifier(report.get(), &transport);
+      verifier.TestAttributeIsNonNegative<int>(
+          transport.ccfb_messages_received);
+    } else if (stats.type() == RTCInboundRtpStreamStats::kType) {
+      const RTCInboundRtpStreamStats& inbound(
+          stats.cast_to<RTCInboundRtpStreamStats>());
+      RTCStatsVerifier verifier(report.get(), &inbound);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          inbound.packets_received_with_ect1);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          inbound.packets_received_with_ce);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          inbound.packets_reported_as_lost);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          inbound.packets_reported_as_lost_but_recovered);
+    } else if (stats.type() == RTCRemoteInboundRtpStreamStats::kType) {
+      const RTCRemoteInboundRtpStreamStats& remote_inbound =
+          stats.cast_to<RTCRemoteInboundRtpStreamStats>();
+      RTCStatsVerifier verifier(report.get(), &remote_inbound);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          remote_inbound.packets_received_with_ect1);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          remote_inbound.packets_received_with_ce);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          remote_inbound.packets_reported_as_lost);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          remote_inbound.packets_reported_as_lost_but_recovered);
+      verifier.TestAttributeIsNonNegative<int64_t>(
+          remote_inbound.packets_with_bleached_ect1_marking);
+    }
+  }
+}
+
+class RTCStatsRtpLifetimeTest : public RTCStatsIntegrationTest {
+ public:
+  RTCStatsRtpLifetimeTest() : RTCStatsIntegrationTest() {
+    EXPECT_TRUE(caller_->CreatePc({}, CreateBuiltinAudioEncoderFactory(),
+                                  CreateBuiltinAudioDecoderFactory()));
+    EXPECT_TRUE(callee_->CreatePc({}, CreateBuiltinAudioEncoderFactory(),
+                                  CreateBuiltinAudioDecoderFactory()));
+  }
+};
+
+TEST_F(RTCStatsRtpLifetimeTest, AudioOutboundRtpMissingBeforeStable) {
+  // Caller to send audio.
+  scoped_refptr<MediaStreamInterface> stream = caller_->GetUserMedia(
+      /*audio=*/true, {}, /*video=*/false);
+  scoped_refptr<AudioTrackInterface> track = stream->GetAudioTracks()[0];
+  caller_->pc()->AddTransceiver(track, {});
+
+  // Setting the offer is not enough to make the outbound-rtp appear.
+  auto offer = caller_->AwaitCreateOffer();
+  caller_->AwaitSetLocalDescription(offer.get());
+  scoped_refptr<const RTCStatsReport> report = GetStats(caller_->pc());
+  std::vector<const RTCOutboundRtpStreamStats*> outbound_rtps =
+      report->GetStatsOfType<RTCOutboundRtpStreamStats>();
+  EXPECT_THAT(outbound_rtps, SizeIs(0));
+
+  // Once the O/A completes, the outbound-rtp immediately appears (the stats
+  // cache is cleared).
+  callee_->AwaitSetRemoteDescription(offer.get());
+  auto answer = callee_->AwaitCreateAnswer();
+  caller_->AwaitSetRemoteDescription(answer.get());
+  report = GetStats(caller_->pc());
+  outbound_rtps = report->GetStatsOfType<RTCOutboundRtpStreamStats>();
+  EXPECT_THAT(outbound_rtps, SizeIs(1));
+}
+
+TEST_F(RTCStatsRtpLifetimeTest, VideoOutboundRtpMissingBeforeStable) {
+  // Caller to send video.
+  scoped_refptr<MediaStreamInterface> stream = caller_->GetUserMedia(
+      /*audio=*/false, {}, /*video=*/true);
+  scoped_refptr<VideoTrackInterface> track = stream->GetVideoTracks()[0];
+  caller_->pc()->AddTransceiver(track, {});
+
+  // Setting the offer is not enough to make the outbound-rtp appear.
+  auto offer = caller_->AwaitCreateOffer();
+  caller_->AwaitSetLocalDescription(offer.get());
+  scoped_refptr<const RTCStatsReport> report = GetStats(caller_->pc());
+  std::vector<const RTCOutboundRtpStreamStats*> outbound_rtps =
+      report->GetStatsOfType<RTCOutboundRtpStreamStats>();
+  EXPECT_THAT(outbound_rtps, SizeIs(0));
+
+  // Once the O/A completes, the outbound-rtp immediately appears (the stats
+  // cache is cleared).
+  callee_->AwaitSetRemoteDescription(offer.get());
+  auto answer = callee_->AwaitCreateAnswer();
+  caller_->AwaitSetRemoteDescription(answer.get());
+  report = GetStats(caller_->pc());
+  outbound_rtps = report->GetStatsOfType<RTCOutboundRtpStreamStats>();
+  EXPECT_THAT(outbound_rtps, SizeIs(1));
+}
+
+TEST_F(RTCStatsRtpLifetimeTest, AudioInboundRtpMissingBeforeFirstPacket) {
+  // Caller to send audio.
+  scoped_refptr<MediaStreamInterface> stream = caller_->GetUserMedia(
+      /*audio=*/true, {}, /*video=*/false);
+  scoped_refptr<AudioTrackInterface> track = stream->GetAudioTracks()[0];
+  caller_->pc()->AddTransceiver(track, {});
+
+  caller_->ListenForRemoteIceCandidates(callee_);
+  callee_->ListenForRemoteIceCandidates(caller_);
+  PeerConnectionTestWrapper::AwaitNegotiation(caller_.get(), callee_.get());
+
+  // The m-section has been negotiated but no inbound-rtp should be present
+  // since no packets have been received yet.
+  scoped_refptr<const RTCStatsReport> report = GetStats(callee_->pc());
+  std::vector<const RTCInboundRtpStreamStats*> inbound_rtps =
+      report->GetStatsOfType<RTCInboundRtpStreamStats>();
+  EXPECT_THAT(inbound_rtps, SizeIs(0));
+
+  caller_->AwaitAddRemoteIceCandidates();
+  callee_->AwaitAddRemoteIceCandidates();
+
+  // Nothing is preventing packets from flowing, wait for inbound-rtp to appear.
+  EXPECT_TRUE(WaitUntil(
+      [&] {
+        report = GetStats(callee_->pc());
+        inbound_rtps = report->GetStatsOfType<RTCInboundRtpStreamStats>();
+        return !inbound_rtps.empty();
+      },
+      {.timeout = TimeDelta::Millis(kGetStatsTimeoutMs)}));
+  ASSERT_THAT(inbound_rtps, SizeIs(1));
+  EXPECT_GT(inbound_rtps[0]->packets_received.value_or(0), 0u);
+}
+
+TEST_F(RTCStatsRtpLifetimeTest, VideoInboundRtpMissingBeforeFirstPacket) {
+  // Caller to send video.
+  scoped_refptr<MediaStreamInterface> stream = caller_->GetUserMedia(
+      /*audio=*/false, {}, /*video=*/true);
+  scoped_refptr<VideoTrackInterface> track = stream->GetVideoTracks()[0];
+  caller_->pc()->AddTransceiver(track, {});
+
+  caller_->ListenForRemoteIceCandidates(callee_);
+  callee_->ListenForRemoteIceCandidates(caller_);
+  PeerConnectionTestWrapper::AwaitNegotiation(caller_.get(), callee_.get());
+
+  // The m-section has been negotiated but no inbound-rtp should be present
+  // since no packets have been received yet.
+  scoped_refptr<const RTCStatsReport> report = GetStats(callee_->pc());
+  std::vector<const RTCInboundRtpStreamStats*> inbound_rtps =
+      report->GetStatsOfType<RTCInboundRtpStreamStats>();
+  EXPECT_THAT(inbound_rtps, SizeIs(0));
+
+  caller_->AwaitAddRemoteIceCandidates();
+  callee_->AwaitAddRemoteIceCandidates();
+
+  // Nothing is preventing packets from flowing, wait for inbound-rtp to appear.
+  EXPECT_TRUE(WaitUntil(
+      [&] {
+        report = GetStats(callee_->pc());
+        inbound_rtps = report->GetStatsOfType<RTCInboundRtpStreamStats>();
+        return !inbound_rtps.empty();
+      },
+      {.timeout = TimeDelta::Millis(kGetStatsTimeoutMs)}));
+  ASSERT_THAT(inbound_rtps, SizeIs(1));
+  EXPECT_GT(inbound_rtps[0]->packets_received.value_or(0), 0u);
+}
+
+TEST_F(RTCStatsRtpLifetimeTest, InboundRtpForEarlyMedia) {
+  // Dummy m-section needed for DTLS to be established. Early media is not
+  // possible before then. Also exchange ICE candidates.
+  RtpTransceiverInit init;
+  init.direction = RtpTransceiverDirection::kSendOnly;
+  caller_->pc()->AddTransceiver(MediaType::VIDEO, init);
+  caller_->ListenForRemoteIceCandidates(callee_);
+  callee_->ListenForRemoteIceCandidates(caller_);
+  PeerConnectionTestWrapper::AwaitNegotiation(caller_.get(), callee_.get());
+  caller_->AwaitAddRemoteIceCandidates();
+  callee_->AwaitAddRemoteIceCandidates();
+
+  // In a follow-up exchange, offer to receive.
+  init.direction = RtpTransceiverDirection::kRecvOnly;
+  caller_->pc()->AddTransceiver(MediaType::VIDEO, init);
+  auto offer = caller_->AwaitCreateOffer();
+  caller_->AwaitSetLocalDescription(offer.get());
+  callee_->AwaitSetRemoteDescription(offer.get());
+  // Answer to send.
+  scoped_refptr<MediaStreamInterface> stream = callee_->GetUserMedia(
+      /*audio=*/false, {}, /*video=*/true);
+  scoped_refptr<VideoTrackInterface> track = stream->GetVideoTracks()[0];
+  auto transceivers = callee_->pc()->GetTransceivers();
+  ASSERT_EQ(transceivers.size(), 2u);
+  transceivers[1]->sender()->SetTrack(track.get());
+  EXPECT_THAT(transceivers[1]->SetDirectionWithError(
+                  RtpTransceiverDirection::kSendOnly),
+              IsRtcOk());
+  auto answer = callee_->AwaitCreateAnswer();
+  callee_->AwaitSetLocalDescription(answer.get());
+
+  // We never set the remote answer...
+  ASSERT_EQ(caller_->pc()->signaling_state(),
+            PeerConnectionInterface::SignalingState::kHaveLocalOffer);
+  // But because of early media, we're still able to receive packets.
+  // - Whether or not we unmute the track in response to this is outside the
+  //   scope of this stats test.
+  scoped_refptr<const RTCStatsReport> report;
+  std::vector<const RTCInboundRtpStreamStats*> inbound_rtps;
+  EXPECT_TRUE(WaitUntil(
+      [&] {
+        report = GetStats(caller_->pc());
+        inbound_rtps = report->GetStatsOfType<RTCInboundRtpStreamStats>();
+        return !inbound_rtps.empty();
+      },
+      {.timeout = TimeDelta::Millis(kGetStatsTimeoutMs)}));
+  ASSERT_THAT(inbound_rtps, SizeIs(1));
+  EXPECT_GT(inbound_rtps[0]->packets_received.value_or(0), 0u);
 }
 #endif  // WEBRTC_HAVE_SCTP
 

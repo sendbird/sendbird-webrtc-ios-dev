@@ -10,36 +10,65 @@
 
 #include "sdk/android/src/jni/pc/peer_connection_factory.h"
 
+#include <jni.h>
+#include <stdio.h>
+#include <unistd.h>
+
+#include <cstddef>
+#include <cstdio>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 
 #include "absl/memory/memory.h"
 #include "api/audio/audio_device.h"
+#include "api/audio/audio_frame_processor.h"
 #include "api/audio/audio_processing.h"
 #include "api/audio/builtin_audio_processing_builder.h"
+#include "api/audio_codecs/audio_decoder_factory.h"
+#include "api/audio_codecs/audio_encoder_factory.h"
+#include "api/audio_options.h"
+#include "api/create_modular_peer_connection_factory.h"
 #include "api/enable_media.h"
+#include "api/environment/deprecated_global_field_trials.h"
+#include "api/environment/environment.h"
+#include "api/environment/environment_factory.h"
+#include "api/fec_controller.h"
+#include "api/media_stream_interface.h"
+#include "api/neteq/neteq_factory.h"
+#include "api/network_state_predictor.h"
+#include "api/peer_connection_interface.h"
 #include "api/rtc_event_log/rtc_event_log_factory.h"
-#include "api/task_queue/default_task_queue_factory.h"
-#include "api/video_codecs/video_decoder_factory.h"
-#include "api/video_codecs/video_encoder_factory.h"
+#include "api/scoped_refptr.h"
+#include "api/transport/network_control.h"
 #include "modules/utility/include/jvm_android.h"
+#include "rtc_base/checks.h"
 #include "rtc_base/event_tracer.h"
+#include "rtc_base/logging.h"
 #include "rtc_base/physical_socket_server.h"
+#include "rtc_base/rtc_certificate.h"
+#include "rtc_base/rtc_certificate_generator.h"
+#include "rtc_base/socket_factory.h"
+#include "rtc_base/ssl_identity.h"
 #include "rtc_base/thread.h"
 #include "sdk/android/generated_peerconnection_jni/PeerConnectionFactory_jni.h"
 #include "sdk/android/native_api/jni/java_types.h"
+#include "sdk/android/native_api/jni/scoped_java_ref.h"
 #include "sdk/android/native_api/stacktrace/stacktrace.h"
+#include "sdk/android/src/jni/android_network_monitor.h"
 #include "sdk/android/src/jni/jni_helpers.h"
+#include "sdk/android/src/jni/jvm.h"
 #include "sdk/android/src/jni/logging/log_sink.h"
 #include "sdk/android/src/jni/pc/android_network_monitor.h"
-#include "sdk/android/src/jni/pc/ice_candidate.h"
+#include "sdk/android/src/jni/pc/media_constraints.h"
 #include "sdk/android/src/jni/pc/media_stream_track.h"
 #include "sdk/android/src/jni/pc/owned_factory_and_threads.h"
 #include "sdk/android/src/jni/pc/peer_connection.h"
 #include "sdk/android/src/jni/pc/rtp_capabilities.h"
 #include "sdk/android/src/jni/pc/ssl_certificate_verifier_wrapper.h"
 #include "sdk/android/src/jni/pc/video.h"
-#include "system_wrappers/include/field_trial.h"
+#include "sdk/media_constraints.h"
 #include "third_party/jni_zero/jni_zero.h"
 
 namespace webrtc {
@@ -114,14 +143,15 @@ StaticObjectContainer& GetStaticObjects() {
 
 ScopedJavaLocalRef<jobject> NativeToScopedJavaPeerConnectionFactory(
     JNIEnv* env,
-    scoped_refptr<webrtc::PeerConnectionFactoryInterface> pcf,
+    scoped_refptr<PeerConnectionFactoryInterface> pcf,
     std::unique_ptr<SocketFactory> socket_factory,
     std::unique_ptr<Thread> network_thread,
     std::unique_ptr<Thread> worker_thread,
-    std::unique_ptr<Thread> signaling_thread) {
+    std::unique_ptr<Thread> signaling_thread,
+    const Environment& webrtc_env) {
   OwnedFactoryAndThreads* owned_factory = new OwnedFactoryAndThreads(
       std::move(socket_factory), std::move(network_thread),
-      std::move(worker_thread), std::move(signaling_thread), pcf);
+      std::move(worker_thread), std::move(signaling_thread), webrtc_env, pcf);
 
   jni_zero::ScopedJavaLocalRef<jobject> j_pcf =
       Java_PeerConnectionFactory_Constructor(
@@ -154,56 +184,53 @@ static bool factory_static_initialized = false;
 
 jobject NativeToJavaPeerConnectionFactory(
     JNIEnv* jni,
-    scoped_refptr<webrtc::PeerConnectionFactoryInterface> pcf,
+    scoped_refptr<PeerConnectionFactoryInterface> pcf,
     std::unique_ptr<SocketFactory> socket_factory,
     std::unique_ptr<Thread> network_thread,
     std::unique_ptr<Thread> worker_thread,
-    std::unique_ptr<Thread> signaling_thread) {
+    std::unique_ptr<Thread> signaling_thread,
+    const Environment& env) {
   return NativeToScopedJavaPeerConnectionFactory(
              jni, pcf, std::move(socket_factory), std::move(network_thread),
-             std::move(worker_thread), std::move(signaling_thread))
+             std::move(worker_thread), std::move(signaling_thread), env)
       .Release();
 }
 
 static void JNI_PeerConnectionFactory_InitializeAndroidGlobals(JNIEnv* jni) {
   if (!factory_static_initialized) {
-    JVM::Initialize(GetJVM());
+    if (JVM::IsInitialized()) {
+      RTC_LOG(LS_WARNING) << "Trying to initialize the JVM more than once!";
+    } else {
+      JVM::Initialize(GetJVM());
+    }
     factory_static_initialized = true;
   }
 }
 
 static void JNI_PeerConnectionFactory_InitializeFieldTrials(
     JNIEnv* jni,
-    const jni_zero::JavaParamRef<jstring>& j_trials_init_string) {
+    const jni_zero::JavaRef<jstring>& j_trials_init_string) {
   std::unique_ptr<std::string>& field_trials_init_string =
       GetStaticObjects().field_trials_init_string;
 
   if (j_trials_init_string.is_null()) {
     field_trials_init_string = nullptr;
-    field_trial::InitFieldTrialsFromString(nullptr);
+    DeprecatedGlobalFieldTrials::Set(nullptr);
     return;
   }
   field_trials_init_string = std::make_unique<std::string>(
       JavaToNativeString(jni, j_trials_init_string));
-  RTC_LOG(LS_INFO) << "initializeFieldTrials: " << *field_trials_init_string;
-  field_trial::InitFieldTrialsFromString(field_trials_init_string->c_str());
+  DeprecatedGlobalFieldTrials::Set(field_trials_init_string->c_str());
 }
 
 static void JNI_PeerConnectionFactory_InitializeInternalTracer(JNIEnv* jni) {
-  tracing::SetupInternalTracer();
-}
-
-static jni_zero::ScopedJavaLocalRef<jstring>
-JNI_PeerConnectionFactory_FindFieldTrialsFullName(
-    JNIEnv* jni,
-    const jni_zero::JavaParamRef<jstring>& j_name) {
-  return NativeToJavaString(
-      jni, field_trial::FindFullName(JavaToStdString(jni, j_name)));
+  Environment env = CreateEnvironment();
+  tracing::SetupInternalTracer(env);
 }
 
 static jboolean JNI_PeerConnectionFactory_StartInternalTracingCapture(
     JNIEnv* jni,
-    const jni_zero::JavaParamRef<jstring>& j_event_tracing_filename) {
+    const jni_zero::JavaRef<jstring>& j_event_tracing_filename) {
   if (j_event_tracing_filename.is_null())
     return false;
 
@@ -229,20 +256,22 @@ static void JNI_PeerConnectionFactory_ShutdownInternalTracer(JNIEnv* jni) {
 // `network_state_predictor_factory`, `neteq_factory`.
 ScopedJavaLocalRef<jobject> CreatePeerConnectionFactoryForJava(
     JNIEnv* jni,
-    const jni_zero::JavaParamRef<jobject>& jcontext,
-    const jni_zero::JavaParamRef<jobject>& joptions,
+    const jni_zero::JavaRef<jobject>& jcontext,
+    const jni_zero::JavaRef<jobject>& joptions,
+    const Environment& env,
     scoped_refptr<AudioDeviceModule> audio_device_module,
     scoped_refptr<AudioEncoderFactory> audio_encoder_factory,
     scoped_refptr<AudioDecoderFactory> audio_decoder_factory,
-    const jni_zero::JavaParamRef<jobject>& jencoder_factory,
-    const jni_zero::JavaParamRef<jobject>& jdecoder_factory,
+    const jni_zero::JavaRef<jobject>& jencoder_factory,
+    const jni_zero::JavaRef<jobject>& jdecoder_factory,
     scoped_refptr<AudioProcessing> audio_processor,
     std::unique_ptr<FecControllerFactoryInterface> fec_controller_factory,
     std::unique_ptr<NetworkControllerFactoryInterface>
         network_controller_factory,
     std::unique_ptr<NetworkStatePredictorFactoryInterface>
         network_state_predictor_factory,
-    std::unique_ptr<NetEqFactory> neteq_factory) {
+    std::unique_ptr<NetEqFactory> neteq_factory,
+    std::unique_ptr<AudioFrameProcessor> audio_frame_processor) {
   // talk/ assumes pretty widely that the current Thread is ThreadManager'd, but
   // ThreadManager only WrapCurrentThread()s the thread where it is first
   // created.  Since the semantics around when auto-wrapping happens in
@@ -255,10 +284,6 @@ ScopedJavaLocalRef<jobject> CreatePeerConnectionFactoryForJava(
   network_thread->SetName("network_thread", nullptr);
   RTC_CHECK(network_thread->Start()) << "Failed to start thread";
 
-  std::unique_ptr<Thread> worker_thread = Thread::Create();
-  worker_thread->SetName("worker_thread", nullptr);
-  RTC_CHECK(worker_thread->Start()) << "Failed to start thread";
-
   std::unique_ptr<Thread> signaling_thread = Thread::Create();
   signaling_thread->SetName("signaling_thread", NULL);
   RTC_CHECK(signaling_thread->Start()) << "Failed to start thread";
@@ -267,12 +292,10 @@ ScopedJavaLocalRef<jobject> CreatePeerConnectionFactoryForJava(
       JavaToNativePeerConnectionFactoryOptions(jni, joptions);
 
   PeerConnectionFactoryDependencies dependencies;
-  // TODO(bugs.webrtc.org/13145): Also add socket_server.get() to the
-  // dependencies.
+  dependencies.env = env;
+  dependencies.socket_factory = socket_server.get();
   dependencies.network_thread = network_thread.get();
-  dependencies.worker_thread = worker_thread.get();
   dependencies.signaling_thread = signaling_thread.get();
-  dependencies.task_queue_factory = CreateDefaultTaskQueueFactory();
   dependencies.event_log_factory = std::make_unique<RtcEventLogFactory>();
   dependencies.fec_controller_factory = std::move(fec_controller_factory);
   dependencies.network_controller_factory =
@@ -288,13 +311,14 @@ ScopedJavaLocalRef<jobject> CreatePeerConnectionFactoryForJava(
   dependencies.adm = std::move(audio_device_module);
   dependencies.audio_encoder_factory = std::move(audio_encoder_factory);
   dependencies.audio_decoder_factory = std::move(audio_decoder_factory);
+  dependencies.audio_frame_processor = std::move(audio_frame_processor);
   if (audio_processor != nullptr) {
     dependencies.audio_processing_builder =
         CustomAudioProcessing(std::move(audio_processor));
 #ifndef WEBRTC_EXCLUDE_AUDIO_PROCESSING_MODULE
   } else {
     dependencies.audio_processing_builder =
-        std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
+        std::make_unique<BuiltinAudioProcessingBuilder>();
 #endif
   }
   dependencies.video_encoder_factory =
@@ -315,28 +339,32 @@ ScopedJavaLocalRef<jobject> CreatePeerConnectionFactoryForJava(
 
   return NativeToScopedJavaPeerConnectionFactory(
       jni, factory, std::move(socket_server), std::move(network_thread),
-      std::move(worker_thread), std::move(signaling_thread));
+      /*worker_thread=*/nullptr, std::move(signaling_thread), env);
 }
 
 static jni_zero::ScopedJavaLocalRef<jobject>
 JNI_PeerConnectionFactory_CreatePeerConnectionFactory(
     JNIEnv* jni,
-    const jni_zero::JavaParamRef<jobject>& jcontext,
-    const jni_zero::JavaParamRef<jobject>& joptions,
+    const jni_zero::JavaRef<jobject>& jcontext,
+    const jni_zero::JavaRef<jobject>& joptions,
+    jlong webrtc_env_ref,
     jlong native_audio_device_module,
     jlong native_audio_encoder_factory,
     jlong native_audio_decoder_factory,
-    const jni_zero::JavaParamRef<jobject>& jencoder_factory,
-    const jni_zero::JavaParamRef<jobject>& jdecoder_factory,
+    const jni_zero::JavaRef<jobject>& jencoder_factory,
+    const jni_zero::JavaRef<jobject>& jdecoder_factory,
     jlong native_audio_processor,
     jlong native_fec_controller_factory,
     jlong native_network_controller_factory,
     jlong native_network_state_predictor_factory,
-    jlong native_neteq_factory) {
+    jlong native_neteq_factory,
+    jlong native_audio_frame_processor) {
+  const Environment* env = reinterpret_cast<Environment*>(webrtc_env_ref);
+  RTC_CHECK(env != nullptr);
   scoped_refptr<AudioProcessing> audio_processor(
       reinterpret_cast<AudioProcessing*>(native_audio_processor));
   return CreatePeerConnectionFactoryForJava(
-      jni, jcontext, joptions,
+      jni, jcontext, joptions, *env,
       scoped_refptr<AudioDeviceModule>(
           reinterpret_cast<AudioDeviceModule*>(native_audio_device_module)),
       TakeOwnershipOfRefPtr<AudioEncoderFactory>(native_audio_encoder_factory),
@@ -348,19 +376,21 @@ JNI_PeerConnectionFactory_CreatePeerConnectionFactory(
           native_network_controller_factory),
       TakeOwnershipOfUniquePtr<NetworkStatePredictorFactoryInterface>(
           native_network_state_predictor_factory),
-      TakeOwnershipOfUniquePtr<NetEqFactory>(native_neteq_factory));
+      TakeOwnershipOfUniquePtr<NetEqFactory>(native_neteq_factory),
+      TakeOwnershipOfUniquePtr<AudioFrameProcessor>(
+          reinterpret_cast<jlong>(native_audio_frame_processor)));
 }
 
 static void JNI_PeerConnectionFactory_FreeFactory(JNIEnv*, jlong j_p) {
   delete reinterpret_cast<OwnedFactoryAndThreads*>(j_p);
-  field_trial::InitFieldTrialsFromString(nullptr);
+  DeprecatedGlobalFieldTrials::Set(nullptr);
   GetStaticObjects().field_trials_init_string = nullptr;
 }
 
 static jlong JNI_PeerConnectionFactory_CreateLocalMediaStream(
     JNIEnv* jni,
     jlong native_factory,
-    const jni_zero::JavaParamRef<jstring>& label) {
+    const jni_zero::JavaRef<jstring>& label) {
   scoped_refptr<MediaStreamInterface> stream(
       PeerConnectionFactoryFromJava(native_factory)
           ->CreateLocalMediaStream(JavaToStdString(jni, label)));
@@ -370,7 +400,7 @@ static jlong JNI_PeerConnectionFactory_CreateLocalMediaStream(
 static jlong JNI_PeerConnectionFactory_CreateAudioSource(
     JNIEnv* jni,
     jlong native_factory,
-    const jni_zero::JavaParamRef<jobject>& j_constraints) {
+    const jni_zero::JavaRef<jobject>& j_constraints) {
   std::unique_ptr<MediaConstraints> constraints =
       JavaToNativeMediaConstraints(jni, j_constraints);
   AudioOptions options;
@@ -384,7 +414,7 @@ static jlong JNI_PeerConnectionFactory_CreateAudioSource(
 jlong JNI_PeerConnectionFactory_CreateAudioTrack(
     JNIEnv* jni,
     jlong native_factory,
-    const jni_zero::JavaParamRef<jstring>& id,
+    const jni_zero::JavaRef<jstring>& id,
     jlong native_source) {
   scoped_refptr<AudioTrackInterface> track(
       PeerConnectionFactoryFromJava(native_factory)
@@ -397,7 +427,7 @@ jlong JNI_PeerConnectionFactory_CreateAudioTrack(
 ScopedJavaLocalRef<jobject> JNI_PeerConnectionFactory_GetRtpSenderCapabilities(
     JNIEnv* jni,
     jlong native_factory,
-    const jni_zero::JavaParamRef<jobject>& media_type) {
+    const jni_zero::JavaRef<jobject>& media_type) {
   auto factory = PeerConnectionFactoryFromJava(native_factory);
   return NativeToJavaRtpCapabilities(
       jni, factory->GetRtpSenderCapabilities(
@@ -408,7 +438,7 @@ ScopedJavaLocalRef<jobject>
 JNI_PeerConnectionFactory_GetRtpReceiverCapabilities(
     JNIEnv* jni,
     jlong native_factory,
-    const jni_zero::JavaParamRef<jobject>& media_type) {
+    const jni_zero::JavaRef<jobject>& media_type) {
   auto factory = PeerConnectionFactoryFromJava(native_factory);
   return NativeToJavaRtpCapabilities(
       jni, factory->GetRtpReceiverCapabilities(
@@ -438,10 +468,10 @@ static void JNI_PeerConnectionFactory_StopAecDump(JNIEnv* jni,
 static jlong JNI_PeerConnectionFactory_CreatePeerConnection(
     JNIEnv* jni,
     jlong factory,
-    const jni_zero::JavaParamRef<jobject>& j_rtc_config,
-    const jni_zero::JavaParamRef<jobject>& j_constraints,
+    const jni_zero::JavaRef<jobject>& j_rtc_config,
+    const jni_zero::JavaRef<jobject>& j_constraints,
     jlong observer_p,
-    const jni_zero::JavaParamRef<jobject>& j_sslCertificateVerifier) {
+    const jni_zero::JavaRef<jobject>& j_sslCertificateVerifier) {
   std::unique_ptr<PeerConnectionObserver> observer(
       reinterpret_cast<PeerConnectionObserver*>(observer_p));
 
@@ -495,15 +525,15 @@ static jlong JNI_PeerConnectionFactory_CreateVideoSource(
     jboolean align_timestamps) {
   OwnedFactoryAndThreads* factory =
       reinterpret_cast<OwnedFactoryAndThreads*>(native_factory);
-  return jlongFromPointer(CreateVideoSource(jni, factory->signaling_thread(),
-                                            factory->worker_thread(),
-                                            is_screencast, align_timestamps));
+  return jlongFromPointer(CreateVideoSource(
+      jni, factory->signaling_thread(), factory->worker_thread(), is_screencast,
+      align_timestamps, factory->env()));
 }
 
 static jlong JNI_PeerConnectionFactory_CreateVideoTrack(
     JNIEnv* jni,
     jlong native_factory,
-    const jni_zero::JavaParamRef<jstring>& id,
+    const jni_zero::JavaRef<jstring>& id,
     jlong native_source) {
   scoped_refptr<VideoTrackInterface> track =
       PeerConnectionFactoryFromJava(native_factory)
@@ -522,7 +552,7 @@ static jlong JNI_PeerConnectionFactory_GetNativePeerConnectionFactory(
 
 static void JNI_PeerConnectionFactory_InjectLoggable(
     JNIEnv* jni,
-    const jni_zero::JavaParamRef<jobject>& j_logging,
+    const jni_zero::JavaRef<jobject>& j_logging,
     jint nativeSeverity) {
   std::unique_ptr<JNILogSink>& jni_log_sink = GetStaticObjects().jni_log_sink;
 
@@ -551,3 +581,5 @@ static void JNI_PeerConnectionFactory_PrintStackTrace(JNIEnv* env, jint tid) {
 
 }  // namespace jni
 }  // namespace webrtc
+
+DEFINE_JNI(PeerConnectionFactory)

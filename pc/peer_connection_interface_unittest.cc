@@ -10,10 +10,9 @@
 
 #include "api/peer_connection_interface.h"
 
-#include <limits.h>
-#include <stdint.h>
-
+#include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,10 +24,12 @@
 #include "api/audio/audio_device.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
-#include "api/create_peerconnection_factory.h"
+#include "api/create_modular_peer_connection_factory.h"
+#include "api/crypto/crypto_options.h"
 #include "api/data_channel_interface.h"
+#include "api/enable_media.h"
 #include "api/enable_media_with_defaults.h"
-#include "api/environment/environment_factory.h"
+#include "api/environment/environment.h"
 #include "api/jsep.h"
 #include "api/make_ref_counted.h"
 #include "api/media_stream_interface.h"
@@ -42,11 +43,10 @@
 #include "api/rtp_sender_interface.h"
 #include "api/rtp_transceiver_direction.h"
 #include "api/scoped_refptr.h"
-#include "api/task_queue/default_task_queue_factory.h"
+#include "api/sctp_transport_interface.h"
 #include "api/test/rtc_error_matchers.h"
 #include "api/transport/bitrate_settings.h"
 #include "api/transport/enums.h"
-#include "api/transport/field_trial_based_config.h"
 #include "api/units/time_delta.h"
 #include "api/video_codecs/video_decoder_factory_template.h"
 #include "api/video_codecs/video_decoder_factory_template_dav1d_adapter.h"
@@ -61,18 +61,22 @@
 #include "media/base/codec.h"
 #include "media/base/media_config.h"
 #include "media/base/stream_params.h"
-#include "media/sctp/sctp_transport_internal.h"
 #include "p2p/base/p2p_constants.h"
+#include "p2p/base/p2p_transport_channel.h"
 #include "p2p/base/port.h"
 #include "p2p/base/port_allocator.h"
 #include "p2p/base/transport_description.h"
 #include "p2p/base/transport_info.h"
+#include "p2p/dtls/dtls_transport_internal.h"
 #include "p2p/test/fake_port_allocator.h"
 #include "pc/audio_track.h"
+#include "pc/jsep_transport_controller.h"
 #include "pc/media_session.h"
 #include "pc/media_stream.h"
 #include "pc/peer_connection.h"
 #include "pc/peer_connection_factory.h"
+#include "pc/peer_connection_proxy.h"
+#include "pc/rtp_media_utils.h"
 #include "pc/rtp_sender.h"
 #include "pc/rtp_sender_proxy.h"
 #include "pc/session_description.h"
@@ -87,43 +91,55 @@
 #include "rtc_base/rtc_certificate_generator.h"
 #include "rtc_base/socket_address.h"
 #include "rtc_base/socket_server.h"
+#include "rtc_base/system/plan_b_only.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/virtual_socket_server.h"
+#include "rtc_base/weak_ptr.h"
+#include "test/create_test_environment.h"
+#include "test/create_test_field_trials.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
+#include "test/run_loop.h"
 #include "test/wait_until.h"
-
-#ifdef WEBRTC_ANDROID
-#include "pc/test/android_test_initializer.h"
-#endif
 
 namespace webrtc {
 namespace {
 
-static const char kStreamId1[] = "local_stream_1";
-static const char kStreamId2[] = "local_stream_2";
-static const char kStreamId3[] = "local_stream_3";
-static const int kDefaultStunPort = 3478;
-static const char kStunAddressOnly[] = "stun:address";
-static const char kStunInvalidPort[] = "stun:address:-1";
-static const char kStunAddressPortAndMore1[] = "stun:address:port:more";
-static const char kStunAddressPortAndMore2[] = "stun:address:port more";
-static const char kTurnIceServerUri[] = "turn:turn.example.org";
-static const char kTurnUsername[] = "user";
-static const char kTurnPassword[] = "password";
-static const char kTurnHostname[] = "turn.example.org";
-static const uint32_t kTimeout = 10000U;
+using ::testing::Eq;
+using ::testing::Exactly;
+using ::testing::IsNull;
+using ::testing::IsTrue;
+using ::testing::NotNull;
+using ::testing::SizeIs;
+using ::testing::Values;
 
-static const char kStreams[][8] = {"stream1", "stream2"};
-static const char kAudioTracks[][32] = {"audiotrack0", "audiotrack1"};
-static const char kVideoTracks[][32] = {"videotrack0", "videotrack1"};
+using RTCConfiguration = PeerConnectionInterface::RTCConfiguration;
+using RTCOfferAnswerOptions = PeerConnectionInterface::RTCOfferAnswerOptions;
 
-static const char kRecvonly[] = "recvonly";
-static const char kSendrecv[] = "sendrecv";
+constexpr char kStreamId1[] = "local_stream_1";
+constexpr char kStreamId2[] = "local_stream_2";
+constexpr char kStreamId3[] = "local_stream_3";
+constexpr int kDefaultStunPort = 3478;
+constexpr char kStunAddressOnly[] = "stun:address";
+constexpr char kStunInvalidPort[] = "stun:address:-1";
+constexpr char kStunAddressPortAndMore1[] = "stun:address:port:more";
+constexpr char kStunAddressPortAndMore2[] = "stun:address:port more";
+constexpr char kTurnIceServerUri[] = "turn:turn.example.org";
+constexpr char kTurnUsername[] = "user";
+constexpr char kTurnPassword[] = "password";
+constexpr char kTurnHostname[] = "turn.example.org";
+constexpr uint32_t kTimeout = 10000U;
+
+constexpr char kStreams[][8] = {"stream1", "stream2"};
+constexpr char kAudioTracks[][32] = {"audiotrack0", "audiotrack1"};
+constexpr char kVideoTracks[][32] = {"videotrack0", "videotrack1"};
+
+constexpr char kRecvonly[] = "recvonly";
+constexpr char kSendrecv[] = "sendrecv";
 
 // Reference SDP with a MediaStream with label "stream1" and audio track with
 // id "audio_1" and a video track with id "video_1;
-static const char kSdpStringWithStream1PlanB[] =
+constexpr char kSdpStringWithStream1PlanB[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -153,7 +169,7 @@ static const char kSdpStringWithStream1PlanB[] =
 // Same string as above but with the MID changed to the Unified Plan default and
 // a=msid added. This is needed so that this SDP can be used as an answer for a
 // Unified Plan offer.
-static const char kSdpStringWithStream1UnifiedPlan[] =
+constexpr char kSdpStringWithStream1UnifiedPlan[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -183,7 +199,7 @@ static const char kSdpStringWithStream1UnifiedPlan[] =
 
 // Reference SDP with a MediaStream with label "stream1" and audio track with
 // id "audio_1";
-static const char kSdpStringWithStream1AudioTrackOnly[] =
+constexpr char kSdpStringWithStream1AudioTrackOnly[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -203,7 +219,7 @@ static const char kSdpStringWithStream1AudioTrackOnly[] =
 // Reference SDP with two MediaStreams with label "stream1" and "stream2. Each
 // MediaStreams have one audio track and one video track.
 // This uses MSID.
-static const char kSdpStringWithStream1And2PlanB[] =
+constexpr char kSdpStringWithStream1And2PlanB[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -235,7 +251,7 @@ static const char kSdpStringWithStream1And2PlanB[] =
     "a=ssrc:2 msid:stream1 videotrack0\r\n"
     "a=ssrc:4 cname:stream2\r\n"
     "a=ssrc:4 msid:stream2 videotrack1\r\n";
-static const char kSdpStringWithStream1And2UnifiedPlan[] =
+constexpr char kSdpStringWithStream1And2UnifiedPlan[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -287,7 +303,7 @@ static const char kSdpStringWithStream1And2UnifiedPlan[] =
     "a=ssrc:4 msid:stream2 videotrack1\r\n";
 
 // Reference SDP without MediaStreams. Msid is not supported.
-static const char kSdpStringWithoutStreams[] =
+constexpr char kSdpStringWithoutStreams[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -312,7 +328,7 @@ static const char kSdpStringWithoutStreams[] =
     "a=rtpmap:120 VP8/90000\r\n";
 
 // Reference SDP without MediaStreams. Msid is supported.
-static const char kSdpStringWithMsidWithoutStreams[] =
+constexpr char kSdpStringWithMsidWithoutStreams[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -338,7 +354,7 @@ static const char kSdpStringWithMsidWithoutStreams[] =
     "a=rtpmap:120 VP8/90000\r\n";
 
 // Reference SDP without MediaStreams and audio only.
-static const char kSdpStringWithoutStreamsAudioOnly[] =
+constexpr char kSdpStringWithoutStreamsAudioOnly[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -354,7 +370,7 @@ static const char kSdpStringWithoutStreamsAudioOnly[] =
     "a=rtpmap:111 OPUS/48000/2\r\n";
 
 // Reference SENDONLY SDP without MediaStreams. Msid is not supported.
-static const char kSdpStringSendOnlyWithoutStreams[] =
+constexpr char kSdpStringSendOnlyWithoutStreams[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
@@ -380,14 +396,14 @@ static const char kSdpStringSendOnlyWithoutStreams[] =
     "a=rtcp-mux\r\n"
     "a=rtpmap:120 VP8/90000\r\n";
 
-static const char kSdpStringInit[] =
+constexpr char kSdpStringInit[] =
     "v=0\r\n"
     "o=- 0 0 IN IP4 127.0.0.1\r\n"
     "s=-\r\n"
     "t=0 0\r\n"
     "a=msid-semantic: WMS\r\n";
 
-static const char kSdpStringAudio[] =
+constexpr char kSdpStringAudio[] =
     "m=audio 1 RTP/AVPF 111\r\n"
     "a=ice-ufrag:e5785931\r\n"
     "a=ice-pwd:36fb7878390db89481c1d46daa4278d8\r\n"
@@ -398,7 +414,7 @@ static const char kSdpStringAudio[] =
     "a=rtcp-mux\r\n"
     "a=rtpmap:111 OPUS/48000/2\r\n";
 
-static const char kSdpStringVideo[] =
+constexpr char kSdpStringVideo[] =
     "m=video 1 RTP/AVPF 120\r\n"
     "a=ice-ufrag:e5785931\r\n"
     "a=ice-pwd:36fb7878390db89481c1d46daa4278d8\r\n"
@@ -409,19 +425,19 @@ static const char kSdpStringVideo[] =
     "a=rtcp-mux\r\n"
     "a=rtpmap:120 VP8/90000\r\n";
 
-static const char kSdpStringMs1Audio0[] =
+constexpr char kSdpStringMs1Audio0[] =
     "a=ssrc:1 cname:stream1\r\n"
     "a=ssrc:1 msid:stream1 audiotrack0\r\n";
 
-static const char kSdpStringMs1Video0[] =
+constexpr char kSdpStringMs1Video0[] =
     "a=ssrc:2 cname:stream1\r\n"
     "a=ssrc:2 msid:stream1 videotrack0\r\n";
 
-static const char kSdpStringMs1Audio1[] =
+constexpr char kSdpStringMs1Audio1[] =
     "a=ssrc:3 cname:stream1\r\n"
     "a=ssrc:3 msid:stream1 audiotrack1\r\n";
 
-static const char kSdpStringMs1Video1[] =
+constexpr char kSdpStringMs1Video1[] =
     "a=ssrc:4 cname:stream1\r\n"
     "a=ssrc:4 msid:stream1 videotrack1\r\n";
 
@@ -430,14 +446,6 @@ class RtcEventLogOutputNull final : public RtcEventLogOutput {
   bool IsActive() const override { return true; }
   bool Write(const absl::string_view /*output*/) override { return true; }
 };
-
-using ::testing::Eq;
-using ::testing::Exactly;
-using ::testing::SizeIs;
-using ::testing::Values;
-
-using RTCConfiguration = PeerConnectionInterface::RTCConfiguration;
-using RTCOfferAnswerOptions = PeerConnectionInterface::RTCOfferAnswerOptions;
 
 // Gets the first ssrc of given content type from the ContentInfo.
 bool GetFirstSsrc(const ContentInfo* content_info, int* ssrc) {
@@ -516,7 +524,8 @@ bool ContainsSender(
 // correspond to kSdpStringWithStream1.
 // CreateStreamCollection(2) correspond to kSdpStringWithStream1And2.
 scoped_refptr<StreamCollection> CreateStreamCollection(int number_of_streams,
-                                                       int tracks_per_stream) {
+                                                       int tracks_per_stream,
+                                                       Thread* worker_thread) {
   scoped_refptr<StreamCollection> local_collection(StreamCollection::Create());
 
   for (int i = 0; i < number_of_streams; ++i) {
@@ -530,9 +539,9 @@ scoped_refptr<StreamCollection> CreateStreamCollection(int number_of_streams,
       stream->AddTrack(audio_track);
 
       // Add a local video track.
-      scoped_refptr<VideoTrackInterface> video_track(VideoTrack::Create(
-          kVideoTracks[i * tracks_per_stream + j],
-          FakeVideoTrackSource::Create(), Thread::Current()));
+      scoped_refptr<VideoTrackInterface> video_track(
+          VideoTrack::Create(kVideoTracks[i * tracks_per_stream + j],
+                             FakeVideoTrackSource::Create(), worker_thread));
       stream->AddTrack(video_track);
     }
 
@@ -585,7 +594,7 @@ class MockTrackObserver : public ObserverInterface {
     notifier_->RegisterObserver(this);
   }
 
-  ~MockTrackObserver() { Unregister(); }
+  ~MockTrackObserver() override { Unregister(); }
 
   void Unregister() {
     if (notifier_) {
@@ -607,16 +616,14 @@ class MockTrackObserver : public ObserverInterface {
 class PeerConnectionFactoryForTest : public PeerConnectionFactory {
  public:
   static scoped_refptr<PeerConnectionFactoryForTest>
-  CreatePeerConnectionFactoryForTest() {
+  CreatePeerConnectionFactoryForTest(Thread* network_thread) {
     PeerConnectionFactoryDependencies dependencies;
-    dependencies.worker_thread = Thread::Current();
-    dependencies.network_thread = Thread::Current();
+    dependencies.network_thread = network_thread;
     dependencies.signaling_thread = Thread::Current();
-    dependencies.task_queue_factory = CreateDefaultTaskQueueFactory();
-    dependencies.trials = std::make_unique<FieldTrialBasedConfig>();
     // Use fake audio device module since we're only testing the interface
     // level, and using a real one could make tests flaky when run in parallel.
     dependencies.adm = FakeAudioCaptureModule::Create();
+    dependencies.env = CreateTestEnvironment();
     EnableMediaWithDefaults(dependencies);
     dependencies.event_log_factory = std::make_unique<RtcEventLogFactory>();
 
@@ -634,35 +641,53 @@ class PeerConnectionFactoryForTest : public PeerConnectionFactory {
 class PeerConnectionInterfaceBaseTest : public ::testing::Test {
  protected:
   explicit PeerConnectionInterfaceBaseTest(SdpSemantics sdp_semantics)
-      : vss_(new VirtualSocketServer()),
+      : env_(CreateTestEnvironment()),
+        vss_(new VirtualSocketServer()),
         main_(vss_.get()),
-        sdp_semantics_(sdp_semantics) {
-#ifdef WEBRTC_ANDROID
-    InitializeAndroidObjects();
-#endif
-  }
+        sdp_semantics_(sdp_semantics) {}
 
   void SetUp() override {
     // Use fake audio capture module since we're only testing the interface
     // level, and using a real one could make tests flaky when run in parallel.
     fake_audio_capture_module_ = FakeAudioCaptureModule::Create();
-    pc_factory_ = CreatePeerConnectionFactory(
-        Thread::Current(), Thread::Current(), Thread::Current(),
-        scoped_refptr<AudioDeviceModule>(fake_audio_capture_module_),
-        CreateBuiltinAudioEncoderFactory(), CreateBuiltinAudioDecoderFactory(),
+    network_thread_ = Thread::CreateWithSocketServer();
+    network_thread_->SetName("NetworkThread", nullptr);
+    ASSERT_TRUE(network_thread_->Start());
+    worker_thread_ = Thread::Create();
+    worker_thread_->SetName("WorkerThread", nullptr);
+    ASSERT_TRUE(worker_thread_->Start());
+
+    PeerConnectionFactoryDependencies dependencies;
+    dependencies.network_thread = network_thread_.get();
+    dependencies.signaling_thread = Thread::Current();
+    dependencies.socket_factory = network_thread_->socketserver();
+    dependencies.adm =
+        scoped_refptr<AudioDeviceModule>(fake_audio_capture_module_);
+    dependencies.audio_encoder_factory = CreateBuiltinAudioEncoderFactory();
+    dependencies.audio_decoder_factory = CreateBuiltinAudioDecoderFactory();
+    dependencies.video_encoder_factory =
         std::make_unique<VideoEncoderFactoryTemplate<
             LibvpxVp8EncoderTemplateAdapter, LibvpxVp9EncoderTemplateAdapter,
-            OpenH264EncoderTemplateAdapter, LibaomAv1EncoderTemplateAdapter>>(),
+            OpenH264EncoderTemplateAdapter, LibaomAv1EncoderTemplateAdapter>>();
+    dependencies.video_decoder_factory =
         std::make_unique<VideoDecoderFactoryTemplate<
             LibvpxVp8DecoderTemplateAdapter, LibvpxVp9DecoderTemplateAdapter,
-            OpenH264DecoderTemplateAdapter, Dav1dDecoderTemplateAdapter>>(),
-        nullptr /* audio_mixer */, nullptr /* audio_processing */);
+            OpenH264DecoderTemplateAdapter, Dav1dDecoderTemplateAdapter>>();
+    dependencies.event_log_factory = std::make_unique<RtcEventLogFactory>();
+    dependencies.env = env_;
+    EnableMedia(dependencies);
+    pc_factory_ = CreateModularPeerConnectionFactory(std::move(dependencies));
     ASSERT_TRUE(pc_factory_);
   }
 
   void TearDown() override {
-    if (pc_)
+    if (pc_) {
       pc_->Close();
+      ReleasePeerConnection();
+    }
+
+    network_thread_->BlockingCall(
+        [&] { ASSERT_THAT(port_allocator_, IsNull()); });
   }
 
   void CreatePeerConnection() {
@@ -672,11 +697,15 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
   // DTLS does not work in a loopback call, so is disabled for many
   // tests in this file.
   void CreatePeerConnectionWithoutDtls() {
+    CreatePeerConnectionWithoutDtls("");
+  }
+
+  void CreatePeerConnectionWithoutDtls(absl::string_view field_trials) {
     RTCConfiguration config;
     PeerConnectionFactoryInterface::Options options;
     options.disable_encryption = true;
     pc_factory_->SetOptions(options);
-    CreatePeerConnection(config);
+    CreatePeerConnection(config, field_trials);
     options.disable_encryption = false;
     pc_factory_->SetOptions(options);
   }
@@ -701,13 +730,29 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
   }
 
   void CreatePeerConnection(const RTCConfiguration& config) {
+    CreatePeerConnection(config, "");
+  }
+
+  void CreatePeerConnection(absl::string_view field_trials) {
+    CreatePeerConnection(RTCConfiguration(), field_trials);
+  }
+
+  void CreatePeerConnection(const RTCConfiguration& config,
+                            absl::string_view field_trials) {
     if (pc_) {
       pc_->Close();
-      pc_ = nullptr;
+      ReleasePeerConnection();
     }
-    auto port_allocator =
-        std::make_unique<FakePortAllocator>(CreateEnvironment(), vss_.get());
-    port_allocator_ = port_allocator.get();
+    network_thread_->BlockingCall(
+        [&] { ASSERT_THAT(port_allocator_, IsNull()); });
+
+    std::unique_ptr<FakePortAllocator> port_allocator =
+        network_thread_->BlockingCall([&] {
+          auto allocator = std::make_unique<FakePortAllocator>(
+              CreateTestEnvironment(), network_thread_->socketserver());
+          port_allocator_ = allocator->NewWeakPtr();
+          return allocator;
+        });
 
     // Create certificate generator unless DTLS constraint is explicitly set to
     // false.
@@ -722,6 +767,9 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
     PeerConnectionDependencies pc_dependencies(&observer_);
     pc_dependencies.cert_generator = std::move(cert_generator);
     pc_dependencies.allocator = std::move(port_allocator);
+    if (!field_trials.empty()) {
+      pc_dependencies.trials = CreateTestFieldTrialsPtr(field_trials);
+    }
     auto result = pc_factory_->CreatePeerConnectionOrError(
         modified_config, std::move(pc_dependencies));
     ASSERT_TRUE(result.ok());
@@ -757,11 +805,13 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
 
   void CreatePeerConnectionWithDifferentConfigurations() {
     CreatePeerConnectionWithIceServer(kStunAddressOnly, "", "");
-    EXPECT_EQ(1u, port_allocator_->stun_servers().size());
-    EXPECT_EQ(0u, port_allocator_->turn_servers().size());
-    EXPECT_EQ("address", port_allocator_->stun_servers().begin()->hostname());
-    EXPECT_EQ(kDefaultStunPort,
-              port_allocator_->stun_servers().begin()->port());
+    network_thread_->BlockingCall([&] {
+      EXPECT_EQ(1u, port_allocator_->stun_servers().size());
+      EXPECT_EQ(0u, port_allocator_->turn_servers().size());
+      EXPECT_EQ("address", port_allocator_->stun_servers().begin()->hostname());
+      EXPECT_EQ(kDefaultStunPort,
+                port_allocator_->stun_servers().begin()->port());
+    });
 
     CreatePeerConnectionExpectFail(kStunInvalidPort);
     CreatePeerConnectionExpectFail(kStunAddressPortAndMore1);
@@ -769,14 +819,16 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
 
     CreatePeerConnectionWithIceServer(kTurnIceServerUri, kTurnUsername,
                                       kTurnPassword);
-    EXPECT_EQ(0u, port_allocator_->stun_servers().size());
-    EXPECT_EQ(1u, port_allocator_->turn_servers().size());
-    EXPECT_EQ(kTurnUsername,
-              port_allocator_->turn_servers()[0].credentials.username);
-    EXPECT_EQ(kTurnPassword,
-              port_allocator_->turn_servers()[0].credentials.password);
-    EXPECT_EQ(kTurnHostname,
-              port_allocator_->turn_servers()[0].ports[0].address.hostname());
+    network_thread_->BlockingCall([&] {
+      EXPECT_EQ(0u, port_allocator_->stun_servers().size());
+      EXPECT_EQ(1u, port_allocator_->turn_servers().size());
+      EXPECT_EQ(kTurnUsername,
+                port_allocator_->turn_servers()[0].credentials.username);
+      EXPECT_EQ(kTurnPassword,
+                port_allocator_->turn_servers()[0].credentials.password);
+      EXPECT_EQ(kTurnHostname,
+                port_allocator_->turn_servers()[0].ports[0].address.hostname());
+    });
   }
 
   void ReleasePeerConnection() {
@@ -800,7 +852,9 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
     scoped_refptr<MediaStreamInterface> stream(
         pc_factory_->CreateLocalMediaStream(label));
     stream->AddTrack(CreateVideoTrack(label + "v0"));
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
     ASSERT_TRUE(pc_->AddStream(stream.get()));
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
   }
 
   scoped_refptr<AudioTrackInterface> CreateAudioTrack(
@@ -819,7 +873,9 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
     scoped_refptr<MediaStreamInterface> stream(
         pc_factory_->CreateLocalMediaStream(label));
     stream->AddTrack(CreateAudioTrack(label + "a0"));
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
     ASSERT_TRUE(pc_->AddStream(stream.get()));
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
   }
 
   void AddAudioVideoStream(const std::string& stream_id,
@@ -830,11 +886,13 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
         pc_factory_->CreateLocalMediaStream(stream_id));
     stream->AddTrack(CreateAudioTrack(audio_track_label));
     stream->AddTrack(CreateVideoTrack(video_track_label));
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
     ASSERT_TRUE(pc_->AddStream(stream.get()));
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
   }
 
   scoped_refptr<RtpReceiverInterface> GetFirstReceiverOfType(
-      webrtc::MediaType media_type) {
+      MediaType media_type) {
     for (auto receiver : pc_->GetReceivers()) {
       if (receiver->media_type() == media_type) {
         return receiver;
@@ -854,10 +912,8 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
       pc_->CreateAnswer(observer.get(),
                         options ? *options : RTCOfferAnswerOptions());
     }
-    EXPECT_THAT(
-        WaitUntil([&] { return observer->called(); }, ::testing::IsTrue(),
-                  {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-        IsRtcOk());
+    EXPECT_TRUE(WaitUntil([&] { return observer->called(); },
+                          {.timeout = TimeDelta::Millis(kTimeout)}));
     *desc = observer->MoveDescription();
     return observer->result();
   }
@@ -882,10 +938,8 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
       pc_->SetRemoteDescription(observer.get(), desc.release());
     }
     if (pc_->signaling_state() != PeerConnectionInterface::kClosed) {
-      EXPECT_THAT(
-          WaitUntil([&] { return observer->called(); }, ::testing::IsTrue(),
-                    {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-          IsRtcOk());
+      EXPECT_TRUE(WaitUntil([&] { return observer->called(); },
+                            {.timeout = TimeDelta::Millis(kTimeout)}));
     }
     return observer->result();
   }
@@ -905,13 +959,15 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
   // be required.
   bool DoGetStats(MediaStreamTrackInterface* track) {
     auto observer = make_ref_counted<MockStatsObserver>();
-    if (!pc_->GetStats(observer.get(), track,
-                       PeerConnectionInterface::kStatsOutputLevelStandard))
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+    bool result =
+        pc_->GetStats(observer.get(), track,
+                      PeerConnectionInterface::kStatsOutputLevelStandard);
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
+    if (!result)
       return false;
-    EXPECT_THAT(
-        WaitUntil([&] { return observer->called(); }, ::testing::IsTrue(),
-                  {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-        IsRtcOk());
+    EXPECT_TRUE(WaitUntil([&] { return observer->called(); },
+                          {.timeout = TimeDelta::Millis(kTimeout)}));
     return observer->called();
   }
 
@@ -919,10 +975,8 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
   bool DoGetRTCStats() {
     auto callback = make_ref_counted<MockRTCStatsCollectorCallback>();
     pc_->GetStats(callback.get());
-    EXPECT_THAT(
-        WaitUntil([&] { return callback->called(); }, ::testing::IsTrue(),
-                  {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-        IsRtcOk());
+    EXPECT_TRUE(WaitUntil([&] { return callback->called(); },
+                          {.timeout = TimeDelta::Millis(kTimeout)}));
     return callback->called();
   }
 
@@ -1004,8 +1058,18 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
 
   void CreateOfferReceiveAnswer() {
     CreateOfferAsLocalDescription();
+    std::unique_ptr<SessionDescriptionInterface> offer =
+        pc_->local_description()->Clone();
+    // Adapts the offer so that it can serve as an answer.
+    // This test does not use DTLS so direcetion does not have
+    // to be adapted in a similar way.
+    for (auto& content : offer->description()->contents()) {
+      MediaContentDescription* media_description = content.media_description();
+      media_description->set_direction(
+          RtpTransceiverDirectionReversed(media_description->direction()));
+    }
     std::string sdp;
-    EXPECT_TRUE(pc_->local_description()->ToString(&sdp));
+    EXPECT_TRUE(offer->ToString(&sdp));
     CreateAnswerAsRemoteDescription(sdp);
   }
 
@@ -1027,16 +1091,14 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
     EXPECT_TRUE(DoSetLocalDescription(std::move(new_offer)));
     EXPECT_EQ(PeerConnectionInterface::kHaveLocalOffer, observer_.state_);
     // Wait for the ice_complete message, so that SDP will have candidates.
-    EXPECT_THAT(WaitUntil([&] { return observer_.ice_gathering_complete_; },
-                          ::testing::IsTrue(),
-                          {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-                IsRtcOk());
+    EXPECT_TRUE(WaitUntil([&] { return observer_.ice_gathering_complete_; },
+                          {.timeout = TimeDelta::Millis(kTimeout)}));
   }
 
   void CreateAnswerAsRemoteDescription(const std::string& sdp) {
     std::unique_ptr<SessionDescriptionInterface> answer(
         CreateSessionDescription(SdpType::kAnswer, sdp));
-    ASSERT_TRUE(answer);
+    ASSERT_THAT(answer, NotNull());
     EXPECT_TRUE(DoSetRemoteDescription(std::move(answer)));
     EXPECT_EQ(PeerConnectionInterface::kStable, observer_.state_);
   }
@@ -1049,7 +1111,7 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
     EXPECT_EQ(PeerConnectionInterface::kHaveRemotePrAnswer, observer_.state_);
     std::unique_ptr<SessionDescriptionInterface> answer(
         CreateSessionDescription(SdpType::kAnswer, sdp));
-    ASSERT_TRUE(answer);
+    ASSERT_THAT(answer, NotNull());
     EXPECT_TRUE(DoSetRemoteDescription(std::move(answer)));
     EXPECT_EQ(PeerConnectionInterface::kStable, observer_.state_);
   }
@@ -1057,20 +1119,21 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
   // Waits until a remote stream with the given id is signaled. This helper
   // function will verify both OnAddTrack and OnAddStream (Plan B only) are
   // called with the given stream id and expected number of tracks.
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
   void WaitAndVerifyOnAddStream(const std::string& stream_id,
                                 int expected_num_tracks) {
     // Verify that both OnAddStream and OnAddTrack are called.
-    EXPECT_THAT(WaitUntil([&] { return observer_.GetLastAddedStreamId(); },
-                          ::testing::Eq(stream_id),
-                          {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-                IsRtcOk());
+    EXPECT_THAT(
+        WaitUntil([&] { return observer_.GetLastAddedStreamId(); },
+                  Eq(stream_id), {.timeout = TimeDelta::Millis(kTimeout)}),
+        IsRtcOk());
     EXPECT_THAT(
         WaitUntil(
             [&] { return observer_.CountAddTrackEventsForStream(stream_id); },
-            ::testing::Eq(expected_num_tracks),
-            {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
+            Eq(expected_num_tracks), {.timeout = TimeDelta::Millis(kTimeout)}),
         IsRtcOk());
   }
+  RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
   // Creates an offer and applies it as a local session description.
   // Creates an answer with the same SDP an the offer but removes all lines
@@ -1137,7 +1200,7 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
   void AddVideoTrack(const std::string& track_id,
                      MediaStreamInterface* stream) {
     scoped_refptr<VideoTrackInterface> video_track(VideoTrack::Create(
-        track_id, FakeVideoTrackSource::Create(), Thread::Current()));
+        track_id, FakeVideoTrackSource::Create(), worker_thread_.get()));
     ASSERT_TRUE(stream->AddTrack(video_track));
   }
 
@@ -1184,10 +1247,8 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
     RTC_DCHECK(pc_);
     auto observer = make_ref_counted<MockCreateSessionDescriptionObserver>();
     pc_->CreateOffer(observer.get(), offer_answer_options);
-    EXPECT_THAT(
-        WaitUntil([&] { return observer->called(); }, ::testing::IsTrue(),
-                  {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-        IsRtcOk());
+    EXPECT_TRUE(WaitUntil([&] { return observer->called(); },
+                          {.timeout = TimeDelta::Millis(kTimeout)}));
     return observer->MoveDescription();
   }
 
@@ -1247,10 +1308,13 @@ class PeerConnectionInterfaceBaseTest : public ::testing::Test {
 
   SocketServer* socket_server() const { return vss_.get(); }
 
+  const Environment env_;
   std::unique_ptr<VirtualSocketServer> vss_;
-  AutoSocketServerThread main_;
+  test::RunLoop main_;
+  std::unique_ptr<Thread> network_thread_;
+  std::unique_ptr<Thread> worker_thread_;
   scoped_refptr<FakeAudioCaptureModule> fake_audio_capture_module_;
-  FakePortAllocator* port_allocator_ = nullptr;
+  WeakPtr<FakePortAllocator> port_allocator_;
   FakeRTCCertificateGenerator* fake_certificate_generator_ = nullptr;
   scoped_refptr<PeerConnectionFactoryInterface> pc_factory_;
   scoped_refptr<PeerConnectionInterface> pc_;
@@ -1266,12 +1330,17 @@ class PeerConnectionInterfaceTest
   PeerConnectionInterfaceTest() : PeerConnectionInterfaceBaseTest(GetParam()) {}
 };
 
-class PeerConnectionInterfaceTestPlanB
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
+// Plan B specific tests.
+// Note - since the class is PLAN_B_ONLY, instances must be bracketed by
+// RTC_ALLOW_PLAN_B_DEPRECATION macros.
+class PLAN_B_ONLY PeerConnectionInterfaceTestPlanB
     : public PeerConnectionInterfaceBaseTest {
  protected:
   PeerConnectionInterfaceTestPlanB()
       : PeerConnectionInterfaceBaseTest(SdpSemantics::kPlanB_DEPRECATED) {}
 };
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // Generate different CNAMEs when PeerConnections are created.
 // The CNAMEs are expected to be generated randomly. It is possible
@@ -1302,13 +1371,18 @@ TEST_P(PeerConnectionInterfaceTest,
 TEST_P(PeerConnectionInterfaceTest,
        CreatePeerConnectionWithDifferentIceTransportsTypes) {
   CreatePeerConnectionWithIceTransportsType(PeerConnectionInterface::kNone);
-  EXPECT_EQ(CF_NONE, port_allocator_->candidate_filter());
+  network_thread_->BlockingCall(
+      [&] { EXPECT_EQ(CF_NONE, port_allocator_->candidate_filter()); });
   CreatePeerConnectionWithIceTransportsType(PeerConnectionInterface::kRelay);
-  EXPECT_EQ(CF_RELAY, port_allocator_->candidate_filter());
+  network_thread_->BlockingCall(
+      [&] { EXPECT_EQ(CF_RELAY, port_allocator_->candidate_filter()); });
   CreatePeerConnectionWithIceTransportsType(PeerConnectionInterface::kNoHost);
-  EXPECT_EQ(CF_ALL & ~CF_HOST, port_allocator_->candidate_filter());
+  network_thread_->BlockingCall([&] {
+    EXPECT_EQ(CF_ALL & ~CF_HOST, port_allocator_->candidate_filter());
+  });
   CreatePeerConnectionWithIceTransportsType(PeerConnectionInterface::kAll);
-  EXPECT_EQ(CF_ALL, port_allocator_->candidate_filter());
+  network_thread_->BlockingCall(
+      [&] { EXPECT_EQ(CF_ALL, port_allocator_->candidate_filter()); });
 }
 
 // Test that when a PeerConnection is created with a nonzero candidate pool
@@ -1328,13 +1402,15 @@ TEST_P(PeerConnectionInterfaceTest, CreatePeerConnectionWithPooledCandidates) {
   config.ice_candidate_pool_size = 1;
   CreatePeerConnection(config);
 
-  const FakePortAllocatorSession* session =
-      static_cast<const FakePortAllocatorSession*>(
-          port_allocator_->GetPooledSession());
-  ASSERT_NE(nullptr, session);
-  EXPECT_EQ(1UL, session->stun_servers().size());
-  EXPECT_LT(0U, session->flags() & PORTALLOCATOR_DISABLE_TCP);
-  EXPECT_LT(0U, session->flags() & PORTALLOCATOR_DISABLE_COSTLY_NETWORKS);
+  network_thread_->BlockingCall([&] {
+    const FakePortAllocatorSession* session =
+        static_cast<const FakePortAllocatorSession*>(
+            port_allocator_->GetPooledSession());
+    ASSERT_NE(nullptr, session);
+    EXPECT_EQ(1UL, session->stun_servers().size());
+    EXPECT_LT(0U, session->flags() & PORTALLOCATOR_DISABLE_TCP);
+    EXPECT_LT(0U, session->flags() & PORTALLOCATOR_DISABLE_COSTLY_NETWORKS);
+  });
 }
 
 // Test that network-related RTCConfiguration members are applied to the
@@ -1350,8 +1426,16 @@ TEST_P(PeerConnectionInterfaceTest, CreatePeerConnectionWithPooledCandidates) {
 TEST_P(PeerConnectionInterfaceTest,
        CreatePeerConnectionAppliesNetworkConfigToPortAllocator) {
   // Create fake port allocator.
-  auto port_allocator =
-      std::make_unique<FakePortAllocator>(CreateEnvironment(), socket_server());
+  // Create fake port allocator on the network thread.
+  std::unique_ptr<FakePortAllocator> port_allocator;
+  network_thread_->BlockingCall([&] {
+    port_allocator = std::make_unique<FakePortAllocator>(
+        CreateTestEnvironment(), network_thread_->socketserver());
+  });
+  // We need to keep a raw pointer to check flags later, but we need to
+  // accessing it on the network thread or be careful. FakePortAllocator methods
+  // might be thread-safe or check threads. `flags()` is on BasicPortAllocator,
+  // which checks thread_checker_. So we must access it on network thread.
   FakePortAllocator* raw_port_allocator = port_allocator.get();
 
   // Create RTCConfiguration with some network-related fields relevant to
@@ -1367,19 +1451,6 @@ TEST_P(PeerConnectionInterfaceTest,
   config.prune_turn_ports = true;
 
   // Create the PC factory and PC with the above config.
-  scoped_refptr<PeerConnectionFactoryInterface> pc_factory(
-      CreatePeerConnectionFactory(
-          Thread::Current(), Thread::Current(), Thread::Current(),
-          fake_audio_capture_module_, CreateBuiltinAudioEncoderFactory(),
-          CreateBuiltinAudioDecoderFactory(),
-          std::make_unique<VideoEncoderFactoryTemplate<
-              LibvpxVp8EncoderTemplateAdapter, LibvpxVp9EncoderTemplateAdapter,
-              OpenH264EncoderTemplateAdapter,
-              LibaomAv1EncoderTemplateAdapter>>(),
-          std::make_unique<VideoDecoderFactoryTemplate<
-              LibvpxVp8DecoderTemplateAdapter, LibvpxVp9DecoderTemplateAdapter,
-              OpenH264DecoderTemplateAdapter, Dav1dDecoderTemplateAdapter>>(),
-          nullptr /* audio_mixer */, nullptr /* audio_processing */));
   PeerConnectionDependencies pc_dependencies(&observer_);
   pc_dependencies.allocator = std::move(port_allocator);
   auto result = pc_factory_->CreatePeerConnectionOrError(
@@ -1389,13 +1460,16 @@ TEST_P(PeerConnectionInterfaceTest,
 
   // Now validate that the config fields set above were applied to the
   // PortAllocator, as flags or otherwise.
-  EXPECT_FALSE(raw_port_allocator->flags() & PORTALLOCATOR_ENABLE_IPV6_ON_WIFI);
-  EXPECT_EQ(10, raw_port_allocator->max_ipv6_networks());
-  EXPECT_TRUE(raw_port_allocator->flags() & PORTALLOCATOR_DISABLE_TCP);
-  EXPECT_TRUE(raw_port_allocator->flags() &
-              PORTALLOCATOR_DISABLE_COSTLY_NETWORKS);
-  EXPECT_EQ(PRUNE_BASED_ON_PRIORITY,
-            raw_port_allocator->turn_port_prune_policy());
+  network_thread_->BlockingCall([&] {
+    EXPECT_FALSE(raw_port_allocator->flags() &
+                 PORTALLOCATOR_ENABLE_IPV6_ON_WIFI);
+    EXPECT_EQ(10, raw_port_allocator->max_ipv6_networks());
+    EXPECT_TRUE(raw_port_allocator->flags() & PORTALLOCATOR_DISABLE_TCP);
+    EXPECT_TRUE(raw_port_allocator->flags() &
+                PORTALLOCATOR_DISABLE_COSTLY_NETWORKS);
+    EXPECT_EQ(PRUNE_BASED_ON_PRIORITY,
+              raw_port_allocator->turn_port_prune_policy());
+  });
 }
 
 // Check that GetConfiguration returns the configuration the PeerConnection was
@@ -1437,6 +1511,7 @@ TEST_P(PeerConnectionInterfaceTest, SetConfigurationFailsAfterClose) {
       pc_->SetConfiguration(PeerConnectionInterface::RTCConfiguration()).ok());
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 TEST_F(PeerConnectionInterfaceTestPlanB, AddStreams) {
   CreatePeerConnectionWithoutDtls();
   AddVideoStream(kStreamId1);
@@ -1612,6 +1687,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, AddTrackWithSendEncodings) {
   EXPECT_TRUE(pc_->RemoveTrackOrError(audio_sender).ok());
   EXPECT_TRUE(pc_->RemoveTrackOrError(video_sender).ok());
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // Test creating senders without a stream specified,
 // expecting a random stream ID to be generated.
@@ -1651,7 +1727,7 @@ TEST_P(PeerConnectionInterfaceTest, AddTrackBeforeConnecting) {
       CreateVideoTrack("video_track"));
   auto audio_sender = pc_->AddTrack(audio_track, std::vector<std::string>());
   auto video_sender = pc_->AddTrack(video_track, std::vector<std::string>());
-  EXPECT_TRUE(DoGetStats(nullptr));
+  EXPECT_TRUE(DoGetRTCStats());
 }
 
 TEST_P(PeerConnectionInterfaceTest, AttachmentIdIsSetOnAddTrack) {
@@ -1675,6 +1751,7 @@ TEST_P(PeerConnectionInterfaceTest, AttachmentIdIsSetOnAddTrack) {
   EXPECT_NE(0, video_sender_proxy->internal()->AttachmentId());
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // Don't run under Unified Plan since the stream API is not available.
 TEST_F(PeerConnectionInterfaceTestPlanB, AttachmentIdIsSetOnAddStream) {
   CreatePeerConnection();
@@ -1686,6 +1763,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, AttachmentIdIsSetOnAddStream) {
           senders[0].get());
   EXPECT_NE(0, sender_proxy->internal()->AttachmentId());
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 TEST_P(PeerConnectionInterfaceTest, CreateOfferReceiveAnswer) {
   InitiateCall();
@@ -1724,6 +1802,7 @@ TEST_P(PeerConnectionInterfaceTest, ReceiveOfferCreatePrAnswerAndAnswer) {
   WaitAndVerifyOnAddStream(kStreamId1, 1);
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // Don't run under Unified Plan since the stream API is not available.
 TEST_F(PeerConnectionInterfaceTestPlanB, Renegotiate) {
   InitiateCall();
@@ -1748,6 +1827,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, RenegotiateAudioOnly) {
   CreateOfferReceiveAnswer();
   EXPECT_EQ(0u, pc_->remote_streams()->count());
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // Test that candidates are generated and that we can parse our own candidates.
 TEST_P(PeerConnectionInterfaceTest, IceCandidates) {
@@ -1767,16 +1847,15 @@ TEST_P(PeerConnectionInterfaceTest, IceCandidates) {
 
   EXPECT_THAT(WaitUntil([&] { return observer_.last_candidate(); },
                         ::testing::Ne(nullptr),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
+                        {.timeout = TimeDelta::Millis(kTimeout)}),
               IsRtcOk());
-  EXPECT_THAT(WaitUntil([&] { return observer_.ice_gathering_complete_; },
-                        ::testing::IsTrue(),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-              IsRtcOk());
+  EXPECT_TRUE(WaitUntil([&] { return observer_.ice_gathering_complete_; },
+                        {.timeout = TimeDelta::Millis(kTimeout)}));
 
   EXPECT_TRUE(pc_->AddIceCandidate(observer_.last_candidate()));
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // Test that CreateOffer and CreateAnswer will fail if the track labels are
 // not unique.
 TEST_F(PeerConnectionInterfaceTestPlanB, CreateOfferAnswerWithInvalidStream) {
@@ -1798,6 +1877,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, CreateOfferAnswerWithInvalidStream) {
   std::unique_ptr<SessionDescriptionInterface> answer;
   EXPECT_FALSE(DoCreateAnswer(&answer, nullptr));
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // Test that we will get different SSRCs for each tracks in the offer and answer
 // we created.
@@ -1831,6 +1911,7 @@ TEST_P(PeerConnectionInterfaceTest, SsrcInOfferAnswer) {
   EXPECT_NE(audio_ssrc, video_ssrc);
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // Test that it's possible to call AddTrack on a MediaStream after adding
 // the stream to a PeerConnection.
 // TODO(deadbeef): Remove this test once this behavior is no longer supported.
@@ -1891,6 +1972,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, CreateSenderWithStream) {
   ASSERT_EQ(1u, video_desc->streams().size());
   EXPECT_EQ(kStreamId1, video_desc->streams()[0].first_stream_id());
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // Test that we can specify a certain track that we want statistics about.
 TEST_P(PeerConnectionInterfaceTest, GetStatsForSpecificTrack) {
@@ -1899,7 +1981,7 @@ TEST_P(PeerConnectionInterfaceTest, GetStatsForSpecificTrack) {
   ASSERT_LT(0u, pc_->GetReceivers().size());
   scoped_refptr<MediaStreamTrackInterface> remote_audio =
       pc_->GetReceivers()[0]->track();
-  EXPECT_TRUE(DoGetStats(remote_audio.get()));
+  EXPECT_TRUE(DoGetRTCStats());
 
   // Remove the stream. Since we are sending to our selves the local
   // and the remote stream is the same.
@@ -1909,15 +1991,15 @@ TEST_P(PeerConnectionInterfaceTest, GetStatsForSpecificTrack) {
 
   // Test that we still can get statistics for the old track. Even if it is not
   // sent any longer.
-  EXPECT_TRUE(DoGetStats(remote_audio.get()));
+  EXPECT_TRUE(DoGetRTCStats());
 }
 
 // Test that we can get stats on a video track.
 TEST_P(PeerConnectionInterfaceTest, GetStatsForVideoTrack) {
   InitiateCall();
-  auto video_receiver = GetFirstReceiverOfType(webrtc::MediaType::VIDEO);
+  auto video_receiver = GetFirstReceiverOfType(MediaType::VIDEO);
   ASSERT_TRUE(video_receiver);
-  EXPECT_TRUE(DoGetStats(video_receiver->track().get()));
+  EXPECT_TRUE(DoGetRTCStats());
 }
 
 // Test that we don't get statistics for an invalid track.
@@ -2068,7 +2150,7 @@ TEST_P(PeerConnectionInterfaceTest, DISABLED_TestRejectSctpDataChannelInAnswer)
   RTCConfiguration rtc_config;
   CreatePeerConnection(rtc_config);
 
-  auto offer_channel = pc_->CreateDataChannelOrError("offer_channel", NULL);
+  auto offer_channel = pc_->CreateDataChannelOrError("offer_channel", nullptr);
 
   CreateOfferAsLocalDescription();
 
@@ -2077,7 +2159,7 @@ TEST_P(PeerConnectionInterfaceTest, DISABLED_TestRejectSctpDataChannelInAnswer)
   EXPECT_TRUE(pc_->local_description()->ToString(&sdp));
   std::unique_ptr<SessionDescriptionInterface> answer(
       CreateSessionDescription(SdpType::kAnswer, sdp));
-  ASSERT_TRUE(answer);
+  ASSERT_THAT(answer, NotNull());
   ContentInfo* data_info = GetFirstDataContent(answer->description());
   data_info->rejected = true;
 
@@ -2119,7 +2201,9 @@ TEST_P(PeerConnectionInterfaceTest, ReceiveFireFoxOffer) {
 // limited set of audio codecs and receive an updated offer with more audio
 // codecs, where the added codecs are not supported.
 TEST_P(PeerConnectionInterfaceTest, ReceiveUpdatedAudioOfferWithBadCodecs) {
-  CreatePeerConnectionWithoutDtls();
+  // Munging allowed: kMsidStream (36)
+  CreatePeerConnectionWithoutDtls(
+      "WebRTC-NoSdpMangleAllowForTesting/Enabled,36/");
   AddAudioTrack("audio_label");
   CreateOfferAsLocalDescription();
 
@@ -2199,9 +2283,11 @@ TEST_P(PeerConnectionInterfaceTest, SetConfigurationChangesIceServers) {
   config.servers.push_back(server);
   EXPECT_TRUE(pc_->SetConfiguration(config).ok());
 
-  EXPECT_EQ(1u, port_allocator_->stun_servers().size());
-  EXPECT_EQ("test_hostname",
-            port_allocator_->stun_servers().begin()->hostname());
+  network_thread_->BlockingCall([&] {
+    EXPECT_EQ(1u, port_allocator_->stun_servers().size());
+    EXPECT_EQ("test_hostname",
+              port_allocator_->stun_servers().begin()->hostname());
+  });
 }
 
 TEST_P(PeerConnectionInterfaceTest, SetConfigurationChangesCandidateFilter) {
@@ -2209,7 +2295,8 @@ TEST_P(PeerConnectionInterfaceTest, SetConfigurationChangesCandidateFilter) {
   PeerConnectionInterface::RTCConfiguration config = pc_->GetConfiguration();
   config.type = PeerConnectionInterface::kRelay;
   EXPECT_TRUE(pc_->SetConfiguration(config).ok());
-  EXPECT_EQ(CF_RELAY, port_allocator_->candidate_filter());
+  network_thread_->BlockingCall(
+      [&] { EXPECT_EQ(CF_RELAY, port_allocator_->candidate_filter()); });
 }
 
 TEST_P(PeerConnectionInterfaceTest, SetConfigurationChangesPruneTurnPortsFlag) {
@@ -2217,11 +2304,15 @@ TEST_P(PeerConnectionInterfaceTest, SetConfigurationChangesPruneTurnPortsFlag) {
   config.prune_turn_ports = false;
   CreatePeerConnection(config);
   config = pc_->GetConfiguration();
-  EXPECT_EQ(NO_PRUNE, port_allocator_->turn_port_prune_policy());
+  network_thread_->BlockingCall(
+      [&] { EXPECT_EQ(NO_PRUNE, port_allocator_->turn_port_prune_policy()); });
 
   config.prune_turn_ports = true;
   EXPECT_TRUE(pc_->SetConfiguration(config).ok());
-  EXPECT_EQ(PRUNE_BASED_ON_PRIORITY, port_allocator_->turn_port_prune_policy());
+  network_thread_->BlockingCall([&] {
+    EXPECT_EQ(PRUNE_BASED_ON_PRIORITY,
+              port_allocator_->turn_port_prune_policy());
+  });
 }
 
 // Test that the ice check interval can be changed. This does not verify that
@@ -2265,11 +2356,13 @@ TEST_P(PeerConnectionInterfaceTest,
   config.type = PeerConnectionInterface::kRelay;
   EXPECT_TRUE(pc_->SetConfiguration(config).ok());
 
-  const FakePortAllocatorSession* session =
-      static_cast<const FakePortAllocatorSession*>(
-          port_allocator_->GetPooledSession());
-  ASSERT_NE(nullptr, session);
-  EXPECT_EQ(1UL, session->stun_servers().size());
+  network_thread_->BlockingCall([&] {
+    const FakePortAllocatorSession* session =
+        static_cast<const FakePortAllocatorSession*>(
+            port_allocator_->GetPooledSession());
+    ASSERT_NE(nullptr, session);
+    EXPECT_EQ(1UL, session->stun_servers().size());
+  });
 }
 
 // Test that after SetLocalDescription, changing the pool size is not allowed,
@@ -2310,8 +2403,47 @@ TEST_P(PeerConnectionInterfaceTest,
   CreateAnswerAsLocalDescription();
 
   // Expect no pooled sessions to be left.
-  const PortAllocatorSession* session = port_allocator_->GetPooledSession();
-  EXPECT_EQ(nullptr, session);
+  network_thread_->BlockingCall([&] {
+    const PortAllocatorSession* session = port_allocator_->GetPooledSession();
+    EXPECT_EQ(nullptr, session);
+  });
+}
+
+// Test that applying a local answer lets the new transports take sessions from
+// the ICE candidate pool before the rest of the pool is discarded (RFC 8829,
+// sections 3.5.4 and 5.11).
+TEST_P(PeerConnectionInterfaceTest,
+       LocalAnswerTakesPooledSessionBeforePoolIsDiscarded) {
+  CreatePeerConnection();
+  PeerConnectionInterface::RTCConfiguration config = pc_->GetConfiguration();
+  config.ice_candidate_pool_size = 1;
+  EXPECT_TRUE(pc_->SetConfiguration(config).ok());
+
+  AddAudioTrack(kAudioTracks[0], {kStreamId1});
+  CreateOfferAsRemoteDescription();
+  CreateAnswerAsLocalDescription();
+
+  const ContentInfos& contents =
+      pc_->local_description()->description()->contents();
+  ASSERT_FALSE(contents.empty());
+  const std::string mid(contents[0].mid());
+  auto* pc_proxy =
+      static_cast<PeerConnectionProxyWithInternal<PeerConnectionInterface>*>(
+          pc_.get());
+  PeerConnection* pc = static_cast<PeerConnection*>(pc_proxy->internal());
+  network_thread_->BlockingCall([&] {
+    DtlsTransportInternal* dtls_transport =
+        pc->transport_controller_n()->GetDtlsTransport(mid);
+    ASSERT_NE(dtls_transport, nullptr);
+    // The default ICE transport factory creates P2PTransportChannels.
+    const auto* session = static_cast<const FakePortAllocatorSession*>(
+        static_cast<P2PTransportChannel*>(dtls_transport->ice_transport())
+            ->allocator_session());
+    ASSERT_NE(session, nullptr);
+    // Only a session that is taken from the pool gets new ICE parameters.
+    EXPECT_EQ(session->transport_info_update_count(), 1);
+    EXPECT_EQ(port_allocator_->GetPooledSession(), nullptr);
+  });
 }
 
 // After Close is called, pooled candidates should be discarded so as to not
@@ -2319,14 +2451,18 @@ TEST_P(PeerConnectionInterfaceTest,
 TEST_P(PeerConnectionInterfaceTest, PooledSessionsDiscardedAfterClose) {
   CreatePeerConnection();
 
+  bool candidate_pool_discarded = false;
+  network_thread_->BlockingCall([&] {
+    port_allocator_->SetOnDiscardCandidatePool(
+        [&]() { candidate_pool_discarded = true; });
+  });
+
   PeerConnectionInterface::RTCConfiguration config = pc_->GetConfiguration();
   config.ice_candidate_pool_size = 3;
   EXPECT_TRUE(pc_->SetConfiguration(config).ok());
   pc_->Close();
 
-  // Expect no pooled sessions to be left.
-  const PortAllocatorSession* session = port_allocator_->GetPooledSession();
-  EXPECT_EQ(nullptr, session);
+  EXPECT_TRUE(candidate_pool_discarded);
 }
 
 // Test that SetConfiguration returns an invalid modification error if
@@ -2355,6 +2491,12 @@ TEST_P(PeerConnectionInterfaceTest,
   modified_config = pc_->GetConfiguration();
   modified_config.continual_gathering_policy =
       PeerConnectionInterface::GATHER_CONTINUALLY;
+  error = pc_->SetConfiguration(modified_config);
+  EXPECT_EQ(RTCErrorType::INVALID_MODIFICATION, error.type());
+
+  modified_config = pc_->GetConfiguration();
+  modified_config.crypto_options.srtp.cryptex_policy =
+      CryptoOptions::Srtp::CryptexPolicy::kRequire;
   error = pc_->SetConfiguration(modified_config);
   EXPECT_EQ(RTCErrorType::INVALID_MODIFICATION, error.type());
 }
@@ -2409,6 +2551,145 @@ TEST_P(PeerConnectionInterfaceTest,
             RTCErrorType::INVALID_PARAMETER);
 }
 
+TEST_P(PeerConnectionInterfaceTest, UnmodifiedSetConfigurationSucceeds) {
+  {
+    RTCConfiguration config;
+    config.sdp_semantics = sdp_semantics_;
+
+    CreatePeerConnection(config);
+
+    EXPECT_TRUE(pc_->SetConfiguration(config).ok());
+  }
+
+  {
+    RTCConfiguration config;
+    config.sdp_semantics = sdp_semantics_;
+
+    CreatePeerConnection(config);
+
+    std::unique_ptr<SessionDescriptionInterface> offer;
+    ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
+    EXPECT_TRUE(DoSetLocalDescription(std::move(offer)));
+
+    EXPECT_TRUE(pc_->SetConfiguration(config).ok());
+  }
+}
+
+TEST_P(PeerConnectionInterfaceTest,
+       SetConfigurationSucceedsWithMatchingCryptoOptions) {
+  {
+    RTCConfiguration config;
+    config.sdp_semantics = sdp_semantics_;
+
+    CreatePeerConnection(config);
+
+    config.crypto_options = CryptoOptions();
+    EXPECT_TRUE(pc_->SetConfiguration(config).ok());
+  }
+
+  {
+    RTCConfiguration config;
+    config.sdp_semantics = sdp_semantics_;
+
+    CreatePeerConnection(config);
+
+    std::unique_ptr<SessionDescriptionInterface> offer;
+    ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
+    EXPECT_TRUE(DoSetLocalDescription(std::move(offer)));
+
+    config.crypto_options = CryptoOptions();
+    EXPECT_TRUE(pc_->SetConfiguration(config).ok());
+  }
+
+  {
+    RTCConfiguration config;
+    config.sdp_semantics = sdp_semantics_;
+    CryptoOptions options;
+    options.ephemeral_key_exchange_cipher_groups.SetEnabled({
+        webrtc::CryptoOptions::EphemeralKeyExchangeCipherGroups::
+            kX25519_MLKEM768,
+    });
+    config.crypto_options = options;
+
+    CreatePeerConnection(config);
+
+    std::unique_ptr<SessionDescriptionInterface> offer;
+    ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
+    EXPECT_TRUE(DoSetLocalDescription(std::move(offer)));
+
+    EXPECT_TRUE(pc_->SetConfiguration(config).ok());
+  }
+}
+
+TEST_P(PeerConnectionInterfaceTest,
+       SetConfigurationFailsWithMismatchingCryptoOptions) {
+  {
+    RTCConfiguration config;
+    config.sdp_semantics = sdp_semantics_;
+
+    CreatePeerConnection(config);
+
+    std::unique_ptr<SessionDescriptionInterface> offer;
+    ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
+    EXPECT_TRUE(DoSetLocalDescription(std::move(offer)));
+
+    CryptoOptions options;
+    options.ephemeral_key_exchange_cipher_groups.SetEnabled({
+        webrtc::CryptoOptions::EphemeralKeyExchangeCipherGroups::
+            kX25519_MLKEM768,
+    });
+    config.crypto_options = options;
+
+    RTCError error = pc_->SetConfiguration(config);
+    EXPECT_EQ(RTCErrorType::INVALID_MODIFICATION, error.type());
+  }
+
+  {
+    RTCConfiguration config;
+    config.sdp_semantics = sdp_semantics_;
+    CryptoOptions options;
+    options.ephemeral_key_exchange_cipher_groups.SetEnabled({
+        webrtc::CryptoOptions::EphemeralKeyExchangeCipherGroups::
+            kX25519_MLKEM768,
+    });
+    config.crypto_options = options;
+
+    CreatePeerConnection(config);
+
+    std::unique_ptr<SessionDescriptionInterface> offer;
+    ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
+    EXPECT_TRUE(DoSetLocalDescription(std::move(offer)));
+
+    options.ephemeral_key_exchange_cipher_groups.SetEnabled({
+        webrtc::CryptoOptions::EphemeralKeyExchangeCipherGroups::kSECP521R1,
+    });
+    config.crypto_options = options;
+
+    RTCError error = pc_->SetConfiguration(config);
+    EXPECT_EQ(RTCErrorType::INVALID_MODIFICATION, error.type());
+  }
+  {
+    RTCConfiguration config;
+    config.sdp_semantics = sdp_semantics_;
+    CryptoOptions options;
+    options.srtp.cryptex_policy =
+        CryptoOptions::Srtp::CryptexPolicy::kNegotiate;
+    config.crypto_options = options;
+
+    CreatePeerConnection(config);
+
+    std::unique_ptr<SessionDescriptionInterface> offer;
+    ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
+    EXPECT_TRUE(DoSetLocalDescription(std::move(offer)));
+
+    options.srtp.cryptex_policy = CryptoOptions::Srtp::CryptexPolicy::kRequire;
+    config.crypto_options = options;
+
+    RTCError error = pc_->SetConfiguration(config);
+    EXPECT_EQ(RTCErrorType::INVALID_MODIFICATION, error.type());
+  }
+}
+
 // Test that PeerConnection::Close changes the states to closed and all remote
 // tracks change state to ended.
 TEST_P(PeerConnectionInterfaceTest, CloseAndTestStreamsAndStates) {
@@ -2419,8 +2700,10 @@ TEST_P(PeerConnectionInterfaceTest, CloseAndTestStreamsAndStates) {
   // With Plan B, verify the stream count. The analog with Unified Plan is the
   // RtpTransceiver count.
   if (sdp_semantics_ == SdpSemantics::kPlanB_DEPRECATED) {
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
     ASSERT_EQ(1u, pc_->local_streams()->count());
     ASSERT_EQ(1u, pc_->remote_streams()->count());
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
   } else {
     ASSERT_EQ(2u, pc_->GetTransceivers().size());
   }
@@ -2434,26 +2717,28 @@ TEST_P(PeerConnectionInterfaceTest, CloseAndTestStreamsAndStates) {
             pc_->ice_gathering_state());
 
   if (sdp_semantics_ == SdpSemantics::kPlanB_DEPRECATED) {
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
     EXPECT_EQ(1u, pc_->local_streams()->count());
     EXPECT_EQ(1u, pc_->remote_streams()->count());
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
   } else {
     // Verify that the RtpTransceivers are still returned.
     EXPECT_EQ(2u, pc_->GetTransceivers().size());
   }
 
-  auto audio_receiver = GetFirstReceiverOfType(webrtc::MediaType::AUDIO);
-  auto video_receiver = GetFirstReceiverOfType(webrtc::MediaType::VIDEO);
+  auto audio_receiver = GetFirstReceiverOfType(MediaType::AUDIO);
+  auto video_receiver = GetFirstReceiverOfType(MediaType::VIDEO);
   if (sdp_semantics_ == SdpSemantics::kPlanB_DEPRECATED) {
     ASSERT_TRUE(audio_receiver);
     ASSERT_TRUE(video_receiver);
     // Track state may be updated asynchronously.
     EXPECT_THAT(WaitUntil([&] { return audio_receiver->track()->state(); },
-                          ::testing::Eq(MediaStreamTrackInterface::kEnded),
-                          {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
+                          Eq(MediaStreamTrackInterface::kEnded),
+                          {.timeout = TimeDelta::Millis(kTimeout)}),
                 IsRtcOk());
     EXPECT_THAT(WaitUntil([&] { return video_receiver->track()->state(); },
-                          ::testing::Eq(MediaStreamTrackInterface::kEnded),
-                          {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
+                          Eq(MediaStreamTrackInterface::kEnded),
+                          {.timeout = TimeDelta::Millis(kTimeout)}),
                 IsRtcOk());
   } else {
     ASSERT_FALSE(audio_receiver);
@@ -2461,6 +2746,7 @@ TEST_P(PeerConnectionInterfaceTest, CloseAndTestStreamsAndStates) {
   }
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // Test that PeerConnection methods fails gracefully after
 // PeerConnection::Close has been called.
 // Don't run under Unified Plan since the stream API is not available.
@@ -2478,7 +2764,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, CloseAndTestMethods) {
   pc_->RemoveStream(local_stream.get());
   EXPECT_FALSE(pc_->AddStream(local_stream.get()));
 
-  EXPECT_FALSE(pc_->CreateDataChannelOrError("test", NULL).ok());
+  EXPECT_FALSE(pc_->CreateDataChannelOrError("test", nullptr).ok());
 
   EXPECT_TRUE(pc_->local_description() != nullptr);
   EXPECT_TRUE(pc_->remote_description() != nullptr);
@@ -2499,12 +2785,13 @@ TEST_F(PeerConnectionInterfaceTestPlanB, CloseAndTestMethods) {
       CreateSessionDescription(SdpType::kOffer, sdp));
   EXPECT_FALSE(DoSetLocalDescription(std::move(local_offer)));
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // Test that GetStats can still be called after PeerConnection::Close.
 TEST_P(PeerConnectionInterfaceTest, CloseAndGetStats) {
   InitiateCall();
   pc_->Close();
-  DoGetStats(nullptr);
+  DoGetRTCStats();
 }
 
 // NOTE: The series of tests below come from what used to be
@@ -2519,21 +2806,28 @@ TEST_P(PeerConnectionInterfaceTest, UpdateRemoteStreams) {
   CreatePeerConnection(config);
   CreateAndSetRemoteOffer(GetSdpStringWithStream1());
 
-  scoped_refptr<StreamCollection> reference(CreateStreamCollection(1, 1));
+  scoped_refptr<StreamCollection> reference(
+      CreateStreamCollection(1, 1, worker_thread_.get()));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
   EXPECT_TRUE(
       CompareStreamCollections(observer_.remote_streams(), reference.get()));
   MediaStreamInterface* remote_stream = observer_.remote_streams()->at(0);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   EXPECT_TRUE(remote_stream->GetVideoTracks()[0]->GetSource() != nullptr);
 
   // Create a session description based on another SDP with another
   // MediaStream.
   CreateAndSetRemoteOffer(GetSdpStringWithStream1And2());
 
-  scoped_refptr<StreamCollection> reference2(CreateStreamCollection(2, 1));
+  scoped_refptr<StreamCollection> reference2(
+      CreateStreamCollection(2, 1, worker_thread_.get()));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   EXPECT_TRUE(
       CompareStreamCollections(observer_.remote_streams(), reference2.get()));
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // This test verifies that when remote tracks are added/removed from SDP, the
 // created remote streams are updated appropriately.
 // Don't run under Unified Plan since this test uses Plan B SDP to test Plan B
@@ -2574,26 +2868,33 @@ TEST_F(PeerConnectionInterfaceTestPlanB,
                                        reference_collection_.get()));
   // Track state may be updated asynchronously.
   EXPECT_THAT(WaitUntil([&] { return audio_track2->state(); },
-                        ::testing::Eq(MediaStreamTrackInterface::kEnded),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
+                        Eq(MediaStreamTrackInterface::kEnded),
+                        {.timeout = TimeDelta::Millis(kTimeout)}),
               IsRtcOk());
   EXPECT_THAT(WaitUntil([&] { return video_track2->state(); },
-                        ::testing::Eq(MediaStreamTrackInterface::kEnded),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
+                        Eq(MediaStreamTrackInterface::kEnded),
+                        {.timeout = TimeDelta::Millis(kTimeout)}),
               IsRtcOk());
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // This tests that remote tracks are ended if a local session description is set
 // that rejects the media content type.
 TEST_P(PeerConnectionInterfaceTest, RejectMediaContent) {
+  // Munging allowed: kRejected (section rejection)
+  // TODO: bugs.webrtc.org/41480906 - This test rejects m= sections by
+  // munging content->rejected because it also runs under Plan B, where the
+  // transceiver API is unavailable. Once Plan B is removed, reject sections via
+  // transceiver->StopStandard() instead of munging and drop the
+  // WebRTC-NoSdpMangleAllowForTesting exception below.
   RTCConfiguration config;
-  CreatePeerConnection(config);
+  CreatePeerConnection(config, "WebRTC-NoSdpMangleAllowForTesting/Enabled,39/");
   // First create and set a remote offer, then reject its video content in our
   // answer.
   CreateAndSetRemoteOffer(kSdpStringWithStream1PlanB);
-  auto audio_receiver = GetFirstReceiverOfType(webrtc::MediaType::AUDIO);
+  auto audio_receiver = GetFirstReceiverOfType(MediaType::AUDIO);
   ASSERT_TRUE(audio_receiver);
-  auto video_receiver = GetFirstReceiverOfType(webrtc::MediaType::VIDEO);
+  auto video_receiver = GetFirstReceiverOfType(MediaType::VIDEO);
   ASSERT_TRUE(video_receiver);
 
   scoped_refptr<MediaStreamTrackInterface> remote_audio =
@@ -2625,21 +2926,22 @@ TEST_P(PeerConnectionInterfaceTest, RejectMediaContent) {
   EXPECT_TRUE(DoSetLocalDescription(std::move(local_offer)));
   // Track state may be updated asynchronously.
   EXPECT_THAT(WaitUntil([&] { return remote_audio->state(); },
-                        ::testing::Eq(MediaStreamTrackInterface::kEnded),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
+                        Eq(MediaStreamTrackInterface::kEnded),
+                        {.timeout = TimeDelta::Millis(kTimeout)}),
               IsRtcOk());
   EXPECT_THAT(WaitUntil([&] { return remote_video->state(); },
-                        ::testing::Eq(MediaStreamTrackInterface::kEnded),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
+                        Eq(MediaStreamTrackInterface::kEnded),
+                        {.timeout = TimeDelta::Millis(kTimeout)}),
               IsRtcOk());
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // This tests that we won't crash if the remote track has been removed outside
 // of PeerConnection and then PeerConnection tries to reject the track.
 // Don't run under Unified Plan since the stream API is not available.
 TEST_F(PeerConnectionInterfaceTestPlanB, RemoveTrackThenRejectMediaContent) {
-  RTCConfiguration config;
-  CreatePeerConnection(config);
+  // Munging allowed: kWithoutCreateAnswer (2) (manually created local answer)
+  CreatePeerConnection("WebRTC-NoSdpMangleAllowForTesting/Enabled,2/");
   CreateAndSetRemoteOffer(GetSdpStringWithStream1());
   MediaStreamInterface* remote_stream = observer_.remote_streams()->at(0);
   remote_stream->RemoveTrack(remote_stream->GetVideoTracks()[0]);
@@ -2658,6 +2960,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, RemoveTrackThenRejectMediaContent) {
 
   // No crash is a pass.
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // This tests that if a recvonly remote description is set, no remote streams
 // will be created, even if the description contains SSRCs/MSIDs.
@@ -2670,9 +2973,12 @@ TEST_P(PeerConnectionInterfaceTest, RecvonlyDescriptionDoesntCreateStream) {
   absl::StrReplaceAll({{kSendrecv, kRecvonly}}, &recvonly_offer);
   CreateAndSetRemoteOffer(recvonly_offer);
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   EXPECT_EQ(0u, observer_.remote_streams()->count());
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // This tests that a default MediaStream is created if a remote session
 // description doesn't contain any streams and no MSID support.
 // It also tests that the default stream is updated if a video m-line is added
@@ -2790,7 +3096,8 @@ TEST_F(PeerConnectionInterfaceTestPlanB, VerifyDefaultStreamIsNotRecreated) {
   RTCConfiguration config;
   CreatePeerConnection(config);
   CreateAndSetRemoteOffer(GetSdpStringWithStream1());
-  scoped_refptr<StreamCollection> reference(CreateStreamCollection(1, 1));
+  scoped_refptr<StreamCollection> reference(
+      CreateStreamCollection(1, 1, worker_thread_.get()));
   EXPECT_TRUE(
       CompareStreamCollections(observer_.remote_streams(), reference.get()));
 
@@ -2866,7 +3173,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, LocalDescriptionChanged) {
 
   // Create an offer with 1 stream with 2 tracks of each type.
   scoped_refptr<StreamCollection> stream_collection =
-      CreateStreamCollection(1, 2);
+      CreateStreamCollection(1, 2, worker_thread_.get());
   pc_->AddStream(stream_collection->at(0));
   std::unique_ptr<SessionDescriptionInterface> offer;
   ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
@@ -2881,7 +3188,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB, LocalDescriptionChanged) {
 
   // Remove an audio and video track.
   pc_->RemoveStream(stream_collection->at(0));
-  stream_collection = CreateStreamCollection(1, 1);
+  stream_collection = CreateStreamCollection(1, 1, worker_thread_.get());
   pc_->AddStream(stream_collection->at(0));
   ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
   EXPECT_TRUE(DoSetLocalDescription(std::move(offer)));
@@ -2903,7 +3210,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB,
   CreatePeerConnection(config);
 
   scoped_refptr<StreamCollection> stream_collection =
-      CreateStreamCollection(1, 2);
+      CreateStreamCollection(1, 2, worker_thread_.get());
   // Add a stream to create the offer, but remove it afterwards.
   pc_->AddStream(stream_collection->at(0));
   std::unique_ptr<SessionDescriptionInterface> offer;
@@ -2922,13 +3229,16 @@ TEST_F(PeerConnectionInterfaceTestPlanB,
   EXPECT_TRUE(ContainsSender(senders, kAudioTracks[1]));
   EXPECT_TRUE(ContainsSender(senders, kVideoTracks[1]));
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // This tests that the expected behavior occurs if the SSRC on a local track is
 // changed when SetLocalDescription is called.
 TEST_P(PeerConnectionInterfaceTest,
        ChangeSsrcOnTrackInLocalSessionDescription) {
+  // Munging allowed: kWithoutCreateOffer (3), kSsrcs (27)
   RTCConfiguration config;
-  CreatePeerConnection(config);
+  CreatePeerConnection(config,
+                       "WebRTC-NoSdpMangleAllowForTesting/Enabled,3,27/");
 
   AddAudioTrack(kAudioTracks[0]);
   AddVideoTrack(kVideoTracks[0]);
@@ -2973,6 +3283,7 @@ TEST_P(PeerConnectionInterfaceTest,
   // changed.
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // This tests that the expected behavior occurs if a new session description is
 // set with the same tracks, but on a different MediaStream.
 // Don't run under Unified Plan since the stream API is not available.
@@ -2982,7 +3293,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB,
   CreatePeerConnection(config);
 
   scoped_refptr<StreamCollection> stream_collection =
-      CreateStreamCollection(2, 1);
+      CreateStreamCollection(2, 1, worker_thread_.get());
   pc_->AddStream(stream_collection->at(0));
   std::unique_ptr<SessionDescriptionInterface> offer;
   ASSERT_TRUE(DoCreateOffer(&offer, nullptr));
@@ -3011,6 +3322,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB,
   EXPECT_TRUE(ContainsSender(new_senders, kAudioTracks[0], kStreams[1]));
   EXPECT_TRUE(ContainsSender(new_senders, kVideoTracks[0], kStreams[1]));
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // This tests that PeerConnectionObserver::OnAddTrack is correctly called.
 TEST_P(PeerConnectionInterfaceTest, OnAddTrackCallback) {
@@ -3151,7 +3463,8 @@ TEST_P(PeerConnectionInterfaceTest,
 // one offer/answer exchange as the offerer, then another as the answerer.
 TEST_P(PeerConnectionInterfaceTest, CurrentAndPendingDescriptions) {
   // This disables DTLS so we can apply an answer to ourselves.
-  CreatePeerConnection();
+  // Munging allowed: kWithoutCreateAnswer (2)
+  CreatePeerConnection("WebRTC-NoSdpMangleAllowForTesting/Enabled,2/");
 
   // Create initial local offer and get SDP (which will also be used as
   // answer/pranswer);
@@ -3327,6 +3640,7 @@ TEST_P(PeerConnectionInterfaceTest, CreateOfferWithOfferToReceiveConstraints) {
   EXPECT_FALSE(video->rejected);
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // Test that if CreateAnswer is called with the deprecated "offer to receive
 // audio/video" constraints, they're processed and can be used to reject an
 // offered m= section just as can be done with RTCOfferAnswerOptions;
@@ -3358,6 +3672,7 @@ TEST_F(PeerConnectionInterfaceTestPlanB,
   EXPECT_TRUE(audio->rejected);
   EXPECT_TRUE(video->rejected);
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // Test that negotiation can succeed with a data channel only, and with the max
 // bundle policy. Previously there was a bug that prevented this.
@@ -3448,6 +3763,16 @@ TEST_P(PeerConnectionInterfaceTest, SetBitrateCurrentLessThanImplicitMin) {
   EXPECT_TRUE(pc_->SetBitrate(bitrate).ok());
 }
 
+TEST_P(PeerConnectionInterfaceTest, SetBitrateAfterCloseFails) {
+  CreatePeerConnection();
+  pc_->Close();
+  BitrateSettings bitrate;
+  bitrate.start_bitrate_bps = 1;
+  auto ret = pc_->SetBitrate(bitrate);
+  EXPECT_FALSE(ret.ok());
+  EXPECT_EQ(RTCErrorType::INVALID_STATE, ret.type());
+}
+
 // The following tests verify that the offer can be created correctly.
 TEST_P(PeerConnectionInterfaceTest,
        CreateOfferFailsWithInvalidOfferToReceiveAudio) {
@@ -3489,7 +3814,7 @@ TEST_P(PeerConnectionInterfaceTest, CreateOfferWithAudioVideoOptions) {
   std::unique_ptr<SessionDescriptionInterface> offer;
   CreatePeerConnection();
   offer = CreateOfferWithOptions(rtc_options);
-  ASSERT_TRUE(offer);
+  ASSERT_THAT(offer, NotNull());
   EXPECT_NE(nullptr, GetFirstAudioContent(offer->description()));
   EXPECT_NE(nullptr, GetFirstVideoContent(offer->description()));
 }
@@ -3504,7 +3829,7 @@ TEST_P(PeerConnectionInterfaceTest, CreateOfferWithAudioOnlyOptions) {
   std::unique_ptr<SessionDescriptionInterface> offer;
   CreatePeerConnection();
   offer = CreateOfferWithOptions(rtc_options);
-  ASSERT_TRUE(offer);
+  ASSERT_THAT(offer, NotNull());
   EXPECT_NE(nullptr, GetFirstAudioContent(offer->description()));
   EXPECT_EQ(nullptr, GetFirstVideoContent(offer->description()));
 }
@@ -3519,7 +3844,7 @@ TEST_P(PeerConnectionInterfaceTest, CreateOfferWithVideoOnlyOptions) {
   std::unique_ptr<SessionDescriptionInterface> offer;
   CreatePeerConnection();
   offer = CreateOfferWithOptions(rtc_options);
-  ASSERT_TRUE(offer);
+  ASSERT_THAT(offer, NotNull());
   EXPECT_EQ(nullptr, GetFirstAudioContent(offer->description()));
   EXPECT_NE(nullptr, GetFirstVideoContent(offer->description()));
 }
@@ -3532,7 +3857,7 @@ TEST_P(PeerConnectionInterfaceTest, CreateOfferWithDefaultOfferAnswerOptions) {
   std::unique_ptr<SessionDescriptionInterface> offer;
   CreatePeerConnection();
   offer = CreateOfferWithOptions(rtc_options);
-  ASSERT_TRUE(offer);
+  ASSERT_THAT(offer, NotNull());
   EXPECT_EQ(nullptr, GetFirstAudioContent(offer->description()));
   EXPECT_EQ(nullptr, GetFirstVideoContent(offer->description()));
 }
@@ -3548,7 +3873,7 @@ TEST_P(PeerConnectionInterfaceTest, CreateOfferWithIceRestart) {
 
   std::unique_ptr<SessionDescriptionInterface> offer;
   CreateOfferWithOptionsAsLocalDescription(&offer, rtc_options);
-  auto mid = GetFirstAudioContent(offer->description())->mid();
+  std::string mid(GetFirstAudioContent(offer->description())->mid());
   auto ufrag1 =
       offer->description()->GetTransportInfoByName(mid)->description.ice_ufrag;
   auto pwd1 =
@@ -3587,19 +3912,20 @@ TEST_P(PeerConnectionInterfaceTest, CreateOfferWithRtpMux) {
 
   rtc_options.use_rtp_mux = true;
   offer = CreateOfferWithOptions(rtc_options);
-  ASSERT_TRUE(offer);
+  ASSERT_THAT(offer, NotNull());
   EXPECT_NE(nullptr, GetFirstAudioContent(offer->description()));
   EXPECT_NE(nullptr, GetFirstVideoContent(offer->description()));
   EXPECT_TRUE(offer->description()->HasGroup(GROUP_TYPE_BUNDLE));
 
   rtc_options.use_rtp_mux = false;
   offer = CreateOfferWithOptions(rtc_options);
-  ASSERT_TRUE(offer);
+  ASSERT_THAT(offer, NotNull());
   EXPECT_NE(nullptr, GetFirstAudioContent(offer->description()));
   EXPECT_NE(nullptr, GetFirstVideoContent(offer->description()));
   EXPECT_FALSE(offer->description()->HasGroup(GROUP_TYPE_BUNDLE));
 }
 
+RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
 // This test ensures OnRenegotiationNeeded is called when we add track with
 // MediaStream -> AddTrack in the same way it is called when we add track with
 // PeerConnection -> AddTrack.
@@ -3617,36 +3943,29 @@ TEST_F(PeerConnectionInterfaceTestPlanB,
   scoped_refptr<VideoTrackInterface> video_track(
       CreateVideoTrack("video_track"));
   stream->AddTrack(audio_track);
-  EXPECT_THAT(WaitUntil([&] { return observer_.renegotiation_needed_; },
-                        ::testing::IsTrue(),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-              IsRtcOk());
+  EXPECT_TRUE(WaitUntil([&] { return observer_.renegotiation_needed_; },
+                        {.timeout = TimeDelta::Millis(kTimeout)}));
   observer_.renegotiation_needed_ = false;
 
   CreateOfferReceiveAnswer();
   stream->AddTrack(video_track);
-  EXPECT_THAT(WaitUntil([&] { return observer_.renegotiation_needed_; },
-                        ::testing::IsTrue(),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-              IsRtcOk());
+  EXPECT_TRUE(WaitUntil([&] { return observer_.renegotiation_needed_; },
+                        {.timeout = TimeDelta::Millis(kTimeout)}));
   observer_.renegotiation_needed_ = false;
 
   CreateOfferReceiveAnswer();
   stream->RemoveTrack(audio_track);
-  EXPECT_THAT(WaitUntil([&] { return observer_.renegotiation_needed_; },
-                        ::testing::IsTrue(),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-              IsRtcOk());
+  EXPECT_TRUE(WaitUntil([&] { return observer_.renegotiation_needed_; },
+                        {.timeout = TimeDelta::Millis(kTimeout)}));
   observer_.renegotiation_needed_ = false;
 
   CreateOfferReceiveAnswer();
   stream->RemoveTrack(video_track);
-  EXPECT_THAT(WaitUntil([&] { return observer_.renegotiation_needed_; },
-                        ::testing::IsTrue(),
-                        {.timeout = webrtc::TimeDelta::Millis(kTimeout)}),
-              IsRtcOk());
+  EXPECT_TRUE(WaitUntil([&] { return observer_.renegotiation_needed_; },
+                        {.timeout = TimeDelta::Millis(kTimeout)}));
   observer_.renegotiation_needed_ = false;
 }
+RTC_ALLOW_PLAN_B_DEPRECATION_END()
 
 // Tests that an error is returned if a description is applied that has fewer
 // media sections than the existing description.
@@ -3702,7 +4021,7 @@ TEST_P(PeerConnectionInterfaceTest,
   std::vector<scoped_refptr<RtpSenderInterface>> rtp_senders =
       pc_->GetSenders();
   ASSERT_EQ(rtp_senders.size(), 1u);
-  ASSERT_EQ(rtp_senders[0]->media_type(), webrtc::MediaType::VIDEO);
+  ASSERT_EQ(rtp_senders[0]->media_type(), MediaType::VIDEO);
   scoped_refptr<RtpSenderInterface> video_rtp_sender = rtp_senders[0];
   RtpParameters parameters = video_rtp_sender->GetParameters();
   ASSERT_NE(parameters.degradation_preference,
@@ -3728,7 +4047,11 @@ INSTANTIATE_TEST_SUITE_P(PeerConnectionInterfaceTest,
 class PeerConnectionMediaConfigTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    pcf_ = PeerConnectionFactoryForTest::CreatePeerConnectionFactoryForTest();
+    network_thread_ = Thread::CreateWithSocketServer();
+    network_thread_->SetName("NetworkThread", nullptr);
+    ASSERT_TRUE(network_thread_->Start());
+    pcf_ = PeerConnectionFactoryForTest::CreatePeerConnectionFactoryForTest(
+        network_thread_.get());
   }
   MediaConfig TestCreatePeerConnection(const RTCConfiguration& config) {
     PeerConnectionDependencies pc_dependencies(&observer_);
@@ -3739,6 +4062,8 @@ class PeerConnectionMediaConfigTest : public ::testing::Test {
     return result.value()->GetConfiguration().media_config;
   }
 
+  std::unique_ptr<Thread> network_thread_;
+  test::RunLoop signaling_thread_;
   scoped_refptr<PeerConnectionFactoryForTest> pcf_;
   MockPeerConnectionObserver observer_;
 };

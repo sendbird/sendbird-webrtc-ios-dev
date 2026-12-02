@@ -9,10 +9,9 @@
  */
 #include "api/video/i410_buffer.h"
 
-#include <string.h>
-
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 #include "api/make_ref_counted.h"
@@ -108,7 +107,7 @@ scoped_refptr<I410Buffer> I410Buffer::Copy(int width,
                              buffer->StrideY(), buffer->MutableDataU(),
                              buffer->StrideU(), buffer->MutableDataV(),
                              buffer->StrideV(), width, height);
-  RTC_DCHECK_EQ(res, 0);
+  RTC_CHECK_EQ(res, 0);
 
   return buffer;
 }
@@ -122,12 +121,11 @@ scoped_refptr<I410Buffer> I410Buffer::Rotate(const I410BufferInterface& src,
 
   int rotated_width = src.width();
   int rotated_height = src.height();
-  if (rotation == webrtc::kVideoRotation_90 ||
-      rotation == webrtc::kVideoRotation_270) {
+  if (rotation == kVideoRotation_90 || rotation == kVideoRotation_270) {
     std::swap(rotated_width, rotated_height);
   }
 
-  scoped_refptr<webrtc::I410Buffer> buffer =
+  scoped_refptr<I410Buffer> buffer =
       I410Buffer::Create(rotated_width, rotated_height);
 
   int res = libyuv::I410Rotate(
@@ -136,7 +134,7 @@ scoped_refptr<I410Buffer> I410Buffer::Rotate(const I410BufferInterface& src,
       buffer->MutableDataU(), buffer->StrideU(), buffer->MutableDataV(),
       buffer->StrideV(), src.width(), src.height(),
       static_cast<libyuv::RotationMode>(rotation));
-  RTC_DCHECK_EQ(res, 0);
+  RTC_CHECK_EQ(res, 0);
 
   return buffer;
 }
@@ -148,7 +146,9 @@ scoped_refptr<I420BufferInterface> I410Buffer::ToI420() {
       i420_buffer->MutableDataY(), i420_buffer->StrideY(),
       i420_buffer->MutableDataU(), i420_buffer->StrideU(),
       i420_buffer->MutableDataV(), i420_buffer->StrideV(), width(), height());
-  RTC_DCHECK_EQ(res, 0);
+  if (res != 0) {
+    return nullptr;
+  }
 
   return i420_buffer;
 }
@@ -217,7 +217,7 @@ void I410Buffer::CropAndScaleFrom(const I410BufferInterface& src,
       StrideU(), MutableDataV(), StrideV(), width(), height(),
       libyuv::kFilterBox);
 
-  RTC_DCHECK_EQ(res, 0);
+  RTC_CHECK_EQ(res, 0);
 }
 
 void I410Buffer::ScaleFrom(const I410BufferInterface& src) {

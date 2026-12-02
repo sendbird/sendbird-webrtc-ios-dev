@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -64,25 +65,21 @@ class RTC_EXPORT EncodedImageCallback {
     bool drop_next_frame = false;
   };
 
-  // Used to signal the encoder about reason a frame is dropped.
-  // kDroppedByMediaOptimizations - dropped by MediaOptimizations (for rate
-  // limiting purposes).
-  // kDroppedByEncoder - dropped by encoder's internal rate limiter.
-  // TODO(bugs.webrtc.org/10164): Delete this enum? It duplicates the more
-  // general VideoStreamEncoderObserver::DropReason. Also,
-  // kDroppedByMediaOptimizations is not produced by any encoder, but by
-  // VideoStreamEncoder.
-  enum class DropReason : uint8_t {
-    kDroppedByMediaOptimizations,
-    kDroppedByEncoder
-  };
-
   // Callback function which is called when an image has been encoded.
   virtual Result OnEncodedImage(
       const EncodedImage& encoded_image,
       const CodecSpecificInfo* codec_specific_info) = 0;
 
-  virtual void OnDroppedFrame(DropReason /* reason */) {}
+  // Callback function called when an encoder has decided to drop a frame.
+  // This is usually either because of rate control buffer overflow or because
+  // the rate allocation of a given spatial index is set to zero, disabling it.
+  // The `rtp_timestamp` parameter uniquely identifier the temporal unit and
+  // thus the corresponding input frame. If `is_end_of_temporal_unit` is true,
+  // it means that no further callback to neither `OnEncodedImage()` nor
+  // `OnFrameDropped()` is expected for this RTP timestamp.
+  virtual void OnFrameDropped(uint32_t rtp_timestamp,
+                              int spatial_id,
+                              bool is_end_of_temporal_unit) = 0;
 };
 
 class RTC_EXPORT VideoEncoder {
@@ -152,6 +149,12 @@ class RTC_EXPORT VideoEncoder {
     }
   };
 
+  struct RTC_EXPORT Resolution {
+    Resolution(int width, int height) : width(width), height(height) {}
+    int width = 0;
+    int height = 0;
+  };
+
   // Struct containing metadata about the encoder implementing this interface.
   struct RTC_EXPORT EncoderInfo {
     static constexpr uint8_t kMaxFramerateFraction =
@@ -159,6 +162,9 @@ class RTC_EXPORT VideoEncoder {
 
     EncoderInfo();
     EncoderInfo(const EncoderInfo&);
+    EncoderInfo(EncoderInfo&&);
+    EncoderInfo& operator=(const EncoderInfo&);
+    EncoderInfo& operator=(EncoderInfo&&);
 
     ~EncoderInfo();
 
@@ -187,6 +193,11 @@ class RTC_EXPORT VideoEncoder {
     // considerably, especially if `requested_resolution_alignment` is large.
     bool apply_alignment_to_all_simulcast_layers;
 
+    // The largest frame size, in pixels, the encoder is able to encode. If
+    // set, InitEncode with a larger resolution, or Encode with a larger frame,
+    // may fail. Unset means no known limit.
+    std::optional<size_t> max_pixels_per_frame;
+
     // If true, encoder supports working with a native handle (e.g. texture
     // handle for hw codecs) rather than requiring a raw I420 buffer.
     bool supports_native_handle;
@@ -210,6 +221,9 @@ class RTC_EXPORT VideoEncoder {
     // If this field is true, the encoder uses hardware support and different
     // thresholds will be used in CPU adaptation.
     bool is_hardware_accelerated;
+
+    // If this field is true, this encoder opts into CPU overuse detection.
+    bool enable_cpu_overuse_detection;
 
     // For each spatial layer (simulcast stream or SVC layer), represented as an
     // element in `fps_allocation` a vector indicates how many temporal layers
@@ -266,6 +280,14 @@ class RTC_EXPORT VideoEncoder {
     // configuration. This may be used to determine if the encoder has reached
     // its target video quality for static screenshare content.
     std::optional<int> min_qp;
+
+    // Maximum resolution accessed by software encoder,
+    // i.e. resolution needed for cpu readable image.
+    // This has to be set by software encoders.
+    // If it's not set, mapping will happen during the
+    // encode time, otherwise more optimal implementation
+    // specific path may be used.
+    std::optional<Resolution> mapped_resolution;
   };
 
   struct RTC_EXPORT RateControlParameters {
@@ -342,6 +364,11 @@ class RTC_EXPORT VideoEncoder {
     std::optional<int> encoder_thread_limit;
   };
 
+  enum class ComplexityControlMode {
+    kConstant,  // Fixed speed setting, intended for testing purposes.
+    kVariable   // Variable speed based on e.g. quality and encode duration.
+  };
+
   static VideoCodecVP8 GetDefaultVp8Settings();
   static VideoCodecVP9 GetDefaultVp9Settings();
   static VideoCodecH264 GetDefaultH264Settings();
@@ -373,7 +400,7 @@ class RTC_EXPORT VideoEncoder {
   // TODO(bugs.webrtc.org/10720): After updating downstream projects and posting
   // an announcement to discuss-webrtc, remove the three-parameters variant
   // and make the two-parameters variant pure-virtual.
-  /* ABSL_DEPRECATED("bugs.webrtc.org/10720") */ virtual int32_t InitEncode(
+  /* [[deprecated("bugs.webrtc.org/10720")]] */ virtual int32_t InitEncode(
       const VideoCodec* codec_settings,
       int32_t number_of_cores,
       size_t max_payload_size);
@@ -412,6 +439,27 @@ class RTC_EXPORT VideoEncoder {
   // instantaneous (i.e. not moving averages) and should apply from now until
   // the next call to SetRates().
   virtual void SetRates(const RateControlParameters& parameters) = 0;
+
+  // Sets the desired encoding complexity per spatial or simulcast layer, on a
+  // best-effort basis. The order index into this vector is the same as for
+  // `VideoCodec::simulcastStream` and `VideoCodec::spatialLayers`, depending on
+  // which type is used. Values outside the configured layer count are ignored.
+  // If fewer elements are provided than the number of configured layers,
+  // remaining layers are assigned the value of the highest layer in
+  // `complexity_by_spatial_layer`, or `kComplexityNormal` if the span is empty.
+  // Note that `InitEncode()` (re)sets the default complexity, using a variety
+  // of heuristics. When called, this method overrides those settings. If a
+  // fixed complexity is specified, it is unconditionally set (regardless of
+  // e.g. the resolution used, etc). If a variable complexity is specified, the
+  // complexity given is treated as target - but a lower complexity may be
+  // used if e.g. the quality is already high (avoiding spending CPU cycles for
+  // imperceptible quality gains) or if the encode time is too high relative to
+  // the target frame rate.
+  virtual void SetComplexity(
+      std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+      ComplexityControlMode complexity_control_mode) {
+    // Default implementation does nothing.
+  }
 
   // Inform the encoder when the packet loss rate changes.
   //

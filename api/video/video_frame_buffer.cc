@@ -10,9 +10,10 @@
 
 #include "api/video/video_frame_buffer.h"
 
+#include <cstddef>
+#include <span>
 #include <string>
 
-#include "api/array_view.h"
 #include "api/scoped_refptr.h"
 #include "api/video/i420_buffer.h"
 #include "api/video/i422_buffer.h"
@@ -29,11 +30,25 @@ scoped_refptr<VideoFrameBuffer> VideoFrameBuffer::CropAndScale(
     int crop_height,
     int scaled_width,
     int scaled_height) {
+  scoped_refptr<I420BufferInterface> i420_buffer = this->ToI420();
+  if (!i420_buffer) {
+    return nullptr;
+  }
   scoped_refptr<I420Buffer> result =
       I420Buffer::Create(scaled_width, scaled_height);
-  result->CropAndScaleFrom(*this->ToI420(), offset_x, offset_y, crop_width,
+  result->CropAndScaleFrom(*i420_buffer, offset_x, offset_y, crop_width,
                            crop_height);
   return result;
+}
+
+void VideoFrameBuffer::PrepareMappedBufferAsync(
+    size_t width,
+    size_t height,
+    scoped_refptr<PreparedFrameHandler> handler,
+    size_t frame_identifier) {
+  // Default implementation can't do any preparations,
+  // so it just invokes the callback immediately.
+  handler->OnFramePrepared(frame_identifier);
 }
 
 const I420BufferInterface* VideoFrameBuffer::GetI420() const {
@@ -77,8 +92,12 @@ const NV12BufferInterface* VideoFrameBuffer::GetNV12() const {
   return static_cast<const NV12BufferInterface*>(this);
 }
 
+scoped_refptr<I420BufferInterface> VideoFrameBuffer::ToI420ForInspection() {
+  return ToI420();
+}
+
 scoped_refptr<VideoFrameBuffer> VideoFrameBuffer::GetMappedFrameBuffer(
-    ArrayView<Type> /* types */) {
+    std::span<Type> /* types */) {
   RTC_CHECK(type() == Type::kNative);
   return nullptr;
 }

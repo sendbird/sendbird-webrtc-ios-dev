@@ -9,6 +9,8 @@
  *
  */
 
+#include "api/units/time_delta.h"
+#include "modules/video_coding/utility/frame_sampler.h"
 #ifdef RTC_ENABLE_VP9
 
 #include "modules/video_coding/codecs/vp9/libvpx_vp9_encoder.h"
@@ -21,12 +23,13 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
-#include "api/array_view.h"
 #include "api/environment/environment.h"
 #include "api/fec_controller_override.h"
 #include "api/field_trials_view.h"
@@ -70,9 +73,9 @@
 #include "rtc_base/numerics/safe_conversions.h"
 #include "rtc_base/strings/string_builder.h"
 #include "rtc_base/trace_event.h"
-#include "vpx/vp8cx.h"
-#include "vpx/vpx_encoder.h"
-#include "vpx/vpx_image.h"
+#include "third_party/libvpx/source/libvpx/vpx/vp8cx.h"
+#include "third_party/libvpx/source/libvpx/vpx/vpx_encoder.h"
+#include "third_party/libvpx/source/libvpx/vpx/vpx_image.h"
 
 #if (defined(WEBRTC_ARCH_ARM) || defined(WEBRTC_ARCH_ARM64)) && \
     (defined(WEBRTC_ANDROID) || defined(WEBRTC_IOS))
@@ -130,8 +133,7 @@ std::unique_ptr<ScalableVideoController> CreateVp9ScalabilityStructure(
     return std::make_unique<ScalableVideoControllerNoLayering>();
   }
 
-  char name[20];
-  SimpleStringBuilder ss(name);
+  StringBuilder ss;
   if (codec.mode == VideoCodecMode::kScreensharing) {
     // TODO(bugs.webrtc.org/11999): Compose names of the structures when they
     // are implemented.
@@ -185,6 +187,7 @@ std::unique_ptr<ScalableVideoController> CreateVp9ScalabilityStructure(
     }
   }
 
+  std::string name = ss.Release();
   std::optional<ScalabilityMode> scalability_mode =
       ScalabilityModeFromString(name);
   if (!scalability_mode.has_value()) {
@@ -202,7 +205,7 @@ std::unique_ptr<ScalableVideoController> CreateVp9ScalabilityStructure(
 }
 
 vpx_svc_ref_frame_config_t Vp9References(
-    ArrayView<const ScalableVideoController::LayerFrameConfig> layers) {
+    std::span<const ScalableVideoController::LayerFrameConfig> layers) {
   vpx_svc_ref_frame_config_t ref_config = {};
   for (const ScalableVideoController::LayerFrameConfig& layer_frame : layers) {
     const auto& buffers = layer_frame.Buffers();
@@ -290,7 +293,10 @@ LibvpxVp9Encoder::LibvpxVp9Encoder(const Environment& env,
       performance_flags_(ParsePerformanceFlagsFromTrials(env.field_trials())),
       num_steady_state_frames_(0),
       config_changed_(true),
-      encoder_info_override_(env.field_trials()) {
+      encoder_info_override_(env.field_trials()),
+      psnr_frame_sampler_(FrameSampler::kDefaultPsnrFrameSamplingInterval),
+      post_encode_frame_drop_(!env.field_trials().IsDisabled(
+          "WebRTC-LibvpxVp9Encoder-PostEncodeFrameDrop")) {
   codec_ = {};
   memset(&svc_params_, 0, sizeof(vpx_svc_extra_cfg_t));
 }
@@ -535,6 +541,57 @@ void LibvpxVp9Encoder::SetRates(const RateControlParameters& parameters) {
   config_changed_ = true;
 }
 
+void LibvpxVp9Encoder::SetComplexity(
+    std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+    ComplexityControlMode /*complexity_control_mode*/) {
+  if (!inited_) {
+    return;
+  }
+
+  auto get_cpu_speed = [](VideoCodecComplexity complexity) {
+    switch (complexity) {
+      case VideoCodecComplexity::kComplexityLow:
+        return 9;
+      case VideoCodecComplexity::kComplexityNormal:
+        return 7;
+      case VideoCodecComplexity::kComplexityHigh:
+        return 6;
+      case VideoCodecComplexity::kComplexityHigher:
+      case VideoCodecComplexity::kComplexityMax:
+        return 5;
+    }
+  };
+
+  auto get_layer_complexity = [&](size_t si) {
+    if (complexity_by_spatial_layer.empty()) {
+      return VideoCodecComplexity::kComplexityNormal;
+    }
+    return complexity_by_spatial_layer[std::min(
+        si, complexity_by_spatial_layer.size() - 1)];
+  };
+
+  if (is_svc_ && performance_flags_.use_per_layer_speed) {
+    for (size_t si = 0; si < num_spatial_layers_; ++si) {
+      const int speed = get_cpu_speed(get_layer_complexity(si));
+      performance_flags_by_spatial_index_[si].base_layer_speed = speed;
+      performance_flags_by_spatial_index_[si].high_layer_speed = speed;
+      svc_params_.speed_per_layer[si] = speed;
+    }
+    libvpx_->codec_control(encoder_, VP9E_SET_SVC_PARAMETERS, &svc_params_);
+  } else {
+    VideoCodecComplexity lowest_complexity = get_layer_complexity(0);
+    for (size_t si = 1; si < num_spatial_layers_; ++si) {
+      lowest_complexity = std::min(lowest_complexity, get_layer_complexity(si));
+    }
+    const int speed = get_cpu_speed(lowest_complexity);
+    for (auto& flags : performance_flags_by_spatial_index_) {
+      flags.base_layer_speed = speed;
+      flags.high_layer_speed = speed;
+    }
+    libvpx_->codec_control(encoder_, VP8E_SET_CPUUSED, speed);
+  }
+}
+
 // TODO(eladalon): s/inst/codec_settings/g.
 int LibvpxVp9Encoder::InitEncode(const VideoCodec* inst,
                                  const Settings& settings) {
@@ -667,7 +724,7 @@ int LibvpxVp9Encoder::InitEncode(const VideoCodec* inst,
   config_->g_error_resilient = is_svc_ ? VPX_ERROR_RESILIENT_DEFAULT : 0;
   // Setting the time base of the codec.
   config_->g_timebase.num = 1;
-  config_->g_timebase.den = 90000;
+  config_->g_timebase.den = kVideoPayloadTypeFrequency;
   config_->g_lag_in_frames = 0;  // 0- no frame lagging
   config_->g_threads = 1;
   // Rate control settings.
@@ -841,9 +898,11 @@ int LibvpxVp9Encoder::InitAndSetControlSettings() {
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
   }
 
-  const vpx_codec_err_t rv = libvpx_->codec_enc_init(
-      encoder_, vpx_codec_vp9_cx(), config_,
-      config_->g_bit_depth == VPX_BITS_8 ? 0 : VPX_CODEC_USE_HIGHBITDEPTH);
+  vpx_codec_flags_t flags =
+      config_->g_bit_depth == VPX_BITS_8 ? 0 : VPX_CODEC_USE_HIGHBITDEPTH;
+
+  const vpx_codec_err_t rv =
+      libvpx_->codec_enc_init(encoder_, vpx_codec_vp9_cx(), config_, flags);
   if (rv != VPX_CODEC_OK) {
     RTC_LOG(LS_ERROR) << "Init error: " << libvpx_->codec_err_to_string(rv);
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
@@ -934,8 +993,8 @@ int LibvpxVp9Encoder::InitAndSetControlSettings() {
 
   // Register callback for getting each spatial layer.
   vpx_codec_priv_output_cx_pkt_cb_pair_t cbp = {
-      LibvpxVp9Encoder::EncoderOutputCodedPacketCallback,
-      reinterpret_cast<void*>(this)};
+      .output_cx_pkt = LibvpxVp9Encoder::EncoderOutputCodedPacketCallback,
+      .user_priv = reinterpret_cast<void*>(this)};
   libvpx_->codec_control(encoder_, VP9E_REGISTER_CX_CALLBACK,
                          reinterpret_cast<void*>(&cbp));
 
@@ -960,6 +1019,10 @@ int LibvpxVp9Encoder::InitAndSetControlSettings() {
   }
   // Enable encoder skip of static/low content blocks.
   libvpx_->codec_control(encoder_, VP8E_SET_STATIC_THRESHOLD, 1);
+
+  if (post_encode_frame_drop_) {
+    libvpx_->codec_control(encoder_, VP9E_SET_POSTENCODE_DROP, 1);
+  }
 
   // This has to be done after the initial setup is completed.
   AdjustScalingFactorsForTopActiveLayer();
@@ -997,11 +1060,11 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
     return WEBRTC_VIDEO_CODEC_OK;
   }
 
-  // We only support one stream at the moment.
-  if (frame_types && !frame_types->empty()) {
-    if ((*frame_types)[0] == VideoFrameType::kVideoFrameKey) {
-      force_key_frame_ = true;
-    }
+  // A keyframe request on any stream triggers a keyframe on all streams
+  // in order to keep the temporal layering structure aligned.
+  if (frame_types &&
+      absl::c_linear_search(*frame_types, VideoFrameType::kVideoFrameKey)) {
+    force_key_frame_ = true;
   }
 
   if (pics_since_key_ + 1 ==
@@ -1022,7 +1085,7 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
     }
   }
 
-  vpx_svc_layer_id_t layer_id = {0};
+  vpx_svc_layer_id_t layer_id = {.spatial_layer_id = 0};
   if (!force_key_frame_) {
     const size_t gof_idx = (pics_since_key_ + 1) % gof_.num_frames_in_gof;
     layer_id.temporal_layer_id = gof_.temporal_idx[gof_idx];
@@ -1138,15 +1201,9 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
       // resolution instead and base the speed on that.
       for (int i = num_spatial_layers_ - 1; i >= 0; --i) {
         if (config_->ss_target_bitrate[i] > 0) {
-          int width = (scaling_factors_num_[i] * codec_.width) /
-                      scaling_factors_den_[i];
-          int height = (scaling_factors_num_[i] * codec_.height) /
-                       scaling_factors_den_[i];
-          int speed =
-              std::prev(performance_flags_.settings_by_resolution.lower_bound(
-                            width * height))
-                  ->second.base_layer_speed;
-          libvpx_->codec_control(encoder_, VP8E_SET_CPUUSED, speed);
+          libvpx_->codec_control(
+              encoder_, VP8E_SET_CPUUSED,
+              performance_flags_by_spatial_index_[i].base_layer_speed);
           break;
         }
       }
@@ -1210,6 +1267,13 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
           i010_buffer = i010_copy.get();
         }
       }
+
+      // TODO: crbug.com/492213293 - Remove once the root cause is fixed.
+      if (i010_buffer->StrideU() != i010_buffer->StrideV()) {
+        RTC_LOG(LS_ERROR) << "Libvpx requires the U and V strides to be equal.";
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+
       MaybeRewrapRawWithFormat(VPX_IMG_FMT_I42016, i010_buffer->width(),
                                i010_buffer->height());
       raw_->planes[VPX_PLANE_Y] = const_cast<uint8_t*>(
@@ -1233,6 +1297,11 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
   if (force_key_frame_) {
     flags = VPX_EFLAG_FORCE_KF;
   }
+#if defined(WEBRTC_ENCODER_PSNR_STATS) && defined(VPX_EFLAG_CALCULATE_PSNR)
+  if (psnr_frame_sampler_.ShouldBeSampled(input_image)) {
+    flags |= VPX_EFLAG_CALCULATE_PSNR;
+  }
+#endif
 
   if (svc_controller_) {
     vpx_svc_ref_frame_config_t ref_config = Vp9References(layer_frames_);
@@ -1245,8 +1314,9 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
     if (VideoCodecMode::kScreensharing == codec_.mode) {
       for (uint8_t sl_idx = 0; sl_idx < num_active_spatial_layers_; ++sl_idx) {
         ref_config.duration[sl_idx] = static_cast<int64_t>(
-            90000 / (std::min(static_cast<float>(codec_.maxFramerate),
-                              framerate_controller_[sl_idx].GetTargetRate())));
+            kVideoPayloadTypeFrequency /
+            (std::min(static_cast<float>(codec_.maxFramerate),
+                      framerate_controller_[sl_idx].GetTargetRate())));
       }
     }
 
@@ -1270,7 +1340,8 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
                      framerate_controller_[num_active_spatial_layers_ - 1]
                          .GetTargetRate())
           : codec_.maxFramerate;
-  uint32_t duration = static_cast<uint32_t>(90000 / target_framerate_fps);
+  uint32_t duration =
+      static_cast<uint32_t>(kVideoPayloadTypeFrequency / target_framerate_fps);
   const vpx_codec_err_t rv = libvpx_->codec_encode(
       encoder_, raw_, timestamp_, duration, flags, VPX_DL_REALTIME);
   if (rv != VPX_CODEC_OK) {
@@ -1303,7 +1374,7 @@ bool LibvpxVp9Encoder::PopulateCodecSpecific(CodecSpecificInfo* codec_specific,
     ++pics_since_key_;
   }
 
-  vpx_svc_layer_id_t layer_id = {0};
+  vpx_svc_layer_id_t layer_id = {.spatial_layer_id = 0};
   libvpx_->codec_control(encoder_, VP9E_GET_SVC_LAYER_ID, &layer_id);
 
   // Can't have keyframe with non-zero temporal layer.
@@ -1480,7 +1551,7 @@ void LibvpxVp9Encoder::FillReferenceIndices(const vpx_codec_cx_pkt& pkt,
                                             const size_t pic_num,
                                             const bool inter_layer_predicted,
                                             CodecSpecificInfoVP9* vp9_info) {
-  vpx_svc_layer_id_t layer_id = {0};
+  vpx_svc_layer_id_t layer_id = {.spatial_layer_id = 0};
   libvpx_->codec_control(encoder_, VP9E_GET_SVC_LAYER_ID, &layer_id);
 
   const bool is_key_frame =
@@ -1489,7 +1560,7 @@ void LibvpxVp9Encoder::FillReferenceIndices(const vpx_codec_cx_pkt& pkt,
   std::vector<RefFrameBuffer> ref_buf_list;
 
   if (is_svc_) {
-    vpx_svc_ref_frame_config_t enc_layer_conf = {{0}};
+    vpx_svc_ref_frame_config_t enc_layer_conf = {.lst_fb_idx = {0}};
     libvpx_->codec_control(encoder_, VP9E_GET_SVC_REF_FRAME_CONFIG,
                            &enc_layer_conf);
     char ref_buf_flags[] = "00000000";
@@ -1584,7 +1655,7 @@ void LibvpxVp9Encoder::FillReferenceIndices(const vpx_codec_cx_pkt& pkt,
 
 void LibvpxVp9Encoder::UpdateReferenceBuffers(const vpx_codec_cx_pkt& /* pkt */,
                                               const size_t pic_num) {
-  vpx_svc_layer_id_t layer_id = {0};
+  vpx_svc_layer_id_t layer_id = {.spatial_layer_id = 0};
   libvpx_->codec_control(encoder_, VP9E_GET_SVC_LAYER_ID, &layer_id);
 
   RefFrameBuffer frame_buf = {.pic_num = pic_num,
@@ -1592,7 +1663,7 @@ void LibvpxVp9Encoder::UpdateReferenceBuffers(const vpx_codec_cx_pkt& /* pkt */,
                               .temporal_layer_id = layer_id.temporal_layer_id};
 
   if (is_svc_) {
-    vpx_svc_ref_frame_config_t enc_layer_conf = {{0}};
+    vpx_svc_ref_frame_config_t enc_layer_conf = {.lst_fb_idx = {0}};
     libvpx_->codec_control(encoder_, VP9E_GET_SVC_REF_FRAME_CONFIG,
                            &enc_layer_conf);
     const int update_buffer_slot =
@@ -1721,13 +1792,28 @@ vpx_svc_ref_frame_config_t LibvpxVp9Encoder::SetReferences(
 void LibvpxVp9Encoder::GetEncodedLayerFrame(const vpx_codec_cx_pkt* pkt) {
   RTC_DCHECK_EQ(pkt->kind, VPX_CODEC_CX_FRAME_PKT);
 
+  vpx_svc_layer_id_t layer_id = {.spatial_layer_id = 0};
+  libvpx_->codec_control(encoder_, VP9E_GET_SVC_LAYER_ID, &layer_id);
+
+  // This encoder doesn't mark the last encoded frame with end_of_picture -
+  // meaning that if per-layer frame dropping is enabled and the last layer
+  // drops the frame, there will be no encoded image with end_of_picture set.
+  // In those cases the receiver will have to figure that out based on the
+  // absence of a picture when the next frame arrives.
+  // We should consider changing this behavior - but that necessitates buffering
+  // and so introduces latency. If FULL_SUPERFRAME_DROP is used, this is a non-
+  // issue.
+  // Due to this behavior, end_of_temporal_unit is the same thing as
+  // end_of_picture.
+  const bool end_of_picture =
+      layer_id.spatial_layer_id + 1 == num_active_spatial_layers_;
+
   if (pkt->data.frame.sz == 0) {
-    // Ignore dropped frame.
+    encoded_complete_callback_->OnFrameDropped(input_image_->rtp_timestamp(),
+                                               layer_id.spatial_layer_id,
+                                               end_of_picture);
     return;
   }
-
-  vpx_svc_layer_id_t layer_id = {0};
-  libvpx_->codec_control(encoder_, VP9E_GET_SVC_LAYER_ID, &layer_id);
 
   encoded_image_.SetEncodedData(EncodedImageBuffer::Create(
       static_cast<const uint8_t*>(pkt->data.frame.buf), pkt->data.frame.sz));
@@ -1752,9 +1838,9 @@ void LibvpxVp9Encoder::GetEncodedLayerFrame(const vpx_codec_cx_pkt* pkt) {
   RTC_DCHECK(is_key_frame || !force_key_frame_);
 
   // Check if encoded frame is a key frame.
-  encoded_image_._frameType = VideoFrameType::kVideoFrameDelta;
+  encoded_image_.set_frame_type(VideoFrameType::kVideoFrameDelta);
   if (is_key_frame) {
-    encoded_image_._frameType = VideoFrameType::kVideoFrameKey;
+    encoded_image_.set_frame_type(VideoFrameType::kVideoFrameKey);
     force_key_frame_ = false;
   }
 
@@ -1772,9 +1858,24 @@ void LibvpxVp9Encoder::GetEncodedLayerFrame(const vpx_codec_cx_pkt* pkt) {
   int qp = -1;
   libvpx_->codec_control(encoder_, VP8E_GET_LAST_QUANTIZER, &qp);
   encoded_image_.qp_ = qp;
+  // Pull PSNR which is not pushed for VP9.
+  // TODO: bugs.webrtc.org/388070060 - check SVC behavior.
+  // TODO: bugs.webrtc.org/388070060 - this is broken for simulcast which seems
+  // to be using kSVC.
+  vpx_codec_iter_t iter = nullptr;
+  const vpx_codec_cx_pkt_t* cx_data = nullptr;
+  encoded_image_.set_psnr(std::nullopt);
+  while ((cx_data = libvpx_->codec_get_cx_data(encoder_, &iter)) != nullptr) {
+    if (cx_data->kind == VPX_CODEC_PSNR_PKT) {
+      // PSNR index: 0: total, 1: Y, 2: U, 3: V
+      encoded_image_.set_psnr(
+          EncodedImage::Psnr({.y = cx_data->data.psnr.psnr[1],
+                              .u = cx_data->data.psnr.psnr[2],
+                              .v = cx_data->data.psnr.psnr[3]}));
+    }
+  }
 
-  const bool end_of_picture = encoded_image_.SpatialIndex().value_or(0) + 1 ==
-                              num_active_spatial_layers_;
+  encoded_image_.set_end_of_temporal_unit(end_of_picture);
   DeliverBufferedFrame(end_of_picture);
 }
 
@@ -1853,6 +1954,10 @@ VideoEncoder::EncoderInfo LibvpxVp9Encoder::GetEncoderInfo() const {
           codec_.spatialLayers[si].maxFramerate > max_fps) {
         max_fps = codec_.spatialLayers[si].maxFramerate;
       }
+    }
+    if (num_active_spatial_layers_ > 0) {
+      info.mapped_resolution =
+          VideoEncoder::Resolution(config_->g_w, config_->g_h);
     }
 
     for (size_t si = 0; si < num_spatial_layers_; ++si) {
@@ -2112,6 +2217,13 @@ scoped_refptr<VideoFrameBuffer> LibvpxVp9Encoder::PrepareBufferForProfile0(
                                mapped_buffer->height());
       const I420BufferInterface* i420_buffer = mapped_buffer->GetI420();
       RTC_DCHECK(i420_buffer);
+
+      // TODO: crbug.com/492213293 - Remove once the root cause is fixed.
+      if (i420_buffer->StrideU() != i420_buffer->StrideV()) {
+        RTC_LOG(LS_ERROR) << "Libvpx requires the U and V strides to be equal.";
+        return {};
+      }
+
       raw_->planes[VPX_PLANE_Y] = const_cast<uint8_t*>(i420_buffer->DataY());
       raw_->planes[VPX_PLANE_U] = const_cast<uint8_t*>(i420_buffer->DataU());
       raw_->planes[VPX_PLANE_V] = const_cast<uint8_t*>(i420_buffer->DataV());

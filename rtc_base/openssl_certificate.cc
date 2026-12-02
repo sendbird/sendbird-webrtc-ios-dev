@@ -10,33 +10,27 @@
 
 #include "rtc_base/openssl_certificate.h"
 
+#include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/pem.h>
+#include <openssl/asn1.h>
+
 #include <cstdint>
+#include <ctime>
+#include <memory>
 #include <string>
 
 #include "absl/strings/string_view.h"
 #include "rtc_base/buffer.h"
-#include "rtc_base/ssl_certificate.h"
-#include "rtc_base/ssl_identity.h"
-
-#if defined(WEBRTC_WIN)
-// Must be included first before openssl headers.
-#include "rtc_base/win32.h"  // NOLINT
-#endif                       // WEBRTC_WIN
-
-#include <openssl/bio.h>
-#include <openssl/bn.h>
-#include <openssl/pem.h>
-#include <time.h>
-
-#include <memory>
-
 #include "rtc_base/checks.h"
 #include "rtc_base/crypto_random.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/message_digest.h"
 #include "rtc_base/openssl_digest.h"
-#include "rtc_base/openssl_identity.h"
+#include "rtc_base/openssl_key_pair.h"
 #include "rtc_base/openssl_utility.h"
+#include "rtc_base/ssl_certificate.h"
+#include "rtc_base/ssl_identity.h"
 
 namespace webrtc {
 namespace {
@@ -275,16 +269,18 @@ bool OpenSSLCertificate::operator!=(const OpenSSLCertificate& other) const {
 }
 
 int64_t OpenSSLCertificate::CertificateExpirationTime() const {
-  ASN1_TIME* expire_time = X509_get_notAfter(x509_);
+  const ASN1_TIME* expire_time = X509_get_notAfter(x509_);
   bool long_format;
-  if (expire_time->type == V_ASN1_UTCTIME) {
+  int type = ASN1_STRING_type(expire_time);
+  if (type == V_ASN1_UTCTIME) {
     long_format = false;
-  } else if (expire_time->type == V_ASN1_GENERALIZEDTIME) {
+  } else if (type == V_ASN1_GENERALIZEDTIME) {
     long_format = true;
   } else {
     return -1;
   }
-  return ASN1TimeToSec(expire_time->data, expire_time->length, long_format);
+  return ASN1TimeToSec(ASN1_STRING_get0_data(expire_time),
+                       ASN1_STRING_length(expire_time), long_format);
 }
 
 }  // namespace webrtc

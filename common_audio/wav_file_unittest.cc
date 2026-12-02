@@ -8,15 +8,19 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
-// MSVC++ requires this to be set before any other includes to get M_PI.
-#define _USE_MATH_DEFINES
-
 #include "common_audio/wav_file.h"
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <limits>
+#include <numbers>
+#include <string>
 
 #include "common_audio/wav_header.h"
+#include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 #include "test/gtest.h"
 #include "test/testsupport/file_utils.h"
@@ -48,8 +52,8 @@ static const float kSamples[] = {0.0, 10.0, 4e4, -1e9};
 
 // Write a tiny WAV file with the C++ interface and verify the result.
 TEST(WavWriterTest, MAYBE_CPP) {
-  const std::string outfile =
-      test::OutputPathWithRandomDirectory() + "wavtest1.wav";
+  const std::string outdir = test::OutputPathWithRandomDirectory();
+  const std::string outfile = outdir + "wavtest1.wav";
   static const size_t kNumSamples = 3;
   {
     WavWriter w(outfile, 14099, 1);
@@ -113,6 +117,8 @@ TEST(WavWriterTest, MAYBE_CPP) {
     EXPECT_EQ(0, memcmp(kTruncatedSamples, samples, sizeof(samples)));
     EXPECT_EQ(0u, r.ReadSamples(kNumSamples, samples));
   }
+  EXPECT_TRUE(test::RemoveFile(outfile));
+  EXPECT_TRUE(test::RemoveDir(outdir));
 }
 
 // Write a larger WAV file. You can listen to this file to sanity-check it.
@@ -135,12 +141,13 @@ TEST(WavWriterTest, LargeFile) {
           const double t =
               static_cast<double>(i) / (kNumChannels * kSampleRate);
           const double x = std::numeric_limits<int16_t>::max() *
-                           std::sin(t * kToneHz * 2 * M_PI);
-          samples[i] = std::pow(std::sin(t * 2 * 2 * M_PI), 10) * x;
-          samples[i + 1] = std::pow(std::cos(t * 2 * 2 * M_PI), 10) * x;
+                           std::sin(t * kToneHz * 2 * std::numbers::pi);
+          samples[i] = std::pow(std::sin(t * 2 * 2 * std::numbers::pi), 10) * x;
+          samples[i + 1] =
+              std::pow(std::cos(t * 2 * 2 * std::numbers::pi), 10) * x;
           // See https://issues.webrtc.org/issues/379973428
-          RTC_CHECK(isfinite(samples[i]));
-          RTC_CHECK(isfinite(samples[i + 1]));
+          RTC_CHECK(std::isfinite(samples[i]));
+          RTC_CHECK(std::isfinite(samples[i + 1]));
         }
         {
           WavWriter w(outfile, kSampleRate, kNumChannels, wav_format);
@@ -177,7 +184,7 @@ TEST(WavWriterTest, LargeFile) {
             EXPECT_EQ(kNumSamples, r.ReadSamples(kNumSamples, read_samples));
             for (size_t i = 0; i < kNumSamples; ++i) {
               EXPECT_NEAR(samples[i], read_samples[i], 1);
-              if (!isfinite(samples[i])) {
+              if (!std::isfinite(samples[i])) {
                 // See https://issues.webrtc.org/issues/379973428
                 RTC_LOG(LS_ERROR)
                     << "samples[" << i << "] is not finite. "
@@ -192,7 +199,7 @@ TEST(WavWriterTest, LargeFile) {
             EXPECT_EQ(kNumSamples, r.ReadSamples(kNumSamples, read_samples));
             for (size_t i = 0; i < kNumSamples; ++i) {
               EXPECT_NEAR(samples[i], static_cast<float>(read_samples[i]), 1);
-              if (!isfinite(samples[i])) {
+              if (!std::isfinite(samples[i])) {
                 // See https://issues.webrtc.org/issues/379973428
                 RTC_LOG(LS_ERROR)
                     << "samples[" << i << "] is not finite. "
@@ -204,8 +211,8 @@ TEST(WavWriterTest, LargeFile) {
             EXPECT_EQ(0u, r.ReadSamples(kNumSamples, read_samples));
           }
         }
-        RTC_CHECK(test::RemoveFile(outfile));
-        RTC_CHECK(test::RemoveDir(outdir));
+        EXPECT_TRUE(test::RemoveFile(outfile));
+        EXPECT_TRUE(test::RemoveDir(outdir));
       }
     }
   }
@@ -213,8 +220,8 @@ TEST(WavWriterTest, LargeFile) {
 
 // Write a tiny WAV file with the C++ interface then read-reset-read.
 TEST(WavReaderTest, MAYBE_CPPReset) {
-  const std::string outfile =
-      test::OutputPathWithRandomDirectory() + "wavtest4.wav";
+  const std::string outdir = test::OutputPathWithRandomDirectory();
+  const std::string outfile = outdir + "wavtest4.wav";
   static const size_t kNumSamples = 3;
   {
     WavWriter w(outfile, 14099, 1);
@@ -283,6 +290,8 @@ TEST(WavReaderTest, MAYBE_CPPReset) {
     EXPECT_EQ(0, memcmp(kTruncatedSamples, samples, sizeof(samples)));
     EXPECT_EQ(0u, r.ReadSamples(kNumSamples, samples));
   }
+  EXPECT_TRUE(test::RemoveFile(outfile));
+  EXPECT_TRUE(test::RemoveDir(outdir));
 }
 
 }  // namespace webrtc

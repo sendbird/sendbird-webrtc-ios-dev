@@ -10,21 +10,19 @@
 
 #include "api/video_codecs/video_encoder_software_fallback_wrapper.h"
 
-#include <stddef.h>
-#include <stdint.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/strings/string_view.h"
 #include "api/environment/environment.h"
-#include "api/environment/environment_factory.h"
 #include "api/fec_controller_override.h"
 #include "api/scoped_refptr.h"
 #include "api/test/mock_video_encoder.h"
-#include "api/units/timestamp.h"
 #include "api/video/encoded_image.h"
 #include "api/video/i420_buffer.h"
 #include "api/video/video_bitrate_allocator.h"
@@ -39,8 +37,7 @@
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "modules/video_coding/utility/simulcast_rate_allocator.h"
-#include "rtc_base/fake_clock.h"
-#include "test/explicit_key_value_config.h"
+#include "test/create_test_environment.h"
 #include "test/fake_encoder.h"
 #include "test/fake_texture_frame.h"
 #include "test/gmock.h"
@@ -49,18 +46,21 @@
 namespace webrtc {
 namespace {
 
-using test::ExplicitKeyValueConfig;
 using ::testing::_;
+using ::testing::ElementsAre;
 using ::testing::Return;
 using ::testing::ValuesIn;
 
-const int kWidth = 320;
-const int kHeight = 240;
-const int kNumCores = 2;
-const uint32_t kFramerate = 30;
-const size_t kMaxPayloadSize = 800;
-const int kLowThreshold = 10;
-const int kHighThreshold = 20;
+constexpr int kWidth = 320;
+constexpr int kHeight = 240;
+constexpr int kNumCores = 2;
+constexpr uint32_t kFramerate = 30;
+constexpr size_t kMaxPayloadSize = 800;
+constexpr int kLowThreshold = 10;
+constexpr int kHighThreshold = 20;
+constexpr int kBitrateKbps = 200;
+constexpr int kMinPixelsPerFrame = 1;
+constexpr char kFieldTrial[] = "WebRTC-VP8-Forced-Fallback-Encoder-v2";
 
 const VideoEncoder::Capabilities kCapabilities(false);
 const VideoEncoder::Settings kSettings(kCapabilities,
@@ -89,8 +89,13 @@ class FakeEncodedImageCallback : public EncodedImageCallback {
     ++callback_count_;
     return Result(Result::OK, callback_count_);
   }
+
+  void OnFrameDropped(uint32_t /*rtp_timestamp*/,
+                      int /*spatial_id*/,
+                      bool /*is_end_of_temporal_unit*/) override {}
   int callback_count_ = 0;
 };
+
 }  // namespace
 
 class VideoEncoderSoftwareFallbackWrapperTestBase : public ::testing::Test {
@@ -153,6 +158,7 @@ class VideoEncoderSoftwareFallbackWrapperTestBase : public ::testing::Test {
       info.implementation_name = implementation_name_;
       if (is_qp_trusted_)
         info.is_qp_trusted = is_qp_trusted_;
+      info.max_pixels_per_frame = max_pixels_per_frame_;
       return info;
     }
 
@@ -165,6 +171,7 @@ class VideoEncoderSoftwareFallbackWrapperTestBase : public ::testing::Test {
     mutable int supports_native_handle_count_ = 0;
     bool supports_native_handle_ = false;
     bool is_qp_trusted_ = false;
+    std::optional<size_t> max_pixels_per_frame_;
     std::string implementation_name_ = "fake-encoder";
     std::optional<VideoFrame> last_video_frame_;
   };
@@ -199,7 +206,7 @@ class VideoEncoderSoftwareFallbackWrapperTest
   explicit VideoEncoderSoftwareFallbackWrapperTest(
       CountingFakeEncoder* fake_sw_encoder)
       : VideoEncoderSoftwareFallbackWrapperTestBase(
-            CreateEnvironment(),
+            CreateTestEnvironment(),
             std::unique_ptr<VideoEncoder>(fake_sw_encoder)),
         fake_sw_encoder_(fake_sw_encoder) {
     fake_sw_encoder_->implementation_name_ = "fake_sw_encoder";
@@ -219,12 +226,11 @@ void VideoEncoderSoftwareFallbackWrapperTestBase::EncodeFrame(
   I420Buffer::SetBlack(buffer.get());
   std::vector<VideoFrameType> types(1, VideoFrameType::kVideoFrameKey);
 
-  frame_ =
-      std::make_unique<VideoFrame>(VideoFrame::Builder()
-                                       .set_video_frame_buffer(buffer)
-                                       .set_rotation(webrtc::kVideoRotation_0)
-                                       .set_timestamp_us(0)
-                                       .build());
+  frame_ = std::make_unique<VideoFrame>(VideoFrame::Builder()
+                                            .set_video_frame_buffer(buffer)
+                                            .set_rotation(kVideoRotation_0)
+                                            .set_timestamp_us(0)
+                                            .build());
   EXPECT_EQ(expected_ret, fallback_wrapper_->Encode(*frame_, &types));
 }
 
@@ -438,6 +444,40 @@ TEST_F(VideoEncoderSoftwareFallbackWrapperTest,
 }
 
 TEST_F(VideoEncoderSoftwareFallbackWrapperTest,
+       NoMaxPixelsPerFrameWhenFallbackEncoderHasNone) {
+  fake_encoder_->max_pixels_per_frame_ = 640 * 360;
+  EXPECT_FALSE(
+      fallback_wrapper_->GetEncoderInfo().max_pixels_per_frame.has_value());
+}
+
+TEST_F(VideoEncoderSoftwareFallbackWrapperTest,
+       MaxPixelsPerFrameIsTheFallbackEncoders) {
+  fake_sw_encoder_->max_pixels_per_frame_ = 1280 * 720;
+
+  // Default encoder below the fallback's limit.
+  fake_encoder_->max_pixels_per_frame_ = 640 * 360;
+  EXPECT_EQ(fallback_wrapper_->GetEncoderInfo().max_pixels_per_frame,
+            1280u * 720u);
+
+  // Default encoder above the fallback's limit.
+  fake_encoder_->max_pixels_per_frame_ = 1920 * 1080;
+  EXPECT_EQ(fallback_wrapper_->GetEncoderInfo().max_pixels_per_frame,
+            1280u * 720u);
+}
+
+TEST_F(VideoEncoderSoftwareFallbackWrapperTest,
+       MaxPixelsPerFrameUnchangedDuringFallback) {
+  fake_encoder_->max_pixels_per_frame_ = 640 * 360;
+  fake_sw_encoder_->max_pixels_per_frame_ = 1280 * 720;
+  EXPECT_EQ(fallback_wrapper_->GetEncoderInfo().max_pixels_per_frame,
+            1280u * 720u);
+  UtilizeFallbackEncoder();
+  EXPECT_EQ(fallback_wrapper_->GetEncoderInfo().max_pixels_per_frame,
+            1280u * 720u);
+  EXPECT_EQ(WEBRTC_VIDEO_CODEC_OK, fallback_wrapper_->Release());
+}
+
+TEST_F(VideoEncoderSoftwareFallbackWrapperTest,
        ReportsFallbackImplementationName) {
   UtilizeFallbackEncoder();
   CheckLastEncoderName(fake_sw_encoder_->implementation_name_.c_str());
@@ -488,25 +528,17 @@ TEST_F(VideoEncoderSoftwareFallbackWrapperTest,
             fake_sw_encoder_->last_video_frame_->height());
 }
 
-namespace {
-const int kBitrateKbps = 200;
-const int kMinPixelsPerFrame = 1;
-const char kFieldTrial[] = "WebRTC-VP8-Forced-Fallback-Encoder-v2";
-}  // namespace
-
 class ForcedFallbackTest : public VideoEncoderSoftwareFallbackWrapperTestBase {
  public:
-  explicit ForcedFallbackTest(const Environment& env)
-      : VideoEncoderSoftwareFallbackWrapperTestBase(env,
-                                                    CreateVp8Encoder(env)) {}
+  explicit ForcedFallbackTest(absl::string_view field_trials)
+      : VideoEncoderSoftwareFallbackWrapperTestBase(
+            CreateTestEnvironment({.field_trials = field_trials}),
+            CreateVp8Encoder(
+                CreateTestEnvironment({.field_trials = field_trials}))) {}
 
   ~ForcedFallbackTest() override {}
 
- protected:
-  void SetUp() override {
-    clock_.SetTime(Timestamp::Micros(1234));
-    ConfigureVp8Codec();
-  }
+  void SetUp() override { ConfigureVp8Codec(); }
 
   void TearDown() override {
     if (wrapper_initialized_) {
@@ -554,26 +586,20 @@ class ForcedFallbackTest : public VideoEncoderSoftwareFallbackWrapperTestBase {
     EncodeFrame(expected_ret);
     CheckLastEncoderName(expected_name);
   }
-
-  ScopedFakeClock clock_;
 };
 
 class ForcedFallbackTestEnabled : public ForcedFallbackTest {
  public:
   ForcedFallbackTestEnabled()
-      : ForcedFallbackTest(
-            CreateEnvironment(std::make_unique<ExplicitKeyValueConfig>(
-                std::string(kFieldTrial) + "/Enabled-" +
-                std::to_string(kMinPixelsPerFrame) + "," +
-                std::to_string(kWidth * kHeight) + ",30000/"))) {}
+      : ForcedFallbackTest(std::string(kFieldTrial) + "/Enabled-" +
+                           std::to_string(kMinPixelsPerFrame) + "," +
+                           std::to_string(kWidth * kHeight) + ",30000/") {}
 };
 
 class ForcedFallbackTestDisabled : public ForcedFallbackTest {
  public:
   ForcedFallbackTestDisabled()
-      : ForcedFallbackTest(
-            CreateEnvironment(std::make_unique<ExplicitKeyValueConfig>(
-                std::string(kFieldTrial) + "/Disabled/"))) {}
+      : ForcedFallbackTest(std::string(kFieldTrial) + "/Disabled/") {}
 };
 
 TEST_F(ForcedFallbackTestDisabled, NoFallbackWithoutFieldTrial) {
@@ -719,7 +745,7 @@ TEST(SoftwareFallbackEncoderTest, BothRateControllersNotTrusted) {
 
   std::unique_ptr<VideoEncoder> wrapper =
       CreateVideoEncoderSoftwareFallbackWrapper(
-          CreateEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
+          CreateTestEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
           std::unique_ptr<VideoEncoder>(hw_encoder),
           /*prefer_temporal_support=*/false);
   EXPECT_FALSE(wrapper->GetEncoderInfo().has_trusted_rate_controller);
@@ -735,7 +761,7 @@ TEST(SoftwareFallbackEncoderTest, SwRateControllerTrusted) {
 
   std::unique_ptr<VideoEncoder> wrapper =
       CreateVideoEncoderSoftwareFallbackWrapper(
-          CreateEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
+          CreateTestEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
           std::unique_ptr<VideoEncoder>(hw_encoder),
           /*prefer_temporal_support=*/false);
   EXPECT_FALSE(wrapper->GetEncoderInfo().has_trusted_rate_controller);
@@ -751,7 +777,7 @@ TEST(SoftwareFallbackEncoderTest, HwRateControllerTrusted) {
 
   std::unique_ptr<VideoEncoder> wrapper =
       CreateVideoEncoderSoftwareFallbackWrapper(
-          CreateEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
+          CreateTestEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
           std::unique_ptr<VideoEncoder>(hw_encoder),
           /*prefer_temporal_support=*/false);
   EXPECT_TRUE(wrapper->GetEncoderInfo().has_trusted_rate_controller);
@@ -782,7 +808,7 @@ TEST(SoftwareFallbackEncoderTest, BothRateControllersTrusted) {
 
   std::unique_ptr<VideoEncoder> wrapper =
       CreateVideoEncoderSoftwareFallbackWrapper(
-          CreateEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
+          CreateTestEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
           std::unique_ptr<VideoEncoder>(hw_encoder),
           /*prefer_temporal_support=*/false);
   EXPECT_TRUE(wrapper->GetEncoderInfo().has_trusted_rate_controller);
@@ -798,7 +824,7 @@ TEST(SoftwareFallbackEncoderTest, ReportsHardwareAccelerated) {
 
   std::unique_ptr<VideoEncoder> wrapper =
       CreateVideoEncoderSoftwareFallbackWrapper(
-          CreateEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
+          CreateTestEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
           std::unique_ptr<VideoEncoder>(hw_encoder),
           /*prefer_temporal_support=*/false);
   EXPECT_TRUE(wrapper->GetEncoderInfo().is_hardware_accelerated);
@@ -828,7 +854,7 @@ TEST(SoftwareFallbackEncoderTest, ConfigureHardwareOnSecondAttempt) {
 
   std::unique_ptr<VideoEncoder> wrapper =
       CreateVideoEncoderSoftwareFallbackWrapper(
-          CreateEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
+          CreateTestEnvironment(), std::unique_ptr<VideoEncoder>(sw_encoder),
           std::unique_ptr<VideoEncoder>(hw_encoder),
           /*prefer_temporal_support=*/false);
   EXPECT_TRUE(wrapper->GetEncoderInfo().is_hardware_accelerated);
@@ -871,7 +897,7 @@ class PreferTemporalLayersFallbackTest : public ::testing::Test {
         .WillRepeatedly(Return(WEBRTC_VIDEO_CODEC_OK));
 
     wrapper_ = CreateVideoEncoderSoftwareFallbackWrapper(
-        CreateEnvironment(), std::unique_ptr<VideoEncoder>(sw_),
+        CreateTestEnvironment(), std::unique_ptr<VideoEncoder>(sw_),
         std::unique_ptr<VideoEncoder>(hw_),
         /*prefer_temporal_support=*/true);
 
@@ -981,6 +1007,9 @@ TEST_F(PreferTemporalLayersFallbackTest, PrimesEncoderOnSwitch) {
   EXPECT_CALL(*hw_, OnLossNotification).Times(0);
   EXPECT_CALL(*sw_, OnLossNotification).Times(0);
 
+  EXPECT_CALL(*hw_, SetComplexity).Times(0);
+  EXPECT_CALL(*sw_, SetComplexity).Times(0);
+
   EXPECT_EQ(WEBRTC_VIDEO_CODEC_OK,
             wrapper_->InitEncode(&codec_settings, kSettings));
   EXPECT_EQ(wrapper_->GetEncoderInfo().implementation_name, "hw");
@@ -995,6 +1024,9 @@ TEST_F(PreferTemporalLayersFallbackTest, PrimesEncoderOnSwitch) {
   float packet_loss1 = 0.1;
   int64_t rtt1 = 1;
   VideoEncoder::LossNotification lntf1;
+  const VideoCodecComplexity complexity1[] = {
+      VideoCodecComplexity::kComplexityLow,
+      VideoCodecComplexity::kComplexityHigh};
 
   EXPECT_CALL(*hw_, RegisterEncodeCompleteCallback(&callback1));
   EXPECT_CALL(*sw_, RegisterEncodeCompleteCallback).Times(0);
@@ -1020,6 +1052,14 @@ TEST_F(PreferTemporalLayersFallbackTest, PrimesEncoderOnSwitch) {
   EXPECT_CALL(*sw_, OnLossNotification).Times(0);
   wrapper_->OnLossNotification(lntf1);
 
+  EXPECT_CALL(*hw_,
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityLow,
+                                        VideoCodecComplexity::kComplexityHigh),
+                            VideoEncoder::ComplexityControlMode::kVariable));
+  EXPECT_CALL(*sw_, SetComplexity).Times(0);
+  wrapper_->SetComplexity(complexity1,
+                          VideoEncoder::ComplexityControlMode::kVariable);
+
   // Release and re-init, with fallback to software. This should trigger
   // the software encoder to be primed with the current state.
   wrapper_->Release();
@@ -1042,6 +1082,12 @@ TEST_F(PreferTemporalLayersFallbackTest, PrimesEncoderOnSwitch) {
   EXPECT_CALL(*sw_, OnLossNotification).Times(1);
   EXPECT_CALL(*hw_, OnLossNotification).Times(0);
 
+  EXPECT_CALL(*sw_,
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityLow,
+                                        VideoCodecComplexity::kComplexityHigh),
+                            VideoEncoder::ComplexityControlMode::kVariable));
+  EXPECT_CALL(*hw_, SetComplexity).Times(0);
+
   SetSupportsLayers(&hw_info_, false);
   EXPECT_EQ(WEBRTC_VIDEO_CODEC_OK,
             wrapper_->InitEncode(&codec_settings, kSettings));
@@ -1054,6 +1100,8 @@ TEST_F(PreferTemporalLayersFallbackTest, PrimesEncoderOnSwitch) {
   float packet_loss2 = 0.2;
   int64_t rtt2 = 2;
   VideoEncoder::LossNotification lntf2;
+  const VideoCodecComplexity complexity2[] = {
+      VideoCodecComplexity::kComplexityMax};
 
   EXPECT_CALL(*sw_, RegisterEncodeCompleteCallback(&callback2));
   EXPECT_CALL(*hw_, RegisterEncodeCompleteCallback).Times(0);
@@ -1079,6 +1127,13 @@ TEST_F(PreferTemporalLayersFallbackTest, PrimesEncoderOnSwitch) {
   EXPECT_CALL(*hw_, OnLossNotification).Times(0);
   wrapper_->OnLossNotification(lntf2);
 
+  EXPECT_CALL(*sw_,
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityMax),
+                            VideoEncoder::ComplexityControlMode::kConstant));
+  EXPECT_CALL(*hw_, SetComplexity).Times(0);
+  wrapper_->SetComplexity(complexity2,
+                          VideoEncoder::ComplexityControlMode::kConstant);
+
   // Release and re-init, back to main encoder. This should trigger
   // the main encoder to be primed with the current state.
   wrapper_->Release();
@@ -1100,6 +1155,11 @@ TEST_F(PreferTemporalLayersFallbackTest, PrimesEncoderOnSwitch) {
 
   EXPECT_CALL(*hw_, OnLossNotification).Times(1);
   EXPECT_CALL(*sw_, OnLossNotification).Times(0);
+
+  EXPECT_CALL(*hw_,
+              SetComplexity(ElementsAre(VideoCodecComplexity::kComplexityMax),
+                            VideoEncoder::ComplexityControlMode::kConstant));
+  EXPECT_CALL(*sw_, SetComplexity).Times(0);
 
   SetSupportsLayers(&hw_info_, true);
   EXPECT_EQ(WEBRTC_VIDEO_CODEC_OK,
@@ -1145,8 +1205,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_P(ResolutionBasedFallbackTest, VerifyForcedEncoderFallback) {
   const ResolutionBasedFallbackTestParams& params = GetParam();
-  const Environment env = CreateEnvironment(
-      std::make_unique<ExplicitKeyValueConfig>(params.field_trials));
+  const Environment env =
+      CreateTestEnvironment({.field_trials = params.field_trials});
   auto primary = std::make_unique<test::FakeEncoder>(env);
   primary->SetImplementationName("primary");
   auto fallback = std::make_unique<test::FakeEncoder>(env);

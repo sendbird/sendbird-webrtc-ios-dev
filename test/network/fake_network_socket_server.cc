@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +32,7 @@
 #include "rtc_base/event.h"
 #include "rtc_base/ip_address.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/net_helpers.h"
 #include "rtc_base/socket.h"
 #include "rtc_base/socket_address.h"
 #include "rtc_base/synchronization/mutex.h"
@@ -120,7 +122,7 @@ void FakeNetworkSocket::OnPacketReceived(EmulatedIpPacket packet) {
     // where pending_packet will be read and reset. This call is done without
     // any thread switch (see AsyncUDPSocket::OnReadEvent) so it's safe to
     // assume that SignalReadEvent() will block until the packet has been read.
-    SignalReadEvent(this);
+    NotifyReadEvent(this);
     RTC_DCHECK(!pending_);
   };
   thread_->PostTask(SafeTask(alive_, std::move(task)));
@@ -188,7 +190,7 @@ int FakeNetworkSocket::SendTo(const void* pv,
     error_ = ENETDOWN;
     return -1;
   }
-  CopyOnWriteBuffer packet(static_cast<const uint8_t*>(pv), cb);
+  CopyOnWriteBuffer packet(std::span(static_cast<const uint8_t*>(pv), cb));
   EcnMarking ecn = EcnMarking::kNotEct;
   auto it = options_map_.find(OPT_SEND_ECN);
   if (it != options_map_.end() && it->second == 1) {
@@ -296,7 +298,7 @@ void FakeNetworkSocketServer::SetMessageQueue(Thread* thread) {
 }
 
 // Always returns true (if return false, it won't be invoked again...)
-bool FakeNetworkSocketServer::Wait(webrtc::TimeDelta max_wait_duration,
+bool FakeNetworkSocketServer::Wait(TimeDelta max_wait_duration,
                                    bool process_io) {
   RTC_DCHECK(thread_ == Thread::Current());
   if (!max_wait_duration.IsZero())

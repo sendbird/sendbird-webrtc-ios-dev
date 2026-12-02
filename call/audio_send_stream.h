@@ -17,7 +17,6 @@
 #include <vector>
 
 #include "api/audio/audio_processing_statistics.h"
-#include "api/audio_codecs/audio_codec_pair_id.h"
 #include "api/audio_codecs/audio_encoder.h"
 #include "api/audio_codecs/audio_encoder_factory.h"
 #include "api/audio_codecs/audio_format.h"
@@ -31,6 +30,7 @@
 #include "api/scoped_refptr.h"
 #include "api/units/time_delta.h"
 #include "call/audio_sender.h"
+#include "call/sframe_options.h"
 #include "modules/rtp_rtcp/include/report_block_data.h"
 
 namespace webrtc {
@@ -48,6 +48,8 @@ class AudioSendStream : public AudioSender {
     // https://w3c.github.io/webrtc-stats/#dom-rtcoutboundrtpstreamstats-retransmittedbytessent
     uint64_t retransmitted_bytes_sent = 0;
     int32_t packets_sent = 0;
+    // https://w3c.github.io/webrtc-stats/#dom-rtcoutboundrtpstreamstats-packetssentwithect1
+    int32_t packets_sent_with_ect1 = 0;
     // https://w3c.github.io/webrtc-stats/#dom-rtcoutboundrtpstreamstats-totalpacketsenddelay
     TimeDelta total_packet_send_delay = TimeDelta::Zero();
     // https://w3c.github.io/webrtc-stats/#dom-rtcoutboundrtpstreamstats-retransmittedpacketssent
@@ -99,6 +101,9 @@ class AudioSendStream : public AudioSender {
       // included in the list of extensions.
       std::string mid;
 
+      // The list of CSRCs to be included in the RTP header.
+      std::vector<uint32_t> csrcs;
+
       // Corresponds to the SDP attribute extmap-allow-mixed.
       bool extmap_allow_mixed = false;
 
@@ -127,6 +132,9 @@ class AudioSendStream : public AudioSender {
 
     double bitrate_priority = 1.0;
     bool has_dscp = false;
+    // If true, the stream will allocate bandwidth from the bandwidth estimate
+    // created by the congestion controller.
+    bool include_in_congestion_control_allocation = false;
 
     // Defines whether to turn on audio network adaptor, and defines its config
     // string.
@@ -154,13 +162,15 @@ class AudioSendStream : public AudioSender {
 
     std::optional<SendCodecSpec> send_codec_spec;
     scoped_refptr<AudioEncoderFactory> encoder_factory;
-    std::optional<AudioCodecPairId> codec_pair_id;
 
     // Track ID as specified during track creation.
     std::string track_id;
 
     // Per PeerConnection crypto options.
     webrtc::CryptoOptions crypto_options;
+
+    // Sframe end-to-end encryption settings for this send stream.
+    SframeSendOptions sframe_options;
 
     // An optional custom frame encryptor that allows the entire frame to be
     // encryptor in whatever way the caller choses. This is not required by
@@ -172,7 +182,7 @@ class AudioSendStream : public AudioSender {
     scoped_refptr<webrtc::FrameTransformerInterface> frame_transformer;
   };
 
-  virtual ~AudioSendStream() = default;
+  ~AudioSendStream() override = default;
 
   virtual const webrtc::AudioSendStream::Config& GetConfig() const = 0;
 

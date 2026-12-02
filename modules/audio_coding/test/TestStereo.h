@@ -13,12 +13,16 @@
 
 #include <math.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
 
 #include "api/environment/environment.h"
 #include "api/neteq/neteq.h"
 #include "modules/audio_coding/acm2/acm_resampler.h"
 #include "modules/audio_coding/include/audio_coding_module.h"
+#include "modules/audio_coding/include/audio_coding_module_typedefs.h"
 #include "modules/audio_coding/test/PCMFile.h"
 
 #define PCMA_AND_PCMU
@@ -30,7 +34,7 @@ enum StereoMonoMode { kNotSet, kMono, kStereo };
 class TestPackStereo : public AudioPacketizationCallback {
  public:
   TestPackStereo();
-  ~TestPackStereo();
+  ~TestPackStereo() override;
 
   void RegisterReceiverNetEq(NetEq* neteq);
 
@@ -82,6 +86,7 @@ class TestStereo {
            int out_channels,
            int percent_loss = 0);
   void OpenOutFile(int16_t test_number);
+  void CloseOutFile();
 
   const Environment env_;
   std::unique_ptr<AudioCodingModule> acm_a_;
@@ -93,6 +98,7 @@ class TestStereo {
   PCMFile* in_file_stereo_;
   PCMFile* in_file_mono_;
   PCMFile out_file_;
+  std::string out_file_name_;
   int16_t test_cntr_;
   uint16_t pack_size_samp_;
   uint16_t pack_size_bytes_;

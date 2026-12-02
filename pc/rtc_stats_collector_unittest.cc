@@ -10,31 +10,31 @@
 
 #include "pc/rtc_stats_collector.h"
 
-#include <stddef.h>
-#include <stdint.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
 #include "api/audio/audio_device.h"
 #include "api/audio/audio_processing_statistics.h"
+#include "api/audio_options.h"
 #include "api/candidate.h"
 #include "api/data_channel_interface.h"
 #include "api/dtls_transport_interface.h"
 #include "api/environment/environment.h"
-#include "api/environment/environment_factory.h"
 #include "api/make_ref_counted.h"
 #include "api/media_stream_interface.h"
-#include "api/media_stream_track.h"
 #include "api/media_types.h"
-#include "api/ref_count.h"
+#include "api/peer_connection_interface.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_transceiver_direction.h"
 #include "api/scoped_refptr.h"
@@ -43,22 +43,19 @@
 #include "api/stats/rtc_stats_collector_callback.h"
 #include "api/stats/rtc_stats_report.h"
 #include "api/stats/rtcstats_objects.h"
-#include "api/test/rtc_error_matchers.h"
+#include "api/task_queue/pending_task_safety_flag.h"
 #include "api/transport/enums.h"
 #include "api/units/data_rate.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
-#include "api/video/recordable_encoded_frame.h"
 #include "api/video/video_content_type.h"
-#include "api/video/video_frame.h"
-#include "api/video/video_sink_interface.h"
-#include "api/video/video_source_interface.h"
 #include "api/video/video_timing.h"
 #include "api/video_codecs/scalability_mode.h"
 #include "call/call.h"
 #include "common_video/include/quality_limitation_reason.h"
 #include "json/reader.h"
 #include "json/value.h"
+#include "media/base/fake_media_engine.h"
 #include "media/base/media_channel.h"
 #include "media/base/stream_params.h"
 #include "modules/rtp_rtcp/include/report_block_data.h"
@@ -68,22 +65,25 @@
 #include "p2p/base/p2p_constants.h"
 #include "p2p/base/port.h"
 #include "p2p/base/transport_description.h"
-#include "pc/media_stream.h"
 #include "pc/peer_connection_internal.h"
+#include "pc/rtp_sender.h"
+#include "pc/rtp_transceiver.h"
+#include "pc/scoped_operations_batcher.h"
 #include "pc/sctp_data_channel.h"
-#include "pc/stream_collection.h"
+#include "pc/test/fake_audio_track.h"
 #include "pc/test/fake_data_channel_controller.h"
 #include "pc/test/fake_peer_connection_for_stats.h"
+#include "pc/test/fake_video_track.h"
+#include "pc/test/fake_video_track_source.h"
 #include "pc/test/mock_data_channel.h"
 #include "pc/test/mock_rtp_receiver_internal.h"
 #include "pc/test/mock_rtp_sender_internal.h"
 #include "pc/test/rtc_stats_obtainer.h"
 #include "pc/transport_stats.h"
 #include "rtc_base/checks.h"
-#include "rtc_base/fake_clock.h"
+#include "rtc_base/event.h"
 #include "rtc_base/fake_ssl_identity.h"
 #include "rtc_base/network_constants.h"
-#include "rtc_base/ref_counted_object.h"
 #include "rtc_base/rtc_certificate.h"
 #include "rtc_base/socket_address.h"
 #include "rtc_base/ssl_certificate.h"
@@ -91,21 +91,27 @@
 #include "rtc_base/ssl_identity.h"
 #include "rtc_base/ssl_stream_adapter.h"
 #include "rtc_base/synchronization/mutex.h"
+#include "rtc_base/system/plan_b_only.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/time_utils.h"
+#include "system_wrappers/include/clock.h"
+#include "test/create_test_environment.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
-#include "test/wait_until.h"
+#include "test/run_loop.h"
+#include "test/time_controller/simulated_time_controller.h"
 
 using ::testing::_;
-using ::testing::Invoke;
+using ::testing::IsEmpty;
+using ::testing::Not;
+using ::testing::NotNull;
 using ::testing::Return;
 
 namespace webrtc {
 
 namespace {
 
-const int64_t kGetStatsReportTimeoutMs = 1000;
+using RunLoop = test::RunLoop;
 
 // Fake data used by `SetupExampleStatsVoiceGraph()` to fill in remote outbound
 // stats.
@@ -189,171 +195,73 @@ std::unique_ptr<Candidate> CreateFakeCandidate(
   return candidate;
 }
 
-class FakeAudioProcessor : public AudioProcessorInterface {
+class MockStatsCollectorCallback : public RTCStatsCollectorCallback {
  public:
-  FakeAudioProcessor() {}
-  ~FakeAudioProcessor() {}
-
- private:
-  AudioProcessorInterface::AudioProcessorStatistics GetStats(
-      bool has_recv_streams) override {
-    AudioProcessorStatistics stats;
-    stats.apm_statistics.echo_return_loss = 2.0;
-    stats.apm_statistics.echo_return_loss_enhancement = 3.0;
-    return stats;
-  }
+  MOCK_METHOD(void,
+              OnStatsDelivered,
+              (const scoped_refptr<const RTCStatsReport>&),
+              (override));
 };
 
-class FakeAudioTrackForStats : public MediaStreamTrack<AudioTrackInterface> {
- public:
-  static scoped_refptr<FakeAudioTrackForStats> Create(
-      const std::string& id,
-      MediaStreamTrackInterface::TrackState state,
-      bool create_fake_audio_processor) {
-    auto audio_track_stats = make_ref_counted<FakeAudioTrackForStats>(id);
-    audio_track_stats->set_state(state);
-    if (create_fake_audio_processor) {
-      audio_track_stats->processor_ = make_ref_counted<FakeAudioProcessor>();
-    }
-    return audio_track_stats;
+// Helper functions to create fake tracks for stats tests.
+scoped_refptr<AudioTrackInterface> CreateFakeAudioTrackForStats(
+    const std::string& id,
+    MediaStreamTrackInterface::TrackState state,
+    bool create_fake_audio_processor) {
+  scoped_refptr<FakeAudioProcessor> processor = nullptr;
+  if (create_fake_audio_processor) {
+    processor = make_ref_counted<FakeAudioProcessor>();
+    processor->stats.apm_statistics.echo_return_loss = 2.0;
+    processor->stats.apm_statistics.echo_return_loss_enhancement = 3.0;
   }
+  return FakeAudioTrack::Create(id, state, processor);
+}
 
-  explicit FakeAudioTrackForStats(const std::string& id)
-      : MediaStreamTrack<AudioTrackInterface>(id) {}
-
-  std::string kind() const override {
-    return MediaStreamTrackInterface::kAudioKind;
-  }
-  AudioSourceInterface* GetSource() const override { return nullptr; }
-  void AddSink(AudioTrackSinkInterface* sink) override {}
-  void RemoveSink(AudioTrackSinkInterface* sink) override {}
-  bool GetSignalLevel(int* level) override { return false; }
-  scoped_refptr<AudioProcessorInterface> GetAudioProcessor() override {
-    return processor_;
-  }
-
- private:
-  scoped_refptr<FakeAudioProcessor> processor_;
-};
-
-class FakeVideoTrackSourceForStats : public VideoTrackSourceInterface {
- public:
-  static scoped_refptr<FakeVideoTrackSourceForStats> Create(int input_width,
-                                                            int input_height) {
-    return make_ref_counted<FakeVideoTrackSourceForStats>(input_width,
-                                                          input_height);
-  }
-
-  FakeVideoTrackSourceForStats(int input_width, int input_height)
-      : input_width_(input_width), input_height_(input_height) {}
-  ~FakeVideoTrackSourceForStats() override {}
-
-  // VideoTrackSourceInterface
-  bool is_screencast() const override { return false; }
-  std::optional<bool> needs_denoising() const override { return false; }
-  bool GetStats(VideoTrackSourceInterface::Stats* stats) override {
-    stats->input_width = input_width_;
-    stats->input_height = input_height_;
-    return true;
-  }
-  // MediaSourceInterface (part of VideoTrackSourceInterface)
-  MediaSourceInterface::SourceState state() const override {
-    return MediaSourceInterface::SourceState::kLive;
-  }
-  bool remote() const override { return false; }
-  // NotifierInterface (part of MediaSourceInterface)
-  void RegisterObserver(ObserverInterface* observer) override {}
-  void UnregisterObserver(ObserverInterface* observer) override {}
-  // webrtc::VideoSourceInterface<VideoFrame> (part of
-  // VideoTrackSourceInterface)
-  void AddOrUpdateSink(VideoSinkInterface<VideoFrame>* sink,
-                       const VideoSinkWants& wants) override {}
-  void RemoveSink(VideoSinkInterface<VideoFrame>* sink) override {}
-  bool SupportsEncodedOutput() const override { return false; }
-  void GenerateKeyFrame() override {}
-  void AddEncodedSink(
-      VideoSinkInterface<RecordableEncodedFrame>* sink) override {}
-  void RemoveEncodedSink(
-      VideoSinkInterface<RecordableEncodedFrame>* sink) override {}
-
- private:
-  int input_width_;
-  int input_height_;
-};
-
-class FakeVideoTrackForStats : public MediaStreamTrack<VideoTrackInterface> {
- public:
-  static scoped_refptr<FakeVideoTrackForStats> Create(
-      const std::string& id,
-      MediaStreamTrackInterface::TrackState state,
-      scoped_refptr<VideoTrackSourceInterface> source) {
-    auto video_track =
-        make_ref_counted<FakeVideoTrackForStats>(id, std::move(source));
-    video_track->set_state(state);
-    return video_track;
-  }
-
-  FakeVideoTrackForStats(const std::string& id,
-                         scoped_refptr<VideoTrackSourceInterface> source)
-      : MediaStreamTrack<VideoTrackInterface>(id), source_(source) {}
-
-  std::string kind() const override {
-    return MediaStreamTrackInterface::kVideoKind;
-  }
-
-  void AddOrUpdateSink(VideoSinkInterface<VideoFrame>* sink,
-                       const VideoSinkWants& wants) override {}
-  void RemoveSink(VideoSinkInterface<VideoFrame>* sink) override {}
-
-  VideoTrackSourceInterface* GetSource() const override {
-    return source_.get();
-  }
-
- private:
-  scoped_refptr<VideoTrackSourceInterface> source_;
-};
+scoped_refptr<VideoTrackInterface> CreateFakeVideoTrackForStats(
+    const std::string& id,
+    MediaStreamTrackInterface::TrackState state,
+    scoped_refptr<VideoTrackSourceInterface> source) {
+  return FakeVideoTrack::Create(id, state, source);
+}
 
 scoped_refptr<MediaStreamTrackInterface> CreateFakeTrack(
-    webrtc::MediaType media_type,
+    MediaType media_type,
     const std::string& track_id,
     MediaStreamTrackInterface::TrackState track_state,
     bool create_fake_audio_processor = false) {
-  if (media_type == webrtc::MediaType::AUDIO) {
-    return FakeAudioTrackForStats::Create(track_id, track_state,
-                                          create_fake_audio_processor);
+  if (media_type == MediaType::AUDIO) {
+    return CreateFakeAudioTrackForStats(track_id, track_state,
+                                        create_fake_audio_processor);
   } else {
-    RTC_DCHECK_EQ(media_type, webrtc::MediaType::VIDEO);
-    return FakeVideoTrackForStats::Create(track_id, track_state, nullptr);
+    RTC_DCHECK_EQ(media_type, MediaType::VIDEO);
+    return CreateFakeVideoTrackForStats(track_id, track_state, nullptr);
   }
 }
 
 scoped_refptr<MockRtpSenderInternal> CreateMockSender(
-    webrtc::MediaType media_type,
+    MediaType media_type,
     scoped_refptr<MediaStreamTrackInterface> track,
     uint32_t ssrc,
-    int attachment_id,
-    std::vector<std::string> local_stream_ids) {
+    int attachment_id) {
   RTC_DCHECK(!track ||
              (track->kind() == MediaStreamTrackInterface::kAudioKind &&
-              media_type == webrtc::MediaType::AUDIO) ||
+              media_type == MediaType::AUDIO) ||
              (track->kind() == MediaStreamTrackInterface::kVideoKind &&
-              media_type == webrtc::MediaType::VIDEO));
+              media_type == MediaType::VIDEO));
   auto sender = make_ref_counted<MockRtpSenderInternal>();
   EXPECT_CALL(*sender, track()).WillRepeatedly(Return(track));
   EXPECT_CALL(*sender, ssrc()).WillRepeatedly(Return(ssrc));
   EXPECT_CALL(*sender, media_type()).WillRepeatedly(Return(media_type));
-  EXPECT_CALL(*sender, GetParameters())
-      .WillRepeatedly(
-          Invoke([s = sender.get()]() { return s->GetParametersInternal(); }));
-  EXPECT_CALL(*sender, GetParametersInternal()).WillRepeatedly(Invoke([ssrc]() {
+  EXPECT_CALL(*sender, GetParameters()).WillRepeatedly([s = sender.get()]() {
+    return s->GetParametersInternal(false);
+  });
+  EXPECT_CALL(*sender, GetParametersInternal(_)).WillRepeatedly([ssrc]() {
     RtpParameters params;
     params.encodings.push_back(RtpEncodingParameters());
     params.encodings[0].ssrc = ssrc;
     return params;
-  }));
+  });
   EXPECT_CALL(*sender, AttachmentId()).WillRepeatedly(Return(attachment_id));
-  EXPECT_CALL(*sender, stream_ids()).WillRepeatedly(Return(local_stream_ids));
-  EXPECT_CALL(*sender, SetTransceiverAsStopped());
   return sender;
 }
 
@@ -363,9 +271,7 @@ scoped_refptr<MockRtpReceiverInternal> CreateMockReceiver(
     int attachment_id) {
   auto receiver = make_ref_counted<MockRtpReceiverInternal>();
   EXPECT_CALL(*receiver, track()).WillRepeatedly(Return(track));
-  EXPECT_CALL(*receiver, ssrc()).WillRepeatedly(Invoke([ssrc]() {
-    return ssrc;
-  }));
+  EXPECT_CALL(*receiver, ssrc_s()).WillRepeatedly([ssrc]() { return ssrc; });
   EXPECT_CALL(*receiver, streams())
       .WillRepeatedly(
           Return(std::vector<scoped_refptr<MediaStreamInterface>>({})));
@@ -373,14 +279,14 @@ scoped_refptr<MockRtpReceiverInternal> CreateMockReceiver(
   EXPECT_CALL(*receiver, media_type())
       .WillRepeatedly(
           Return(track->kind() == MediaStreamTrackInterface::kAudioKind
-                     ? webrtc::MediaType::AUDIO
-                     : webrtc::MediaType::VIDEO));
-  EXPECT_CALL(*receiver, GetParameters()).WillRepeatedly(Invoke([ssrc]() {
+                     ? MediaType::AUDIO
+                     : MediaType::VIDEO));
+  EXPECT_CALL(*receiver, GetParameters()).WillRepeatedly([ssrc]() {
     RtpParameters params;
     params.encodings.push_back(RtpEncodingParameters());
     params.encodings[0].ssrc = ssrc;
     return params;
-  }));
+  });
   EXPECT_CALL(*receiver, AttachmentId()).WillRepeatedly(Return(attachment_id));
   EXPECT_CALL(*receiver, Stop()).WillRepeatedly(Return());
   return receiver;
@@ -391,107 +297,77 @@ class RTCStatsCollectorWrapper {
   explicit RTCStatsCollectorWrapper(
       scoped_refptr<FakePeerConnectionForStats> pc,
       const Environment& env)
-      : pc_(pc),
-        stats_collector_(
-            RTCStatsCollector::Create(pc.get(),
-                                      env,
-                                      50 * kNumMicrosecsPerMillisec)) {}
+      : pc_(pc), env_(env), stats_collector_(pc_.get(), env) {}
 
-  scoped_refptr<RTCStatsCollector> stats_collector() {
-    return stats_collector_;
+  RTCStatsCollector& stats_collector() { return stats_collector_; }
+
+  scoped_refptr<const RTCStatsReport> GetStatsReport(RunLoop& loop) {
+    scoped_refptr<const RTCStatsReport> report;
+    stats_collector_.GetStatsReport(
+        RTCStatsObtainer::Create(&report, [&loop] { loop.Quit(); }));
+    loop.Run();
+    Timestamp after = env_.clock().CurrentTime();
+    for (const RTCStats& stats : *report) {
+      if (stats.type() == RTCRemoteInboundRtpStreamStats::kType ||
+          stats.type() == RTCRemoteOutboundRtpStreamStats::kType) {
+        // Ignore remote timestamps.
+        continue;
+      }
+      EXPECT_LE(stats.timestamp(), after);
+    }
+    return report;
   }
 
-  scoped_refptr<const RTCStatsReport> GetStatsReport() {
-    scoped_refptr<RTCStatsObtainer> callback = RTCStatsObtainer::Create();
-    stats_collector_->GetStatsReport(callback);
-    return WaitForReport(callback);
-  }
-
-  scoped_refptr<const RTCStatsReport> GetStatsReportWithSenderSelector(
-      scoped_refptr<RtpSenderInternal> selector) {
-    scoped_refptr<RTCStatsObtainer> callback = RTCStatsObtainer::Create();
-    stats_collector_->GetStatsReport(selector, callback);
-    return WaitForReport(callback);
-  }
-
-  scoped_refptr<const RTCStatsReport> GetStatsReportWithReceiverSelector(
-      scoped_refptr<RtpReceiverInternal> selector) {
-    scoped_refptr<RTCStatsObtainer> callback = RTCStatsObtainer::Create();
-    stats_collector_->GetStatsReport(selector, callback);
-    return WaitForReport(callback);
-  }
-
-  scoped_refptr<const RTCStatsReport> GetFreshStatsReport() {
-    stats_collector_->ClearCachedStatsReport();
-    return GetStatsReport();
+  scoped_refptr<const RTCStatsReport> GetFreshStatsReport(RunLoop& loop) {
+    stats_collector_.ClearCachedStatsReport();
+    return GetStatsReport(loop);
   }
 
   scoped_refptr<MockRtpSenderInternal> SetupLocalTrackAndSender(
-      webrtc::MediaType media_type,
+      MediaType media_type,
       const std::string& track_id,
       uint32_t ssrc,
-      bool add_stream,
       int attachment_id) {
-    scoped_refptr<MediaStream> local_stream;
-    if (add_stream) {
-      local_stream = MediaStream::Create("LocalStreamId");
-      pc_->mutable_local_streams()->AddStream(local_stream);
-    }
-
-    scoped_refptr<MediaStreamTrackInterface> track;
-    if (media_type == webrtc::MediaType::AUDIO) {
-      track = CreateFakeTrack(media_type, track_id,
-                              MediaStreamTrackInterface::kLive);
-      if (add_stream) {
-        local_stream->AddTrack(scoped_refptr<AudioTrackInterface>(
-            static_cast<AudioTrackInterface*>(track.get())));
-      }
-    } else {
-      track = CreateFakeTrack(media_type, track_id,
-                              MediaStreamTrackInterface::kLive);
-      if (add_stream) {
-        local_stream->AddTrack(scoped_refptr<VideoTrackInterface>(
-            static_cast<VideoTrackInterface*>(track.get())));
-      }
-    }
-
+    scoped_refptr<MediaStreamTrackInterface> track =
+        CreateFakeTrack(media_type, track_id, MediaStreamTrackInterface::kLive);
     scoped_refptr<MockRtpSenderInternal> sender =
-        CreateMockSender(media_type, track, ssrc, attachment_id, {});
-    EXPECT_CALL(*sender, Stop());
-    EXPECT_CALL(*sender, SetMediaChannel(_));
-    EXPECT_CALL(*sender, SetSendCodecs(_));
+        make_ref_counted<MockRtpSenderInternal>();
+    EXPECT_CALL(*sender, track()).WillRepeatedly(Return(track));
+    EXPECT_CALL(*sender, ssrc()).WillRepeatedly(Return(ssrc));
+    EXPECT_CALL(*sender, media_type()).WillRepeatedly([media_type]() {
+      return media_type;
+    });
+    EXPECT_CALL(*sender, GetParameters()).WillRepeatedly([s = sender.get()]() {
+      return s->GetParametersInternal(false);
+    });
+    EXPECT_CALL(*sender, GetParametersInternal(_)).WillRepeatedly([ssrc]() {
+      RtpParameters params;
+      params.encodings.push_back(RtpEncodingParameters());
+      params.encodings[0].ssrc = ssrc;
+      return params;
+    });
+    EXPECT_CALL(*sender, AttachmentId()).WillRepeatedly(Return(attachment_id));
+    EXPECT_CALL(*sender, Stop()).WillRepeatedly(Return());
+    EXPECT_CALL(*sender, SetSendCodecs(_)).WillRepeatedly(Return());
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
     pc_->AddSender(sender);
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
     return sender;
   }
 
   scoped_refptr<MockRtpReceiverInternal> SetupRemoteTrackAndReceiver(
-      webrtc::MediaType media_type,
+      MediaType media_type,
       const std::string& track_id,
-      const std::string& stream_id,
       uint32_t ssrc) {
-    scoped_refptr<MediaStream> remote_stream = MediaStream::Create(stream_id);
-    pc_->mutable_remote_streams()->AddStream(remote_stream);
-
-    scoped_refptr<MediaStreamTrackInterface> track;
-    if (media_type == webrtc::MediaType::AUDIO) {
-      track = CreateFakeTrack(media_type, track_id,
-                              MediaStreamTrackInterface::kLive);
-      remote_stream->AddTrack(scoped_refptr<AudioTrackInterface>(
-          static_cast<AudioTrackInterface*>(track.get())));
-    } else {
-      track = CreateFakeTrack(media_type, track_id,
-                              MediaStreamTrackInterface::kLive);
-      remote_stream->AddTrack(scoped_refptr<VideoTrackInterface>(
-          static_cast<VideoTrackInterface*>(track.get())));
-    }
+    scoped_refptr<MediaStreamTrackInterface> track =
+        CreateFakeTrack(media_type, track_id, MediaStreamTrackInterface::kLive);
 
     scoped_refptr<MockRtpReceiverInternal> receiver =
         CreateMockReceiver(track, ssrc, 62);
-    EXPECT_CALL(*receiver, streams())
-        .WillRepeatedly(Return(
-            std::vector<scoped_refptr<MediaStreamInterface>>({remote_stream})));
     EXPECT_CALL(*receiver, SetMediaChannel(_)).WillRepeatedly(Return());
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
     pc_->AddReceiver(receiver);
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
     return receiver;
   }
 
@@ -513,9 +389,7 @@ class RTCStatsCollectorWrapper {
           local_video_track_info_pairs,
       std::initializer_list<
           std::pair<MediaStreamTrackInterface*, VideoReceiverInfo>>
-          remote_video_track_info_pairs,
-      std::vector<std::string> local_stream_ids,
-      std::vector<scoped_refptr<MediaStreamInterface>> remote_streams) {
+          remote_video_track_info_pairs) {
     VoiceMediaInfo voice_media_info;
     VideoMediaInfo video_media_info;
 
@@ -528,14 +402,18 @@ class RTCStatsCollectorWrapper {
 
       voice_media_info.senders.push_back(voice_sender_info);
       scoped_refptr<MockRtpSenderInternal> rtp_sender = CreateMockSender(
-          webrtc::MediaType::AUDIO,
+          MediaType::AUDIO,
           scoped_refptr<MediaStreamTrackInterface>(local_audio_track),
           voice_sender_info.local_stats[0].ssrc,
-          voice_sender_info.local_stats[0].ssrc + 10, local_stream_ids);
+          voice_sender_info.local_stats[0].ssrc + 10);
       EXPECT_CALL(*rtp_sender, SetMediaChannel(_)).WillRepeatedly(Return());
-      EXPECT_CALL(*rtp_sender, Stop());
+      EXPECT_CALL(*rtp_sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+        return nullptr;
+      });
       EXPECT_CALL(*rtp_sender, SetSendCodecs(_));
+      RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
       pc_->AddSender(rtp_sender);
+      RTC_ALLOW_PLAN_B_DEPRECATION_END();
     }
 
     // Remote audio tracks and voice receiver infos
@@ -550,10 +428,10 @@ class RTCStatsCollectorWrapper {
           scoped_refptr<MediaStreamTrackInterface>(remote_audio_track),
           voice_receiver_info.local_stats[0].ssrc,
           voice_receiver_info.local_stats[0].ssrc + 10);
-      EXPECT_CALL(*rtp_receiver, streams())
-          .WillRepeatedly(Return(remote_streams));
       EXPECT_CALL(*rtp_receiver, SetMediaChannel(_)).WillRepeatedly(Return());
+      RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
       pc_->AddReceiver(rtp_receiver);
+      RTC_ALLOW_PLAN_B_DEPRECATION_END();
     }
 
     // Local video tracks and video sender infos
@@ -566,14 +444,18 @@ class RTCStatsCollectorWrapper {
       video_media_info.senders.push_back(video_sender_info);
       video_media_info.aggregated_senders.push_back(video_sender_info);
       scoped_refptr<MockRtpSenderInternal> rtp_sender = CreateMockSender(
-          webrtc::MediaType::VIDEO,
+          MediaType::VIDEO,
           scoped_refptr<MediaStreamTrackInterface>(local_video_track),
           video_sender_info.local_stats[0].ssrc,
-          video_sender_info.local_stats[0].ssrc + 10, local_stream_ids);
+          video_sender_info.local_stats[0].ssrc + 10);
       EXPECT_CALL(*rtp_sender, SetMediaChannel(_)).WillRepeatedly(Return());
-      EXPECT_CALL(*rtp_sender, Stop());
+      EXPECT_CALL(*rtp_sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+        return nullptr;
+      });
       EXPECT_CALL(*rtp_sender, SetSendCodecs(_));
+      RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
       pc_->AddSender(rtp_sender);
+      RTC_ALLOW_PLAN_B_DEPRECATION_END();
     }
 
     // Remote video tracks and video receiver infos
@@ -588,47 +470,42 @@ class RTCStatsCollectorWrapper {
           scoped_refptr<MediaStreamTrackInterface>(remote_video_track),
           video_receiver_info.local_stats[0].ssrc,
           video_receiver_info.local_stats[0].ssrc + 10);
-      EXPECT_CALL(*rtp_receiver, streams())
-          .WillRepeatedly(Return(remote_streams));
       EXPECT_CALL(*rtp_receiver, SetMediaChannel(_)).WillRepeatedly(Return());
+      RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
       pc_->AddReceiver(rtp_receiver);
+      RTC_ALLOW_PLAN_B_DEPRECATION_END();
     }
 
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
     pc_->AddVoiceChannel("audio", "transport", voice_media_info);
     pc_->AddVideoChannel("video", "transport", video_media_info);
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
   }
 
  private:
-  scoped_refptr<const RTCStatsReport> WaitForReport(
-      scoped_refptr<RTCStatsObtainer> callback) {
-    EXPECT_THAT(
-        WaitUntil(
-            [&] { return callback->report() != nullptr; }, ::testing::IsTrue(),
-            {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-        IsRtcOk());
-    int64_t after = TimeUTCMicros();
-    for (const RTCStats& stats : *callback->report()) {
-      if (stats.type() == RTCRemoteInboundRtpStreamStats::kType ||
-          stats.type() == RTCRemoteOutboundRtpStreamStats::kType) {
-        // Ignore remote timestamps.
-        continue;
-      }
-      EXPECT_LE(stats.timestamp().us(), after);
-    }
-    return callback->report();
-  }
-
   scoped_refptr<FakePeerConnectionForStats> pc_;
-  scoped_refptr<RTCStatsCollector> stats_collector_;
+  const Environment env_;
+  RTCStatsCollector stats_collector_;
 };
 
-class RTCStatsCollectorTest : public ::testing::Test {
+class RTCStatsCollectorTestBase : public ::testing::Test {
  public:
-  RTCStatsCollectorTest()
-      : pc_(make_ref_counted<FakePeerConnectionForStats>()),
-        stats_(new RTCStatsCollectorWrapper(pc_, CreateEnvironment())),
-        data_channel_controller_(
-            new FakeDataChannelController(pc_->network_thread())) {}
+  RTCStatsCollectorTestBase()
+      : time_controller_(Timestamp::Zero()),
+        env_(CreateTestEnvironment({.time = time_controller_.GetClock()})),
+        pc_(make_ref_counted<FakePeerConnectionForStats>(env_)) {
+    data_channel_controller_ =
+        std::make_unique<FakeDataChannelController>(pc_->network_thread());
+  }
+
+  void SetStatsTimestampWithEnvironmentClock(bool enabled) {
+    PeerConnectionInterface::RTCConfiguration config = pc_->GetConfiguration();
+    config.set_stats_timestamp_with_environment_clock(enabled);
+    pc_->SetConfiguration(config);
+    // RTCStatsCollector reads this flag in the constructor, so we need to
+    // recreate it.
+    stats_ = std::make_unique<RTCStatsCollectorWrapper>(pc_, env_);
+  }
 
   void ExpectReportContainsCertificateInfo(
       const scoped_refptr<const RTCStatsReport>& report,
@@ -714,15 +591,18 @@ class RTCStatsCollectorTest : public ::testing::Test {
     video_media_info.receivers[0].local_stats.push_back(SsrcReceiverInfo());
     video_media_info.receivers[0].local_stats[0].ssrc = 4;
     video_media_info.receivers[0].codec_payload_type = recv_codec.payload_type;
-    // transport
-    graph.transport_id = "TTransportName1";
-    pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
+    video_media_info.receivers[0].packets_received = 123;
     // outbound-rtp's sender
-    graph.sender = stats_->SetupLocalTrackAndSender(
-        webrtc::MediaType::VIDEO, "LocalVideoTrackID", 3, false, 50);
+    graph.sender = stats_->SetupLocalTrackAndSender(MediaType::VIDEO,
+                                                    "LocalVideoTrackID", 3, 50);
     // inbound-rtp's receiver
     graph.receiver = stats_->SetupRemoteTrackAndReceiver(
-        webrtc::MediaType::VIDEO, "RemoteVideoTrackID", "RemoteStreamId", 4);
+        MediaType::VIDEO, "RemoteVideoTrackID", 4);
+    // transport
+    graph.transport_id = "TTransportName1";
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+    pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
     // peer-connection
     graph.peer_connection_id = "P";
     // media-source (kind: video)
@@ -739,7 +619,7 @@ class RTCStatsCollectorTest : public ::testing::Test {
     //       codec (send)     transport     codec (recv)
 
     // Verify the stats graph is set up correctly.
-    graph.full_report = stats_->GetStatsReport();
+    graph.full_report = stats_->GetStatsReport(main_thread_);
     EXPECT_EQ(graph.full_report->size(), 7u);
     EXPECT_TRUE(graph.full_report->Get(graph.send_codec_id));
     EXPECT_TRUE(graph.full_report->Get(graph.recv_codec_id));
@@ -800,11 +680,14 @@ class RTCStatsCollectorTest : public ::testing::Test {
     media_info.receivers.push_back(VoiceReceiverInfo());
     media_info.receivers[0].local_stats.push_back(SsrcReceiverInfo());
     media_info.receivers[0].local_stats[0].ssrc = kRemoteSsrc;
+    media_info.receivers[0].packets_received = 123;
     media_info.receivers[0].codec_payload_type = recv_codec.payload_type;
     // remote-outbound-rtp
     if (add_remote_outbound_stats) {
       graph.remote_outbound_rtp_id = "ROA4";
       media_info.receivers[0].last_sender_report_utc_timestamp =
+          kRemoteOutboundStatsTimestamp;
+      media_info.receivers[0].last_sender_report_timestamp =
           kRemoteOutboundStatsTimestamp;
       media_info.receivers[0].last_sender_report_remote_utc_timestamp =
           kRemoteOutboundStatsRemoteTimestamp;
@@ -815,16 +698,17 @@ class RTCStatsCollectorTest : public ::testing::Test {
       media_info.receivers[0].sender_reports_reports_count =
           kRemoteOutboundStatsReportsCount;
     }
-    // transport
-    graph.transport_id = "TTransportName1";
-    pc_->AddVoiceChannel("VoiceMid", "TransportName", media_info);
     // outbound-rtp's sender
     graph.sender = stats_->SetupLocalTrackAndSender(
-        webrtc::MediaType::AUDIO, "LocalAudioTrackID", kLocalSsrc, false, 50);
+        MediaType::AUDIO, "LocalAudioTrackID", kLocalSsrc, 50);
     // inbound-rtp's receiver
     graph.receiver = stats_->SetupRemoteTrackAndReceiver(
-        webrtc::MediaType::AUDIO, "RemoteAudioTrackID", "RemoteStreamId",
-        kRemoteSsrc);
+        MediaType::AUDIO, "RemoteAudioTrackID", kRemoteSsrc);
+    // transport
+    graph.transport_id = "TTransportName1";
+    RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+    pc_->AddVoiceChannel("VoiceMid", "TransportName", media_info);
+    RTC_ALLOW_PLAN_B_DEPRECATION_END();
     // peer-connection
     graph.peer_connection_id = "P";
     // media-source (kind: video)
@@ -841,7 +725,7 @@ class RTCStatsCollectorTest : public ::testing::Test {
     //       codec (send)     transport     codec (recv)
 
     // Verify the stats graph is set up correctly.
-    graph.full_report = stats_->GetStatsReport();
+    graph.full_report = stats_->GetStatsReport(main_thread_);
     EXPECT_EQ(graph.full_report->size(), add_remote_outbound_stats ? 8u : 7u);
     EXPECT_TRUE(graph.full_report->Get(graph.send_codec_id));
     EXPECT_TRUE(graph.full_report->Get(graph.recv_codec_id));
@@ -872,95 +756,160 @@ class RTCStatsCollectorTest : public ::testing::Test {
   }
 
  protected:
-  ScopedFakeClock fake_clock_;
-  AutoThread main_thread_;
+  GlobalSimulatedTimeController time_controller_;
+  Environment env_;
+  RunLoop main_thread_;
   scoped_refptr<FakePeerConnectionForStats> pc_;
   std::unique_ptr<RTCStatsCollectorWrapper> stats_;
   std::unique_ptr<FakeDataChannelController> data_channel_controller_;
 };
 
-TEST_F(RTCStatsCollectorTest, SingleCallback) {
+class RTCStatsCollectorTest : public RTCStatsCollectorTestBase,
+                              public ::testing::WithParamInterface<bool> {
+ public:
+  RTCStatsCollectorTest() { SetStatsTimestampWithEnvironmentClock(GetParam()); }
+};
+
+TEST_P(RTCStatsCollectorTest, SingleCallback) {
   scoped_refptr<const RTCStatsReport> result;
-  stats_->stats_collector()->GetStatsReport(RTCStatsObtainer::Create(&result));
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return result != nullptr; }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&result, [&] { main_thread_.Quit(); }));
+  main_thread_.Run();
+  EXPECT_TRUE(result);
 }
 
-TEST_F(RTCStatsCollectorTest, MultipleCallbacks) {
+TEST_P(RTCStatsCollectorTest, MultipleCallbacks) {
   scoped_refptr<const RTCStatsReport> a, b, c;
-  stats_->stats_collector()->GetStatsReport(RTCStatsObtainer::Create(&a));
-  stats_->stats_collector()->GetStatsReport(RTCStatsObtainer::Create(&b));
-  stats_->stats_collector()->GetStatsReport(RTCStatsObtainer::Create(&c));
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return a != nullptr; }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return b != nullptr; }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return c != nullptr; }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
+  int remaining = 3;
+  auto on_complete = [&] {
+    if (--remaining == 0)
+      main_thread_.Quit();
+  };
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&a, on_complete));
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&b, on_complete));
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&c, on_complete));
+  main_thread_.Run();
+  EXPECT_TRUE(a);
+  EXPECT_TRUE(b);
+  EXPECT_TRUE(c);
 
   EXPECT_EQ(a.get(), b.get());
   EXPECT_EQ(b.get(), c.get());
 }
 
-TEST_F(RTCStatsCollectorTest, CachedStatsReports) {
+TEST_P(RTCStatsCollectorTest, CachedStatsReports) {
   // Caching should ensure `a` and `b` are the same report.
-  scoped_refptr<const RTCStatsReport> a = stats_->GetStatsReport();
-  scoped_refptr<const RTCStatsReport> b = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> a = stats_->GetStatsReport(main_thread_);
+  scoped_refptr<const RTCStatsReport> b = stats_->GetStatsReport(main_thread_);
   EXPECT_EQ(a.get(), b.get());
   // Invalidate cache by clearing it.
-  stats_->stats_collector()->ClearCachedStatsReport();
-  scoped_refptr<const RTCStatsReport> c = stats_->GetStatsReport();
+  stats_->stats_collector().ClearCachedStatsReport();
+  scoped_refptr<const RTCStatsReport> c = stats_->GetStatsReport(main_thread_);
   EXPECT_NE(b.get(), c.get());
   // Invalidate cache by advancing time.
-  fake_clock_.AdvanceTime(TimeDelta::Millis(51));
-  scoped_refptr<const RTCStatsReport> d = stats_->GetStatsReport();
+  time_controller_.AdvanceTime(TimeDelta::Millis(51));
+  scoped_refptr<const RTCStatsReport> d = stats_->GetStatsReport(main_thread_);
   EXPECT_TRUE(d);
   EXPECT_NE(c.get(), d.get());
 }
 
-TEST_F(RTCStatsCollectorTest, MultipleCallbacksWithInvalidatedCacheInBetween) {
+TEST_P(RTCStatsCollectorTest, MultipleCallbacksWithInvalidatedCacheInBetween) {
   scoped_refptr<const RTCStatsReport> a, b, c;
-  stats_->stats_collector()->GetStatsReport(RTCStatsObtainer::Create(&a));
-  stats_->stats_collector()->GetStatsReport(RTCStatsObtainer::Create(&b));
+  int remaining = 3;
+  auto on_complete = [&] {
+    if (--remaining == 0)
+      main_thread_.Quit();
+  };
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&a, on_complete));
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&b, on_complete));
   // Cache is invalidated after 50 ms.
-  fake_clock_.AdvanceTime(TimeDelta::Millis(51));
-  stats_->stats_collector()->GetStatsReport(RTCStatsObtainer::Create(&c));
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return a != nullptr; }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return b != nullptr; }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return c != nullptr; }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
+  main_thread_.Flush();
+  time_controller_.AdvanceTime(TimeDelta::Millis(51));
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&c, on_complete));
+  main_thread_.Run();
+  EXPECT_TRUE(a);
+  EXPECT_TRUE(b);
+  EXPECT_TRUE(c);
   EXPECT_EQ(a.get(), b.get());
   // The act of doing `AdvanceTime` processes all messages. If this was not the
   // case we might not require `c` to be fresher than `b`.
   EXPECT_NE(c.get(), b.get());
 }
 
-TEST_F(RTCStatsCollectorTest, ToJsonProducesParseableJson) {
+TEST_P(RTCStatsCollectorTest, StatsPreservedWhenChannelClearedConcurrently) {
+  VoiceMediaInfo voice_media_info;
+  voice_media_info.receivers.emplace_back();
+  voice_media_info.receivers[0].add_ssrc(1);
+  voice_media_info.receivers[0].packets_received = 123;
+
+  auto remote_receiver = stats_->SetupRemoteTrackAndReceiver(
+      MediaType::AUDIO, "RemoteAudioTrackID", 1);
+  auto local_sender = stats_->SetupLocalTrackAndSender(
+      MediaType::AUDIO, "LocalAudioTrackID", 2, /*attachment_id=*/2);
+
+  EXPECT_CALL(*local_sender, SetSendCodecs(_)).WillRepeatedly(Return());
+  EXPECT_CALL(*local_sender, SetMediaChannel(_)).WillRepeatedly(Return());
+  EXPECT_CALL(*local_sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+    return nullptr;
+  });
+  EXPECT_CALL(*remote_receiver, SetMediaChannel(_)).WillRepeatedly(Return());
+
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
+
+  scoped_refptr<const RTCStatsReport> report;
+  bool stats_obtained = false;
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&report, [&] {
+        stats_obtained = true;
+        main_thread_.Quit();
+      }));
+
+  auto transceivers = pc_->GetTransceiversInternal();
+  ASSERT_FALSE(transceivers.empty());
+  auto* transceiver = transceivers[0]->internal();
+  EXPECT_TRUE(transceiver->HasChannel());
+
+  auto network_task = transceiver->GetClearChannelNetworkTask();
+  pc_->network_thread()->BlockingCall([&]() { std::move(network_task)(); });
+
+  auto delete_worker_task =
+      transceiver->GetDeleteChannelWorkerTask(/*stop_senders=*/false);
+  // Now the state of the transceiver is that on the signaling thread,
+  // there is no channel. However, the work of actually deleting the channels
+  // belongs to the worker thread task, which hasn't run yet.
+  // Let's post the execution of that task so that it ends up running
+  // *after* the task that the `stats_collector` has queued up for
+  // gathering the stats from the channel. The stats collector should
+  // be able to get the stats safely even though technically the
+  // transceiver by now, doesn't have a channel.
+  EXPECT_FALSE(transceiver->HasChannel());
+  Event worker_task_done;
+  pc_->worker_thread()->PostTask([&]() {
+    std::move(delete_worker_task)();
+    worker_task_done.Set();
+  });
+
+  main_thread_.Run();
+
+  EXPECT_TRUE(report);
+  auto inbound_rtps = report->GetStatsOfType<RTCInboundRtpStreamStats>();
+  EXPECT_EQ(inbound_rtps.size(), 1u);
+  // Wait for the cleanup task to complete.
+  worker_task_done.Wait(Event::kForever);
+}
+
+TEST_P(RTCStatsCollectorTest, ToJsonProducesParseableJson) {
   ExampleStatsGraph graph = SetupExampleStatsGraphForSelectorTests();
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   std::string json_format = report->ToJson();
 
   Json::CharReaderBuilder builder;
@@ -974,10 +923,40 @@ TEST_F(RTCStatsCollectorTest, ToJsonProducesParseableJson) {
   EXPECT_EQ(report->size(), json_value.size());
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCCertificateStatsSingle) {
+TEST_P(RTCStatsCollectorTest, ProduceRTPStreamStatsWithStoppedTransceiver) {
+  const char kTransportName[] = "transport";
+  const char kMid[] = "VideoMid";
+
+  VideoMediaInfo video_media_info;
+  video_media_info.senders.emplace_back();
+  video_media_info.senders[0].add_ssrc(1);
+
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+  pc_->AddVideoChannel(kMid, kTransportName, video_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
+
+  // Get the transceiver and set it to stopped.
+  std::vector<scoped_refptr<RtpTransceiverProxyWithInternal<RtpTransceiver>>>
+      transceivers = pc_->GetTransceiversInternal();
+  ASSERT_THAT(transceivers, Not(IsEmpty()));
+  scoped_refptr<RtpTransceiverProxyWithInternal<RtpTransceiver>> transceiver =
+      transceivers[0];
+  ASSERT_TRUE(transceiver);
+  transceiver->internal()->set_current_direction(
+      RtpTransceiverDirection::kStopped);
+
+  // This should not crash.
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
+  EXPECT_THAT(report, NotNull());
+}
+
+TEST_P(RTCStatsCollectorTest, CollectRTCCertificateStatsSingle) {
   const char kTransportName[] = "transport";
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("audio", kTransportName);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   std::unique_ptr<CertificateInfo> local_certinfo =
       CreateFakeCertificateAndInfoFromDers(
@@ -991,44 +970,58 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCertificateStatsSingle) {
       kTransportName,
       remote_certinfo->certificate->GetSSLCertificateChain().Clone());
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   ExpectReportContainsCertificateInfo(report, *local_certinfo);
   ExpectReportContainsCertificateInfo(report, *remote_certinfo);
 }
 
 // These SSRC collisions are legal.
-TEST_F(RTCStatsCollectorTest, ValidSsrcCollisionDoesNotCrash) {
+TEST_P(RTCStatsCollectorTest, ValidSsrcCollisionDoesNotCrash) {
   // BUNDLE audio/video inbound/outbound. Unique SSRCs needed within the BUNDLE.
   VoiceMediaInfo mid1_info;
   mid1_info.receivers.emplace_back();
   mid1_info.receivers[0].add_ssrc(1);
+  mid1_info.receivers[0].packets_received = 123;
   mid1_info.senders.emplace_back();
   mid1_info.senders[0].add_ssrc(2);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("Mid1", "Transport1", mid1_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   VideoMediaInfo mid2_info;
   mid2_info.receivers.emplace_back();
   mid2_info.receivers[0].add_ssrc(3);
+  mid2_info.receivers[0].packets_received = 123;
   mid2_info.senders.emplace_back();
   mid2_info.senders[0].add_ssrc(4);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid2", "Transport1", mid2_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   // Now create a second BUNDLE group with SSRCs colliding with the first group
   // (but again no collisions within the group).
   VoiceMediaInfo mid3_info;
   mid3_info.receivers.emplace_back();
   mid3_info.receivers[0].add_ssrc(1);
+  mid3_info.receivers[0].packets_received = 123;
   mid3_info.senders.emplace_back();
   mid3_info.senders[0].add_ssrc(2);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("Mid3", "Transport2", mid3_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   VideoMediaInfo mid4_info;
   mid4_info.receivers.emplace_back();
   mid4_info.receivers[0].add_ssrc(3);
+  mid4_info.receivers[0].packets_received = 123;
   mid4_info.senders.emplace_back();
   mid4_info.senders[0].add_ssrc(4);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid4", "Transport2", mid4_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   // This should not crash (https://crbug.com/1361612).
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   auto inbound_rtps = report->GetStatsOfType<RTCInboundRtpStreamStats>();
   auto outbound_rtps = report->GetStatsOfType<RTCOutboundRtpStreamStats>();
   EXPECT_EQ(inbound_rtps.size(), 4u);
@@ -1038,46 +1031,54 @@ TEST_F(RTCStatsCollectorTest, ValidSsrcCollisionDoesNotCrash) {
 // These SSRC collisions are illegal, so it is not clear if this setup can
 // happen even when talking to a malicious endpoint, but simulate illegal SSRC
 // collisions just to make sure we don't crash in even the most extreme cases.
-TEST_F(RTCStatsCollectorTest, InvalidSsrcCollisionDoesNotCrash) {
+TEST_P(RTCStatsCollectorTest, InvalidSsrcCollisionDoesNotCrash) {
   // One SSRC to rule them all.
   VoiceMediaInfo mid1_info;
   mid1_info.receivers.emplace_back();
   mid1_info.receivers[0].add_ssrc(1);
   mid1_info.senders.emplace_back();
   mid1_info.senders[0].add_ssrc(1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("Mid1", "BundledTransport", mid1_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   VideoMediaInfo mid2_info;
   mid2_info.receivers.emplace_back();
   mid2_info.receivers[0].add_ssrc(1);
   mid2_info.senders.emplace_back();
   mid2_info.senders[0].add_ssrc(1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid2", "BundledTransport", mid2_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   VoiceMediaInfo mid3_info;
   mid3_info.receivers.emplace_back();
   mid3_info.receivers[0].add_ssrc(1);
   mid3_info.senders.emplace_back();
   mid3_info.senders[0].add_ssrc(1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("Mid3", "BundledTransport", mid3_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   VideoMediaInfo mid4_info;
   mid4_info.receivers.emplace_back();
   mid4_info.receivers[0].add_ssrc(1);
   mid4_info.senders.emplace_back();
   mid4_info.senders[0].add_ssrc(1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid4", "BundledTransport", mid4_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   // This should not crash (https://crbug.com/1361612).
-  stats_->GetStatsReport();
+  stats_->GetStatsReport(main_thread_);
   // Because this setup is illegal, there is no "right answer" to how the report
   // should look. We only care about not crashing.
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
+TEST_P(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
   // Audio
   VoiceMediaInfo voice_media_info;
 
   RtpCodecParameters inbound_audio_codec;
   inbound_audio_codec.payload_type = 1;
-  inbound_audio_codec.kind = webrtc::MediaType::AUDIO;
+  inbound_audio_codec.kind = MediaType::AUDIO;
   inbound_audio_codec.name = "opus";
   inbound_audio_codec.clock_rate = 1337;
   inbound_audio_codec.num_channels = 1;
@@ -1087,7 +1088,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
 
   RtpCodecParameters outbound_audio_codec;
   outbound_audio_codec.payload_type = 2;
-  outbound_audio_codec.kind = webrtc::MediaType::AUDIO;
+  outbound_audio_codec.kind = MediaType::AUDIO;
   outbound_audio_codec.name = "isac";
   outbound_audio_codec.clock_rate = 1338;
   outbound_audio_codec.num_channels = 2;
@@ -1099,7 +1100,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
 
   RtpCodecParameters inbound_video_codec;
   inbound_video_codec.payload_type = 3;
-  inbound_video_codec.kind = webrtc::MediaType::VIDEO;
+  inbound_video_codec.kind = MediaType::VIDEO;
   inbound_video_codec.name = "H264";
   inbound_video_codec.clock_rate = 1339;
   inbound_video_codec.parameters = {{"level-asymmetry-allowed", "1"},
@@ -1110,7 +1111,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
 
   RtpCodecParameters outbound_video_codec;
   outbound_video_codec.payload_type = 4;
-  outbound_video_codec.kind = webrtc::MediaType::VIDEO;
+  outbound_video_codec.kind = MediaType::VIDEO;
   outbound_video_codec.name = "VP8";
   outbound_video_codec.clock_rate = 1340;
   video_media_info.send_codecs.insert(
@@ -1120,6 +1121,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
   VoiceReceiverInfo inbound_audio_info;
   inbound_audio_info.add_ssrc(10);
   inbound_audio_info.codec_payload_type = 1;
+  inbound_audio_info.packets_received = 123;
   voice_media_info.receivers.push_back(inbound_audio_info);
 
   VoiceSenderInfo outbound_audio_info;
@@ -1130,6 +1132,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
   VideoReceiverInfo inbound_video_info;
   inbound_video_info.add_ssrc(30);
   inbound_video_info.codec_payload_type = 3;
+  inbound_video_info.packets_received = 123;
   video_media_info.receivers.push_back(inbound_video_info);
 
   VideoSenderInfo outbound_video_info;
@@ -1137,12 +1140,15 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
   outbound_video_info.codec_payload_type = 4;
   video_media_info.senders.push_back(outbound_video_info);
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   auto audio_channels =
       pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
   auto video_channels =
       pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCCodecStats expected_inbound_audio_codec(
       "CITTransportName1_1_minptime=10;useinbandfec=1", report->timestamp());
@@ -1210,26 +1216,26 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCodecStatsOnlyIfReferenced) {
   video_media_info.receivers.clear();
   video_channels.first->SetStats(video_media_info);
   video_channels.second->SetStats(video_media_info);
-  stats_->stats_collector()->ClearCachedStatsReport();
-  report = stats_->GetStatsReport();
+  stats_->stats_collector().ClearCachedStatsReport();
+  report = stats_->GetStatsReport(main_thread_);
   EXPECT_FALSE(report->Get(expected_inbound_audio_codec.id()));
   EXPECT_FALSE(report->Get(expected_outbound_audio_codec.id()));
   EXPECT_FALSE(report->Get(expected_inbound_video_codec.id()));
   EXPECT_FALSE(report->Get(expected_outbound_video_codec.id()));
 }
 
-TEST_F(RTCStatsCollectorTest, CodecStatsAreCollectedPerTransport) {
+TEST_P(RTCStatsCollectorTest, CodecStatsAreCollectedPerTransport) {
   // PT=10
   RtpCodecParameters outbound_codec_pt10;
   outbound_codec_pt10.payload_type = 10;
-  outbound_codec_pt10.kind = webrtc::MediaType::VIDEO;
+  outbound_codec_pt10.kind = MediaType::VIDEO;
   outbound_codec_pt10.name = "VP8";
   outbound_codec_pt10.clock_rate = 9000;
 
   // PT=11
   RtpCodecParameters outbound_codec_pt11;
   outbound_codec_pt11.payload_type = 11;
-  outbound_codec_pt11.kind = webrtc::MediaType::VIDEO;
+  outbound_codec_pt11.kind = MediaType::VIDEO;
   outbound_codec_pt11.name = "VP8";
   outbound_codec_pt11.clock_rate = 9000;
 
@@ -1264,30 +1270,35 @@ TEST_F(RTCStatsCollectorTest, CodecStatsAreCollectedPerTransport) {
       outbound_codec_pt11.payload_type;
 
   // First two mids contain subsets, the third one contains all PTs.
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid1", "FirstTransport", info_pt10);
   pc_->AddVideoChannel("Mid2", "FirstTransport", info_pt11);
   pc_->AddVideoChannel("Mid3", "FirstTransport", info_pt10_pt11);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   // There should be no duplicate codecs because all codec references are on the
   // same transport.
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   auto codec_stats = report->GetStatsOfType<RTCCodecStats>();
   EXPECT_EQ(codec_stats.size(), 2u);
 
   // If a second transport is added with the same PT information, this does
   // count as different codec objects.
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid4", "SecondTransport", info_pt10_pt11);
-  stats_->stats_collector()->ClearCachedStatsReport();
-  report = stats_->GetStatsReport();
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
+  stats_->stats_collector().ClearCachedStatsReport();
+  report = stats_->GetStatsReport(main_thread_);
   codec_stats = report->GetStatsOfType<RTCCodecStats>();
   EXPECT_EQ(codec_stats.size(), 4u);
 }
 
-TEST_F(RTCStatsCollectorTest, SamePayloadTypeButDifferentFmtpLines) {
+TEST_P(RTCStatsCollectorTest, SamePayloadTypeButDifferentFmtpLines) {
   // PT=111, useinbandfec=0
   RtpCodecParameters inbound_codec_pt111_nofec;
   inbound_codec_pt111_nofec.payload_type = 111;
-  inbound_codec_pt111_nofec.kind = webrtc::MediaType::AUDIO;
+  inbound_codec_pt111_nofec.kind = MediaType::AUDIO;
   inbound_codec_pt111_nofec.name = "opus";
   inbound_codec_pt111_nofec.clock_rate = 48000;
   inbound_codec_pt111_nofec.parameters.insert(
@@ -1296,7 +1307,7 @@ TEST_F(RTCStatsCollectorTest, SamePayloadTypeButDifferentFmtpLines) {
   // PT=111, useinbandfec=1
   RtpCodecParameters inbound_codec_pt111_fec;
   inbound_codec_pt111_fec.payload_type = 111;
-  inbound_codec_pt111_fec.kind = webrtc::MediaType::AUDIO;
+  inbound_codec_pt111_fec.kind = MediaType::AUDIO;
   inbound_codec_pt111_fec.name = "opus";
   inbound_codec_pt111_fec.clock_rate = 48000;
   inbound_codec_pt111_fec.parameters.insert(
@@ -1307,6 +1318,7 @@ TEST_F(RTCStatsCollectorTest, SamePayloadTypeButDifferentFmtpLines) {
       inbound_codec_pt111_nofec.payload_type, inbound_codec_pt111_nofec));
   info_nofec.receivers.emplace_back();
   info_nofec.receivers[0].add_ssrc(123);
+  info_nofec.receivers[0].packets_received = 123;
   info_nofec.receivers[0].codec_payload_type =
       inbound_codec_pt111_nofec.payload_type;
   VideoMediaInfo info_fec;
@@ -1314,16 +1326,20 @@ TEST_F(RTCStatsCollectorTest, SamePayloadTypeButDifferentFmtpLines) {
       inbound_codec_pt111_fec.payload_type, inbound_codec_pt111_fec));
   info_fec.receivers.emplace_back();
   info_fec.receivers[0].add_ssrc(321);
+  info_fec.receivers[0].packets_received = 123;
   info_fec.receivers[0].codec_payload_type =
       inbound_codec_pt111_fec.payload_type;
 
   // First two mids contain subsets, the third one contains all PTs.
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid1", "BundledTransport", info_nofec);
   pc_->AddVideoChannel("Mid2", "BundledTransport", info_fec);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   // Despite having the same PT we should see two codec stats because their FMTP
   // lines are different.
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   auto codec_stats = report->GetStatsOfType<RTCCodecStats>();
   EXPECT_EQ(codec_stats.size(), 2u);
 
@@ -1333,10 +1349,12 @@ TEST_F(RTCStatsCollectorTest, SamePayloadTypeButDifferentFmtpLines) {
   info_fec.receivers[0].local_stats[0].ssrc = 21;
   // Adding more m= sections that does have the same FMTP lines does not result
   // in duplicates.
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid3", "BundledTransport", info_nofec);
   pc_->AddVideoChannel("Mid4", "BundledTransport", info_fec);
-  stats_->stats_collector()->ClearCachedStatsReport();
-  report = stats_->GetStatsReport();
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
+  stats_->stats_collector().ClearCachedStatsReport();
+  report = stats_->GetStatsReport(main_thread_);
   codec_stats = report->GetStatsOfType<RTCCodecStats>();
   EXPECT_EQ(codec_stats.size(), 2u);
 
@@ -1344,7 +1362,7 @@ TEST_F(RTCStatsCollectorTest, SamePayloadTypeButDifferentFmtpLines) {
   // PT=112, useinbandfec=1
   RtpCodecParameters inbound_codec_pt112_fec;
   inbound_codec_pt112_fec.payload_type = 112;
-  inbound_codec_pt112_fec.kind = webrtc::MediaType::AUDIO;
+  inbound_codec_pt112_fec.kind = MediaType::AUDIO;
   inbound_codec_pt112_fec.name = "opus";
   inbound_codec_pt112_fec.clock_rate = 48000;
   inbound_codec_pt112_fec.parameters.insert(
@@ -1354,20 +1372,25 @@ TEST_F(RTCStatsCollectorTest, SamePayloadTypeButDifferentFmtpLines) {
       inbound_codec_pt112_fec.payload_type, inbound_codec_pt112_fec));
   info_fec_pt112.receivers.emplace_back();
   info_fec_pt112.receivers[0].add_ssrc(112);
+  info_fec_pt112.receivers[0].packets_received = 123;
   info_fec_pt112.receivers[0].codec_payload_type =
       inbound_codec_pt112_fec.payload_type;
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid5", "BundledTransport", info_fec_pt112);
-  stats_->stats_collector()->ClearCachedStatsReport();
-  report = stats_->GetStatsReport();
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
+  stats_->stats_collector().ClearCachedStatsReport();
+  report = stats_->GetStatsReport(main_thread_);
   codec_stats = report->GetStatsOfType<RTCCodecStats>();
   EXPECT_EQ(codec_stats.size(), 3u);
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCCertificateStatsMultiple) {
+TEST_P(RTCStatsCollectorTest, CollectRTCCertificateStatsMultiple) {
   const char kAudioTransport[] = "audio";
   const char kVideoTransport[] = "video";
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("audio", kAudioTransport);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   std::unique_ptr<CertificateInfo> audio_local_certinfo =
       CreateFakeCertificateAndInfoFromDers(
@@ -1380,7 +1403,9 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCertificateStatsMultiple) {
       kAudioTransport,
       audio_remote_certinfo->certificate->GetSSLCertificateChain().Clone());
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("video", kVideoTransport);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   std::unique_ptr<CertificateInfo> video_local_certinfo =
       CreateFakeCertificateAndInfoFromDers(
           std::vector<std::string>({"(local) video"}));
@@ -1392,17 +1417,20 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCertificateStatsMultiple) {
       kVideoTransport,
       video_remote_certinfo->certificate->GetSSLCertificateChain().Clone());
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   ExpectReportContainsCertificateInfo(report, *audio_local_certinfo);
   ExpectReportContainsCertificateInfo(report, *audio_remote_certinfo);
   ExpectReportContainsCertificateInfo(report, *video_local_certinfo);
   ExpectReportContainsCertificateInfo(report, *video_remote_certinfo);
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCCertificateStatsChain) {
+TEST_P(RTCStatsCollectorTest, CollectRTCCertificateStatsChain) {
   const char kTransportName[] = "transport";
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("audio", kTransportName);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   std::unique_ptr<CertificateInfo> local_certinfo =
       CreateFakeCertificateAndInfoFromDers(
@@ -1417,16 +1445,18 @@ TEST_F(RTCStatsCollectorTest, CollectRTCCertificateStatsChain) {
       kTransportName,
       remote_certinfo->certificate->GetSSLCertificateChain().Clone());
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   ExpectReportContainsCertificateInfo(report, *local_certinfo);
   ExpectReportContainsCertificateInfo(report, *remote_certinfo);
 }
 
-TEST_F(RTCStatsCollectorTest, CertificateStatsCache) {
+TEST_P(RTCStatsCollectorTest, CertificateStatsCache) {
   const char kTransportName[] = "transport";
-  ScopedFakeClock fake_clock;
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("audio", kTransportName);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   // Set local and remote cerificates.
   std::unique_ptr<CertificateInfo> initial_local_certinfo =
@@ -1440,7 +1470,8 @@ TEST_F(RTCStatsCollectorTest, CertificateStatsCache) {
   ASSERT_EQ(initial_local_certinfo->fingerprints.size(), 2u);
   ASSERT_EQ(initial_remote_certinfo->fingerprints.size(), 2u);
 
-  scoped_refptr<const RTCStatsReport> first_report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> first_report =
+      stats_->GetStatsReport(main_thread_);
   const auto* first_local_cert0 = GetCertificateStatsFromFingerprint(
       first_report, initial_local_certinfo->fingerprints[0]);
   const auto* first_local_cert1 = GetCertificateStatsFromFingerprint(
@@ -1453,10 +1484,10 @@ TEST_F(RTCStatsCollectorTest, CertificateStatsCache) {
   ASSERT_TRUE(first_local_cert1);
   ASSERT_TRUE(first_remote_cert0);
   ASSERT_TRUE(first_remote_cert1);
-  EXPECT_EQ(first_local_cert0->timestamp().us(), TimeMicros());
-  EXPECT_EQ(first_local_cert1->timestamp().us(), TimeMicros());
-  EXPECT_EQ(first_remote_cert0->timestamp().us(), TimeMicros());
-  EXPECT_EQ(first_remote_cert1->timestamp().us(), TimeMicros());
+  EXPECT_EQ(first_local_cert0->timestamp(), env_.clock().CurrentTime());
+  EXPECT_EQ(first_local_cert1->timestamp(), env_.clock().CurrentTime());
+  EXPECT_EQ(first_remote_cert0->timestamp(), env_.clock().CurrentTime());
+  EXPECT_EQ(first_remote_cert1->timestamp(), env_.clock().CurrentTime());
 
   // Replace all certificates.
   std::unique_ptr<CertificateInfo> updated_local_certinfo =
@@ -1478,8 +1509,9 @@ TEST_F(RTCStatsCollectorTest, CertificateStatsCache) {
 
   // Advance time to ensure a fresh stats report, but don't clear the
   // certificate stats cache.
-  fake_clock.AdvanceTime(TimeDelta::Seconds(1));
-  scoped_refptr<const RTCStatsReport> second_report = stats_->GetStatsReport();
+  time_controller_.AdvanceTime(TimeDelta::Seconds(1));
+  scoped_refptr<const RTCStatsReport> second_report =
+      stats_->GetStatsReport(main_thread_);
   // We expect to see the same certificates as before due to not clearing the
   // certificate cache.
   const auto* second_local_cert0 =
@@ -1504,10 +1536,10 @@ TEST_F(RTCStatsCollectorTest, CertificateStatsCache) {
   EXPECT_EQ(*second_remote_cert1->fingerprint,
             initial_remote_certinfo->fingerprints[1]);
   // But timestamps are up-to-date, because this is a fresh stats report.
-  EXPECT_EQ(second_local_cert0->timestamp().us(), TimeMicros());
-  EXPECT_EQ(second_local_cert1->timestamp().us(), TimeMicros());
-  EXPECT_EQ(second_remote_cert0->timestamp().us(), TimeMicros());
-  EXPECT_EQ(second_remote_cert1->timestamp().us(), TimeMicros());
+  EXPECT_EQ(second_local_cert0->timestamp(), env_.clock().CurrentTime());
+  EXPECT_EQ(second_local_cert1->timestamp(), env_.clock().CurrentTime());
+  EXPECT_EQ(second_remote_cert0->timestamp(), env_.clock().CurrentTime());
+  EXPECT_EQ(second_remote_cert1->timestamp(), env_.clock().CurrentTime());
   // The updated certificates are not part of the report yet.
   EXPECT_FALSE(GetCertificateStatsFromFingerprint(
       second_report, updated_local_certinfo->fingerprints[0]));
@@ -1519,8 +1551,9 @@ TEST_F(RTCStatsCollectorTest, CertificateStatsCache) {
       second_report, updated_remote_certinfo->fingerprints[1]));
 
   // Clear the cache, including the cached certificates.
-  stats_->stats_collector()->ClearCachedStatsReport();
-  scoped_refptr<const RTCStatsReport> third_report = stats_->GetStatsReport();
+  stats_->stats_collector().ClearCachedStatsReport();
+  scoped_refptr<const RTCStatsReport> third_report =
+      stats_->GetStatsReport(main_thread_);
   // Now the old certificates stats should be deleted.
   EXPECT_FALSE(third_report->Get(first_local_cert0->id()));
   EXPECT_FALSE(third_report->Get(first_local_cert1->id()));
@@ -1537,7 +1570,7 @@ TEST_F(RTCStatsCollectorTest, CertificateStatsCache) {
       third_report, updated_remote_certinfo->fingerprints[1]));
 }
 
-TEST_F(RTCStatsCollectorTest, CollectTwoRTCDataChannelStatsWithPendingId) {
+TEST_P(RTCStatsCollectorTest, CollectTwoRTCDataChannelStatsWithPendingId) {
   // Note: The test assumes data channel IDs are predictable.
   // This is not a safe assumption, but in order to make it work for
   // the test, we reset the ID allocator at test start.
@@ -1549,7 +1582,8 @@ TEST_F(RTCStatsCollectorTest, CollectTwoRTCDataChannelStatsWithPendingId) {
       data_channel_controller_->weak_ptr(), /*id=*/-1,
       DataChannelInterface::kConnecting));
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   RTCDataChannelStats expected_data_channel0("D0", Timestamp::Zero());
   // Default values from MockDataChannel.
   expected_data_channel0.label = "MockSctpDataChannel";
@@ -1566,7 +1600,7 @@ TEST_F(RTCStatsCollectorTest, CollectTwoRTCDataChannelStatsWithPendingId) {
       report->Get(expected_data_channel0.id())->cast_to<RTCDataChannelStats>());
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCDataChannelStats) {
+TEST_P(RTCStatsCollectorTest, CollectRTCDataChannelStats) {
   // Note: The test assumes data channel IDs are predictable.
   // This is not a safe assumption, but in order to make it work for
   // the test, we reset the ID allocator at test start.
@@ -1623,7 +1657,8 @@ TEST_F(RTCStatsCollectorTest, CollectRTCDataChannelStats) {
   expected_data_channel3.messages_received = 15;
   expected_data_channel3.bytes_received = 16;
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   ASSERT_TRUE(report->Get(expected_data_channel0.id()));
   EXPECT_EQ(
@@ -1643,7 +1678,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCDataChannelStats) {
       report->Get(expected_data_channel3.id())->cast_to<RTCDataChannelStats>());
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidateStats) {
+TEST_P(RTCStatsCollectorTest, CollectRTCIceCandidateStats) {
   // Candidates in the first transport stats.
   std::unique_ptr<Candidate> a_local_host = CreateFakeCandidate(
       "1.2.3.4", 5, "a_local_host's protocol", ADAPTER_TYPE_VPN,
@@ -1662,6 +1697,28 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidateStats) {
   expected_a_local_host.network_adapter_type = "ethernet";
   expected_a_local_host.foundation = "foundationIsAString";
   expected_a_local_host.username_fragment = "iceusernamefragment";
+
+  std::unique_ptr<Candidate> a_local_tcp_slice =
+      CreateFakeCandidate("1.2.3.4", 5, "tcp", ADAPTER_TYPE_VPN,
+                          IceCandidateType::kHost, 0, ADAPTER_TYPE_ETHERNET);
+  a_local_tcp_slice->set_network_slice(NetworkSlice::UNIFIED_COMMUNICATIONS);
+  a_local_tcp_slice->set_tcptype("a_local_tcp_slice's tcptype");
+  RTCLocalIceCandidateStats expected_a_local_tcp_slice(
+      "I" + a_local_tcp_slice->id(), Timestamp::Zero());
+  expected_a_local_tcp_slice.transport_id = "Ta0";
+  expected_a_local_tcp_slice.network_type = "vpn";
+  expected_a_local_tcp_slice.ip = "1.2.3.4";
+  expected_a_local_tcp_slice.address = "1.2.3.4";
+  expected_a_local_tcp_slice.port = 5;
+  expected_a_local_tcp_slice.protocol = "tcp";
+  expected_a_local_tcp_slice.candidate_type = "host";
+  expected_a_local_tcp_slice.priority = 0;
+  expected_a_local_tcp_slice.vpn = true;
+  expected_a_local_tcp_slice.network_adapter_type = "ethernet";
+  expected_a_local_tcp_slice.foundation = "foundationIsAString";
+  expected_a_local_tcp_slice.username_fragment = "iceusernamefragment";
+  expected_a_local_tcp_slice.tcp_type = "a_local_tcp_slice's tcptype";
+  expected_a_local_tcp_slice.network_slice = "unified-communications";
 
   std::unique_ptr<Candidate> a_remote_srflx =
       CreateFakeCandidate("6.7.8.9", 10, "remote_srflx's protocol",
@@ -1837,8 +1894,12 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidateStats) {
       .remote_candidate = *a_remote_relay;
   a_transport_channel_stats.ice_transport_stats.candidate_stats_list.push_back(
       CandidateStats(*a_local_host_not_paired));
+  a_transport_channel_stats.ice_transport_stats.candidate_stats_list.push_back(
+      CandidateStats(*a_local_tcp_slice));
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("audio", "a");
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   pc_->SetTransportStats("a", a_transport_channel_stats);
 
   TransportChannelStats b_transport_channel_stats;
@@ -1849,14 +1910,22 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidateStats) {
   b_transport_channel_stats.ice_transport_stats.connection_infos[0]
       .remote_candidate = *b_remote;
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("video", "b");
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   pc_->SetTransportStats("b", b_transport_channel_stats);
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   ASSERT_TRUE(report->Get(expected_a_local_host.id()));
   EXPECT_EQ(expected_a_local_host, report->Get(expected_a_local_host.id())
                                        ->cast_to<RTCLocalIceCandidateStats>());
+
+  ASSERT_TRUE(report->Get(expected_a_local_tcp_slice.id()));
+  EXPECT_EQ(expected_a_local_tcp_slice,
+            report->Get(expected_a_local_tcp_slice.id())
+                ->cast_to<RTCLocalIceCandidateStats>());
 
   ASSERT_TRUE(report->Get(expected_a_local_host_not_paired.id()));
   EXPECT_EQ(expected_a_local_host_not_paired,
@@ -1892,7 +1961,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidateStats) {
   EXPECT_TRUE(report->Get("Tb0"));
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidatePairStats) {
+TEST_P(RTCStatsCollectorTest, CollectRTCIceCandidatePairStats) {
   const char kTransportName[] = "transport";
 
   std::unique_ptr<Candidate> local_candidate =
@@ -1935,10 +2004,13 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidatePairStats) {
   transport_channel_stats.ice_transport_stats.connection_infos.push_back(
       connection_info);
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("video", kTransportName);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   pc_->SetTransportStats(kTransportName, transport_channel_stats);
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCIceCandidatePairStats expected_pair(
       "CP" + local_candidate->id() + "_" + remote_candidate->id(),
@@ -1981,7 +2053,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidatePairStats) {
   transport_channel_stats.ice_transport_stats.connection_infos[0].nominated =
       true;
   pc_->SetTransportStats(kTransportName, transport_channel_stats);
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
   expected_pair.nominated = true;
   ASSERT_TRUE(report->Get(expected_pair.id()));
   EXPECT_EQ(
@@ -1995,7 +2067,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidatePairStats) {
   transport_channel_stats.ice_transport_stats.connection_infos[0]
       .current_round_trip_time_ms = 1337;
   pc_->SetTransportStats(kTransportName, transport_channel_stats);
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
   expected_pair.total_round_trip_time = 7.331;
   expected_pair.current_round_trip_time = 1.337;
   ASSERT_TRUE(report->Get(expected_pair.id()));
@@ -2008,7 +2080,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidatePairStats) {
   transport_channel_stats.ice_transport_stats.connection_infos[0]
       .best_connection = true;
   pc_->SetTransportStats(kTransportName, transport_channel_stats);
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
   // |expected_pair.available_[outgoing/incoming]_bitrate| should still be
   // undefined because bandwidth is not set.
   ASSERT_TRUE(report->Get(expected_pair.id()));
@@ -2024,7 +2096,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidatePairStats) {
   const int kRecvBandwidth = 999;
   call_stats.recv_bandwidth_bps = kRecvBandwidth;
   pc_->SetCallStats(call_stats);
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
   expected_pair.available_outgoing_bitrate = kSendBandwidth;
   expected_pair.available_incoming_bitrate = kRecvBandwidth;
   ASSERT_TRUE(report->Get(expected_pair.id()));
@@ -2071,9 +2143,10 @@ TEST_F(RTCStatsCollectorTest, CollectRTCIceCandidatePairStats) {
                 ->cast_to<RTCRemoteIceCandidateStats>());
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCPeerConnectionStats) {
+TEST_P(RTCStatsCollectorTest, CollectRTCPeerConnectionStats) {
   {
-    scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+    scoped_refptr<const RTCStatsReport> report =
+        stats_->GetStatsReport(main_thread_);
     RTCPeerConnectionStats expected("P", report->timestamp());
     expected.data_channels_opened = 0;
     expected.data_channels_closed = 0;
@@ -2081,22 +2154,27 @@ TEST_F(RTCStatsCollectorTest, CollectRTCPeerConnectionStats) {
     EXPECT_EQ(expected, report->Get("P")->cast_to<RTCPeerConnectionStats>());
   }
 
+  ScopedTaskSafety signaling_safety;
+
   FakeDataChannelController controller(pc_->network_thread());
   scoped_refptr<SctpDataChannel> dummy_channel_a = SctpDataChannel::Create(
       controller.weak_ptr(), "DummyChannelA", false, InternalDataChannelInit(),
-      Thread::Current(), Thread::Current());
+      std::nullopt, signaling_safety.flag(), Thread::Current(),
+      Thread::Current());
   scoped_refptr<SctpDataChannel> dummy_channel_b = SctpDataChannel::Create(
       controller.weak_ptr(), "DummyChannelB", false, InternalDataChannelInit(),
-      Thread::Current(), Thread::Current());
+      std::nullopt, signaling_safety.flag(), Thread::Current(),
+      Thread::Current());
 
-  stats_->stats_collector()->OnSctpDataChannelStateChanged(
+  stats_->stats_collector().OnSctpDataChannelStateChanged(
       dummy_channel_a->internal_id(), DataChannelInterface::DataState::kOpen);
   // Closing a channel that is not opened should not affect the counts.
-  stats_->stats_collector()->OnSctpDataChannelStateChanged(
+  stats_->stats_collector().OnSctpDataChannelStateChanged(
       dummy_channel_b->internal_id(), DataChannelInterface::DataState::kClosed);
 
   {
-    scoped_refptr<const RTCStatsReport> report = stats_->GetFreshStatsReport();
+    scoped_refptr<const RTCStatsReport> report =
+        stats_->GetFreshStatsReport(main_thread_);
     RTCPeerConnectionStats expected("P", report->timestamp());
     expected.data_channels_opened = 1;
     expected.data_channels_closed = 0;
@@ -2104,13 +2182,14 @@ TEST_F(RTCStatsCollectorTest, CollectRTCPeerConnectionStats) {
     EXPECT_EQ(expected, report->Get("P")->cast_to<RTCPeerConnectionStats>());
   }
 
-  stats_->stats_collector()->OnSctpDataChannelStateChanged(
+  stats_->stats_collector().OnSctpDataChannelStateChanged(
       dummy_channel_b->internal_id(), DataChannelInterface::DataState::kOpen);
-  stats_->stats_collector()->OnSctpDataChannelStateChanged(
+  stats_->stats_collector().OnSctpDataChannelStateChanged(
       dummy_channel_b->internal_id(), DataChannelInterface::DataState::kClosed);
 
   {
-    scoped_refptr<const RTCStatsReport> report = stats_->GetFreshStatsReport();
+    scoped_refptr<const RTCStatsReport> report =
+        stats_->GetFreshStatsReport(main_thread_);
     RTCPeerConnectionStats expected("P", report->timestamp());
     expected.data_channels_opened = 2;
     expected.data_channels_closed = 1;
@@ -2120,11 +2199,12 @@ TEST_F(RTCStatsCollectorTest, CollectRTCPeerConnectionStats) {
 
   // Re-opening a data channel (or opening a new data channel that is re-using
   // the same address in memory) should increase the opened count.
-  stats_->stats_collector()->OnSctpDataChannelStateChanged(
+  stats_->stats_collector().OnSctpDataChannelStateChanged(
       dummy_channel_b->internal_id(), DataChannelInterface::DataState::kOpen);
 
   {
-    scoped_refptr<const RTCStatsReport> report = stats_->GetFreshStatsReport();
+    scoped_refptr<const RTCStatsReport> report =
+        stats_->GetFreshStatsReport(main_thread_);
     RTCPeerConnectionStats expected("P", report->timestamp());
     expected.data_channels_opened = 3;
     expected.data_channels_closed = 1;
@@ -2132,13 +2212,14 @@ TEST_F(RTCStatsCollectorTest, CollectRTCPeerConnectionStats) {
     EXPECT_EQ(expected, report->Get("P")->cast_to<RTCPeerConnectionStats>());
   }
 
-  stats_->stats_collector()->OnSctpDataChannelStateChanged(
+  stats_->stats_collector().OnSctpDataChannelStateChanged(
       dummy_channel_a->internal_id(), DataChannelInterface::DataState::kClosed);
-  stats_->stats_collector()->OnSctpDataChannelStateChanged(
+  stats_->stats_collector().OnSctpDataChannelStateChanged(
       dummy_channel_b->internal_id(), DataChannelInterface::DataState::kClosed);
 
   {
-    scoped_refptr<const RTCStatsReport> report = stats_->GetFreshStatsReport();
+    scoped_refptr<const RTCStatsReport> report =
+        stats_->GetFreshStatsReport(main_thread_);
     RTCPeerConnectionStats expected("P", report->timestamp());
     expected.data_channels_opened = 3;
     expected.data_channels_closed = 3;
@@ -2147,7 +2228,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCPeerConnectionStats) {
   }
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio) {
+TEST_P(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio) {
   VoiceMediaInfo voice_media_info;
 
   voice_media_info.receivers.push_back(VoiceReceiverInfo());
@@ -2156,6 +2237,8 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio) {
   voice_media_info.receivers[0].packets_lost = -1;  // Signed per RFC3550
   voice_media_info.receivers[0].packets_discarded = 7788;
   voice_media_info.receivers[0].packets_received = 2;
+  voice_media_info.receivers[0].packets_received_with_ect1 = 7;
+  voice_media_info.receivers[0].packets_received_with_ce = 5;
   voice_media_info.receivers[0].nacks_sent = 5;
   voice_media_info.receivers[0].fec_packets_discarded = 5566;
   voice_media_info.receivers[0].fec_packets_received = 6677;
@@ -2186,23 +2269,31 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio) {
 
   RtpCodecParameters codec_parameters;
   codec_parameters.payload_type = 42;
-  codec_parameters.kind = webrtc::MediaType::AUDIO;
+  codec_parameters.kind = MediaType::AUDIO;
   codec_parameters.name = "dummy";
   codec_parameters.clock_rate = 0;
   voice_media_info.receive_codecs.insert(
       std::make_pair(codec_parameters.payload_type, codec_parameters));
 
+  Call::Stats call_stats;
+  call_stats.sent_ccfb_stats_per_ssrc[1] = {
+      .num_packets_reported_lost = 222, .num_packets_reported_recovered = 200};
+  pc_->SetCallStats(call_stats);
+
+  stats_->SetupRemoteTrackAndReceiver(MediaType::AUDIO, "RemoteAudioTrackID",
+                                      1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   auto voice_media_channels =
       pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
-  stats_->SetupRemoteTrackAndReceiver(
-      webrtc::MediaType::AUDIO, "RemoteAudioTrackID", "RemoteStreamId", 1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   // Needed for playoutId to be populated.
   pc_->SetAudioDeviceStats(AudioDeviceModule::Stats());
   pc_->GetTransceiversInternal()[0]->internal()->set_current_direction(
       RtpTransceiverDirection::kSendRecv);
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCInboundRtpStreamStats expected_audio("ITTransportName1A1",
                                           report->timestamp());
@@ -2213,6 +2304,10 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio) {
   expected_audio.transport_id = "TTransportName1";
   expected_audio.codec_id = "CITTransportName1_42";
   expected_audio.packets_received = 2;
+  expected_audio.packets_received_with_ect1 = 7;
+  expected_audio.packets_received_with_ce = 5;
+  expected_audio.packets_reported_as_lost = 222;
+  expected_audio.packets_reported_as_lost_but_recovered = 200;
   expected_audio.nack_count = 5;
   expected_audio.fec_packets_discarded = 5566;
   expected_audio.fec_packets_received = 6677;
@@ -2256,7 +2351,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio) {
   voice_media_channels.first->SetStats(voice_media_info);
   voice_media_channels.second->SetStats(voice_media_info);
 
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
 
   ASSERT_TRUE(report->Get(expected_audio.id()));
   EXPECT_EQ(
@@ -2266,16 +2361,19 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio) {
   EXPECT_TRUE(report->Get(*expected_audio.codec_id));
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio_PlayoutId) {
+TEST_P(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio_PlayoutId) {
   VoiceMediaInfo voice_media_info;
 
   voice_media_info.receivers.push_back(VoiceReceiverInfo());
   voice_media_info.receivers[0].local_stats.push_back(SsrcReceiverInfo());
   voice_media_info.receivers[0].local_stats[0].ssrc = 1;
+  voice_media_info.receivers[0].packets_received = 123;
 
+  stats_->SetupRemoteTrackAndReceiver(MediaType::AUDIO, "RemoteAudioTrackID",
+                                      1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
-  stats_->SetupRemoteTrackAndReceiver(
-      webrtc::MediaType::AUDIO, "RemoteAudioTrackID", "RemoteStreamId", 1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   // Needed for playoutId to be populated.
   pc_->SetAudioDeviceStats(AudioDeviceModule::Stats());
 
@@ -2283,32 +2381,38 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Audio_PlayoutId) {
     // We do not expect a playout id when only sending.
     pc_->GetTransceiversInternal()[0]->internal()->set_current_direction(
         RtpTransceiverDirection::kSendOnly);
-    scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+    scoped_refptr<const RTCStatsReport> report =
+        stats_->GetStatsReport(main_thread_);
     ASSERT_TRUE(report->Get("ITTransportName1A1"));
     auto stats =
         report->Get("ITTransportName1A1")->cast_to<RTCInboundRtpStreamStats>();
     ASSERT_FALSE(stats.playout_id.has_value());
+    EXPECT_TRUE(report->GetStatsOfType<RTCAudioPlayoutStats>().empty());
   }
   {
     // We do expect a playout id when receiving.
     pc_->GetTransceiversInternal()[0]->internal()->set_current_direction(
         RtpTransceiverDirection::kRecvOnly);
-    scoped_refptr<const RTCStatsReport> report = stats_->GetFreshStatsReport();
+    scoped_refptr<const RTCStatsReport> report =
+        stats_->GetFreshStatsReport(main_thread_);
     ASSERT_TRUE(report->Get("ITTransportName1A1"));
     auto stats =
         report->Get("ITTransportName1A1")->cast_to<RTCInboundRtpStreamStats>();
     ASSERT_TRUE(stats.playout_id.has_value());
     EXPECT_EQ(*stats.playout_id, "AP");
+    EXPECT_EQ(report->GetStatsOfType<RTCAudioPlayoutStats>().size(), 1u);
   }
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Video) {
+TEST_P(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Video) {
   VideoMediaInfo video_media_info;
 
   video_media_info.receivers.push_back(VideoReceiverInfo());
   video_media_info.receivers[0].local_stats.push_back(SsrcReceiverInfo());
   video_media_info.receivers[0].local_stats[0].ssrc = 1;
   video_media_info.receivers[0].packets_received = 2;
+  video_media_info.receivers[0].packets_received_with_ect1 = 7;
+  video_media_info.receivers[0].packets_received_with_ce = 5;
   video_media_info.receivers[0].packets_lost = 42;
   video_media_info.receivers[0].payload_bytes_received = 3;
   video_media_info.receivers[0].header_and_padding_bytes_received = 12;
@@ -2361,18 +2465,26 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Video) {
 
   RtpCodecParameters codec_parameters;
   codec_parameters.payload_type = 42;
-  codec_parameters.kind = webrtc::MediaType::VIDEO;
+  codec_parameters.kind = MediaType::VIDEO;
   codec_parameters.name = "dummy";
   codec_parameters.clock_rate = 0;
   video_media_info.receive_codecs.insert(
       std::make_pair(codec_parameters.payload_type, codec_parameters));
 
+  Call::Stats call_stats;
+  call_stats.sent_ccfb_stats_per_ssrc[1] = {
+      .num_packets_reported_lost = 222, .num_packets_reported_recovered = 200};
+  pc_->SetCallStats(call_stats);
+
+  stats_->SetupRemoteTrackAndReceiver(MediaType::VIDEO, "RemoteVideoTrackID",
+                                      1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   auto video_media_channels =
       pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
-  stats_->SetupRemoteTrackAndReceiver(
-      webrtc::MediaType::VIDEO, "RemoteVideoTrackID", "RemoteStreamId", 1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCInboundRtpStreamStats expected_video("ITTransportName1V1",
                                           report->timestamp());
@@ -2386,6 +2498,10 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Video) {
   expected_video.pli_count = 6;
   expected_video.nack_count = 7;
   expected_video.packets_received = 2;
+  expected_video.packets_received_with_ect1 = 7;
+  expected_video.packets_received_with_ce = 5;
+  expected_video.packets_reported_as_lost = 222;
+  expected_video.packets_reported_as_lost_but_recovered = 200;
   expected_video.bytes_received = 3;
   expected_video.header_bytes_received = 12;
   expected_video.packets_lost = 42;
@@ -2450,7 +2566,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Video) {
   video_media_channels.first->SetStats(video_media_info);
   video_media_channels.second->SetStats(video_media_info);
 
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
 
   ASSERT_TRUE(report->Get(expected_video.id()));
   EXPECT_EQ(
@@ -2460,7 +2576,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCInboundRtpStreamStats_Video) {
   EXPECT_TRUE(report->Get(*expected_video.codec_id));
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCAudioPlayoutStats) {
+TEST_P(RTCStatsCollectorTest, CollectRTCAudioPlayoutStats) {
   AudioDeviceModule::Stats audio_device_stats;
   audio_device_stats.synthesized_samples_duration_s = 1;
   audio_device_stats.synthesized_samples_events = 2;
@@ -2469,11 +2585,14 @@ TEST_F(RTCStatsCollectorTest, CollectRTCAudioPlayoutStats) {
   audio_device_stats.total_playout_delay_s = 5;
   pc_->SetAudioDeviceStats(audio_device_stats);
 
+  stats_->SetupRemoteTrackAndReceiver(MediaType::AUDIO, "RemoteAudioTrackID",
+                                      1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("AudioMid", "TransportName", {});
-  stats_->SetupRemoteTrackAndReceiver(
-      webrtc::MediaType::AUDIO, "RemoteAudioTrackID", "RemoteStreamId", 1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   auto stats_of_track_type = report->GetStatsOfType<RTCAudioPlayoutStats>();
   ASSERT_EQ(1U, stats_of_track_type.size());
 
@@ -2490,12 +2609,13 @@ TEST_F(RTCStatsCollectorTest, CollectRTCAudioPlayoutStats) {
             expected_stats);
 }
 
-TEST_F(RTCStatsCollectorTest, CollectGoogTimingFrameInfo) {
+TEST_P(RTCStatsCollectorTest, CollectGoogTimingFrameInfo) {
   VideoMediaInfo video_media_info;
 
   video_media_info.receivers.push_back(VideoReceiverInfo());
   video_media_info.receivers[0].local_stats.push_back(SsrcReceiverInfo());
   video_media_info.receivers[0].local_stats[0].ssrc = 1;
+  video_media_info.receivers[0].packets_received = 123;
   TimingFrameInfo timing_frame_info;
   timing_frame_info.rtp_timestamp = 1;
   timing_frame_info.capture_time_ms = 2;
@@ -2513,11 +2633,14 @@ TEST_F(RTCStatsCollectorTest, CollectGoogTimingFrameInfo) {
   timing_frame_info.flags = 14;
   video_media_info.receivers[0].timing_frame_info = timing_frame_info;
 
+  stats_->SetupRemoteTrackAndReceiver(MediaType::VIDEO, "RemoteVideoTrackID",
+                                      1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVideoChannel("Mid0", "Transport0", video_media_info);
-  stats_->SetupRemoteTrackAndReceiver(
-      webrtc::MediaType::VIDEO, "RemoteVideoTrackID", "RemoteStreamId", 1);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   auto inbound_rtps = report->GetStatsOfType<RTCInboundRtpStreamStats>();
   ASSERT_EQ(inbound_rtps.size(), 1u);
   ASSERT_TRUE(inbound_rtps[0]->goog_timing_frame_info.has_value());
@@ -2525,13 +2648,14 @@ TEST_F(RTCStatsCollectorTest, CollectGoogTimingFrameInfo) {
             "1,2,3,4,5,6,7,8,9,10,11,12,13,1,0");
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Audio) {
+TEST_P(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Audio) {
   VoiceMediaInfo voice_media_info;
 
   voice_media_info.senders.push_back(VoiceSenderInfo());
   voice_media_info.senders[0].local_stats.push_back(SsrcSenderInfo());
   voice_media_info.senders[0].local_stats[0].ssrc = 1;
   voice_media_info.senders[0].packets_sent = 2;
+  voice_media_info.senders[0].packets_sent_with_ect1 = 2;
   voice_media_info.senders[0].total_packet_send_delay = TimeDelta::Seconds(1);
   voice_media_info.senders[0].retransmitted_packets_sent = 20;
   voice_media_info.senders[0].payload_bytes_sent = 3;
@@ -2544,18 +2668,20 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Audio) {
 
   RtpCodecParameters codec_parameters;
   codec_parameters.payload_type = 42;
-  codec_parameters.kind = webrtc::MediaType::AUDIO;
+  codec_parameters.kind = MediaType::AUDIO;
   codec_parameters.name = "dummy";
   codec_parameters.clock_rate = 0;
   voice_media_info.send_codecs.insert(
       std::make_pair(codec_parameters.payload_type, codec_parameters));
 
-  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
-  stats_->SetupLocalTrackAndSender(webrtc::MediaType::AUDIO,
-                                   "LocalAudioTrackID", 1, true,
+  stats_->SetupLocalTrackAndSender(MediaType::AUDIO, "LocalAudioTrackID", 1,
                                    /*attachment_id=*/50);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCOutboundRtpStreamStats expected_audio("OTTransportName1A1",
                                            report->timestamp());
@@ -2567,6 +2693,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Audio) {
   expected_audio.transport_id = "TTransportName1";
   expected_audio.codec_id = "COTTransportName1_42";
   expected_audio.packets_sent = 2;
+  expected_audio.packets_sent_with_ect1 = 2;
   expected_audio.total_packet_send_delay = 1;
   expected_audio.retransmitted_packets_sent = 20;
   expected_audio.bytes_sent = 3;
@@ -2589,7 +2716,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Audio) {
   EXPECT_TRUE(report->Get(*expected_audio.codec_id));
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
+TEST_P(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   VideoMediaInfo video_media_info;
 
   video_media_info.senders.push_back(VideoSenderInfo());
@@ -2601,6 +2728,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   video_media_info.senders[0].plis_received = 3;
   video_media_info.senders[0].nacks_received = 4;
   video_media_info.senders[0].packets_sent = 5;
+  video_media_info.senders[0].packets_sent_with_ect1 = 3;
   video_media_info.senders[0].retransmitted_packets_sent = 50;
   video_media_info.senders[0].payload_bytes_sent = 6;
   video_media_info.senders[0].header_and_padding_bytes_sent = 12;
@@ -2609,7 +2737,6 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   video_media_info.senders[0].frames_encoded = 8;
   video_media_info.senders[0].key_frames_encoded = 3;
   video_media_info.senders[0].total_encode_time_ms = 9000;
-  video_media_info.senders[0].total_encoded_bytes_target = 1234;
   video_media_info.senders[0].total_packet_send_delay = TimeDelta::Seconds(10);
   video_media_info.senders[0].quality_limitation_reason =
       QualityLimitationReason::kBandwidth;
@@ -2618,6 +2745,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
       300;
   video_media_info.senders[0].quality_limitation_resolution_changes = 56u;
   video_media_info.senders[0].qp_sum = std::nullopt;
+  video_media_info.senders[0].psnr_measurements = 0;
   video_media_info.senders[0].content_type = VideoContentType::UNSPECIFIED;
   video_media_info.senders[0].encoder_implementation_name = std::nullopt;
   video_media_info.senders[0].power_efficient_encoder = false;
@@ -2633,7 +2761,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   video_media_info.aggregated_senders.push_back(video_media_info.senders[0]);
   RtpCodecParameters codec_parameters;
   codec_parameters.payload_type = 42;
-  codec_parameters.kind = webrtc::MediaType::AUDIO;
+  codec_parameters.kind = MediaType::AUDIO;
   codec_parameters.name = "dummy";
   codec_parameters.clock_rate = 0;
   video_media_info.send_codecs.insert(
@@ -2645,18 +2773,29 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   video_media_info.senders[1].rid = "h";
   video_media_info.senders[1].encoding_index = 1;
 
+  auto video_sender =
+      stats_->SetupLocalTrackAndSender(MediaType::VIDEO, "LocalVideoTrackID", 1,
+                                       /*attachment_id=*/50);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   auto video_media_channels =
       pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
-  stats_->SetupLocalTrackAndSender(webrtc::MediaType::VIDEO,
-                                   "LocalVideoTrackID", 1, true,
-                                   /*attachment_id=*/50);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  // Set up the fake video channel to return the expected RtpParameters
+  // containing both simulcast encodings for the primary SSRC.
+  StreamParams sp;
+  sp.add_ssrc(1);
+  sp.add_ssrc(2);
+  sp.ssrc_groups.push_back(SsrcGroup(kSimSsrcGroupSemantics, {1, 2}));
+  video_media_channels.first->AddSendStream(sp);
+
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   auto stats_of_my_type = report->GetStatsOfType<RTCOutboundRtpStreamStats>();
   ASSERT_EQ(2U, stats_of_my_type.size());
   std::string id_of_first_ssrc;
-  for (const auto* outbound_rtp : stats_of_my_type) {
+  for (const RTCOutboundRtpStreamStats* outbound_rtp : stats_of_my_type) {
     if (outbound_rtp->ssrc.value_or(0) == 1) {
       id_of_first_ssrc = outbound_rtp->id();
       break;
@@ -2678,6 +2817,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   expected_video.pli_count = 3;
   expected_video.nack_count = 4;
   expected_video.packets_sent = 5;
+  expected_video.packets_sent_with_ect1 = 3;
   expected_video.retransmitted_packets_sent = 50;
   expected_video.bytes_sent = 6;
   expected_video.header_bytes_sent = 12;
@@ -2685,7 +2825,6 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   expected_video.frames_encoded = 8;
   expected_video.key_frames_encoded = 3;
   expected_video.total_encode_time = 9.0;
-  expected_video.total_encoded_bytes_target = 1234;
   expected_video.total_packet_send_delay = 10.0;
   expected_video.quality_limitation_reason = "bandwidth";
   expected_video.quality_limitation_durations = std::map<std::string, double>{
@@ -2703,6 +2842,8 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   expected_video.rtx_ssrc = 4404;
   // `expected_video.content_type` should be undefined.
   // `expected_video.qp_sum` should be undefined.
+  // `expected_video.psnr_sum` should be undefined.
+  // `expected_video.psnr_measurements` should be undefined.
   // `expected_video.encoder_implementation` should be undefined.
   ASSERT_TRUE(report->Get(expected_video.id()));
 
@@ -2710,9 +2851,28 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
       report->Get(expected_video.id())->cast_to<RTCOutboundRtpStreamStats>(),
       expected_video);
 
+  // Find the sub-stats for the second simulcast outbound RTP stream and verify
+  // that its `media_source_id` is set.
+  std::string id_of_second_ssrc;
+  for (const RTCOutboundRtpStreamStats* outbound_rtp : stats_of_my_type) {
+    if (outbound_rtp->ssrc.value_or(0) == 2) {
+      id_of_second_ssrc = outbound_rtp->id();
+      break;
+    }
+  }
+  ASSERT_TRUE(report->Get(id_of_second_ssrc));
+  auto& second_video =
+      report->Get(id_of_second_ssrc)->cast_to<RTCOutboundRtpStreamStats>();
+  EXPECT_TRUE(second_video.media_source_id.has_value());
+  EXPECT_EQ(*second_video.media_source_id, "SV50");
+
   // Set previously undefined values and "GetStats" again.
   video_media_info.senders[0].qp_sum = 9;
   expected_video.qp_sum = 9;
+  video_media_info.senders[0].psnr_sum = {.y = 29, .u = 30, .v = 31};
+  video_media_info.senders[0].psnr_measurements = 1;
+  expected_video.psnr_sum = {{"y", 29}, {"u", 30}, {"v", 31}};
+  expected_video.psnr_measurements = 1;
   video_media_info.senders[0].content_type = VideoContentType::SCREENSHARE;
   expected_video.content_type = "screenshare";
   video_media_info.senders[0].encoder_implementation_name = "libfooencoder";
@@ -2723,7 +2883,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   video_media_channels.first->SetStats(video_media_info);
   video_media_channels.second->SetStats(video_media_info);
 
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
 
   ASSERT_TRUE(report->Get(expected_video.id()));
   EXPECT_EQ(
@@ -2733,10 +2893,12 @@ TEST_F(RTCStatsCollectorTest, CollectRTCOutboundRtpStreamStats_Video) {
   EXPECT_TRUE(report->Get(*expected_video.codec_id));
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCTransportStats) {
+TEST_P(RTCStatsCollectorTest, CollectRTCTransportStats) {
   const char kTransportName[] = "transport";
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("audio", kTransportName);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   std::unique_ptr<Candidate> rtp_local_candidate =
       CreateFakeCandidate("42.42.42.42", 42, "protocol", ADAPTER_TYPE_WIFI,
@@ -2776,7 +2938,8 @@ TEST_F(RTCStatsCollectorTest, CollectRTCTransportStats) {
   pc_->SetTransportStats(kTransportName, {rtp_transport_channel_stats});
 
   // Get stats without RTCP, an active connection or certificates.
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCTransportStats expected_rtp_transport(
       "Ttransport" + absl::StrCat(ICE_CANDIDATE_COMPONENT_RTP),
@@ -2823,7 +2986,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCTransportStats) {
                                           rtcp_transport_channel_stats});
 
   // Get stats with RTCP and without an active connection or certificates.
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
 
   RTCTransportStats expected_rtcp_transport(
       "Ttransport" + absl::StrCat(ICE_CANDIDATE_COMPONENT_RTCP),
@@ -2855,7 +3018,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCTransportStats) {
   pc_->SetTransportStats(kTransportName, {rtp_transport_channel_stats,
                                           rtcp_transport_channel_stats});
 
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
 
   expected_rtcp_transport.selected_candidate_pair_id =
       "CP" + rtcp_local_candidate->id() + "_" + rtcp_remote_candidate->id();
@@ -2880,7 +3043,7 @@ TEST_F(RTCStatsCollectorTest, CollectRTCTransportStats) {
       kTransportName,
       remote_certinfo->certificate->GetSSLCertificateChain().Clone());
 
-  report = stats_->GetFreshStatsReport();
+  report = stats_->GetFreshStatsReport(main_thread_);
 
   expected_rtp_transport.local_certificate_id =
       "CF" + local_certinfo->fingerprints[0];
@@ -2902,10 +3065,12 @@ TEST_F(RTCStatsCollectorTest, CollectRTCTransportStats) {
       report->Get(expected_rtcp_transport.id())->cast_to<RTCTransportStats>());
 }
 
-TEST_F(RTCStatsCollectorTest, CollectRTCTransportStatsWithCrypto) {
+TEST_P(RTCStatsCollectorTest, CollectRTCTransportStatsWithCrypto) {
   const char kTransportName[] = "transport";
 
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddVoiceChannel("audio", kTransportName);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   std::unique_ptr<Candidate> rtp_local_candidate =
       CreateFakeCandidate("42.42.42.42", 42, "protocol", ADAPTER_TYPE_WIFI,
@@ -2932,21 +3097,26 @@ TEST_F(RTCStatsCollectorTest, CollectRTCTransportStatsWithCrypto) {
   rtp_transport_channel_stats.dtls_state = DtlsTransportState::kConnected;
   rtp_transport_channel_stats.ice_transport_stats
       .selected_candidate_pair_changes = 1;
-  rtp_transport_channel_stats.ssl_version_bytes = 0x0203;
-  rtp_transport_channel_stats.dtls_role = SSL_CLIENT;
   rtp_transport_channel_stats.ice_transport_stats.ice_role =
       ICEROLE_CONTROLLING;
   rtp_transport_channel_stats.ice_transport_stats.ice_local_username_fragment =
       "thelocalufrag";
   rtp_transport_channel_stats.ice_transport_stats.ice_state =
       IceTransportState::kConnected;
+  rtp_transport_channel_stats.ssl_version_bytes = 0x0203;
+  rtp_transport_channel_stats.dtls_role = SSL_CLIENT;
   rtp_transport_channel_stats.tls_cipher_suite_name =
       "TLS_RSA_WITH_AES_128_CBC_SHA";
   rtp_transport_channel_stats.srtp_crypto_suite = kSrtpAes128CmSha1_80;
   pc_->SetTransportStats(kTransportName, {rtp_transport_channel_stats});
 
+  Call::Stats call_stats;
+  call_stats.ccfb_messages_received = 5;
+  pc_->SetCallStats(call_stats);
+
   // Get stats
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCTransportStats expected_rtp_transport(
       "Ttransport" + absl::StrCat(ICE_CANDIDATE_COMPONENT_RTP),
@@ -2965,7 +3135,9 @@ TEST_F(RTCStatsCollectorTest, CollectRTCTransportStatsWithCrypto) {
   expected_rtp_transport.tls_version = "0203";
   expected_rtp_transport.dtls_role = "client";
   expected_rtp_transport.dtls_cipher = "TLS_RSA_WITH_AES_128_CBC_SHA";
-  expected_rtp_transport.srtp_cipher = "AES_CM_128_HMAC_SHA1_80";
+  expected_rtp_transport.srtp_cipher = "SRTP_AES128_CM_HMAC_SHA1_80";
+  // CCFB stats.
+  expected_rtp_transport.ccfb_messages_received = 5;
 
   ASSERT_TRUE(report->Get(expected_rtp_transport.id()));
   EXPECT_EQ(
@@ -2973,13 +3145,14 @@ TEST_F(RTCStatsCollectorTest, CollectRTCTransportStatsWithCrypto) {
       report->Get(expected_rtp_transport.id())->cast_to<RTCTransportStats>());
 }
 
-TEST_F(RTCStatsCollectorTest, CollectNoStreamRTCOutboundRtpStreamStats_Audio) {
+TEST_P(RTCStatsCollectorTest, CollectNoStreamRTCOutboundRtpStreamStats_Audio) {
   VoiceMediaInfo voice_media_info;
 
   voice_media_info.senders.push_back(VoiceSenderInfo());
   voice_media_info.senders[0].local_stats.push_back(SsrcSenderInfo());
   voice_media_info.senders[0].local_stats[0].ssrc = 1;
   voice_media_info.senders[0].packets_sent = 2;
+  voice_media_info.senders[0].packets_sent_with_ect1 = 0;
   voice_media_info.senders[0].total_packet_send_delay = TimeDelta::Seconds(0.5);
   voice_media_info.senders[0].retransmitted_packets_sent = 20;
   voice_media_info.senders[0].payload_bytes_sent = 3;
@@ -2991,19 +3164,21 @@ TEST_F(RTCStatsCollectorTest, CollectNoStreamRTCOutboundRtpStreamStats_Audio) {
 
   RtpCodecParameters codec_parameters;
   codec_parameters.payload_type = 42;
-  codec_parameters.kind = webrtc::MediaType::AUDIO;
+  codec_parameters.kind = MediaType::AUDIO;
   codec_parameters.name = "dummy";
   codec_parameters.clock_rate = 0;
   voice_media_info.send_codecs.insert(
       std::make_pair(codec_parameters.payload_type, codec_parameters));
 
   // Emulates the case where AddTrack is used without an associated MediaStream
-  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
-  stats_->SetupLocalTrackAndSender(webrtc::MediaType::AUDIO,
-                                   "LocalAudioTrackID", 1, false,
+  stats_->SetupLocalTrackAndSender(MediaType::AUDIO, "LocalAudioTrackID", 1,
                                    /*attachment_id=*/50);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCOutboundRtpStreamStats expected_audio("OTTransportName1A1",
                                            report->timestamp());
@@ -3014,6 +3189,7 @@ TEST_F(RTCStatsCollectorTest, CollectNoStreamRTCOutboundRtpStreamStats_Audio) {
   expected_audio.transport_id = "TTransportName1";
   expected_audio.codec_id = "COTTransportName1_42";
   expected_audio.packets_sent = 2;
+  expected_audio.packets_sent_with_ect1 = 0;
   expected_audio.total_packet_send_delay = 0.5;
   expected_audio.retransmitted_packets_sent = 20;
   expected_audio.bytes_sent = 3;
@@ -3030,7 +3206,7 @@ TEST_F(RTCStatsCollectorTest, CollectNoStreamRTCOutboundRtpStreamStats_Audio) {
   EXPECT_TRUE(report->Get(*expected_audio.codec_id));
 }
 
-TEST_F(RTCStatsCollectorTest, RTCAudioSourceStatsCollectedForSenderWithTrack) {
+TEST_P(RTCStatsCollectorTest, RTCAudioSourceStatsCollectedForSenderWithTrack) {
   const uint32_t kSsrc = 4;
   const int kAttachmentId = 42;
 
@@ -3044,12 +3220,14 @@ TEST_F(RTCStatsCollectorTest, RTCAudioSourceStatsCollectedForSenderWithTrack) {
   voice_media_info.senders[0].apm_statistics.echo_return_loss = 42.0;
   voice_media_info.senders[0].apm_statistics.echo_return_loss_enhancement =
       52.0;
-  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
-  stats_->SetupLocalTrackAndSender(webrtc::MediaType::AUDIO,
-                                   "LocalAudioTrackID", kSsrc, false,
+  stats_->SetupLocalTrackAndSender(MediaType::AUDIO, "LocalAudioTrackID", kSsrc,
                                    kAttachmentId);
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCAudioSourceStats expected_audio("SA42", report->timestamp());
   expected_audio.track_identifier = "LocalAudioTrackID";
@@ -3065,7 +3243,7 @@ TEST_F(RTCStatsCollectorTest, RTCAudioSourceStatsCollectedForSenderWithTrack) {
             expected_audio);
 }
 
-TEST_F(RTCStatsCollectorTest, RTCVideoSourceStatsCollectedForSenderWithTrack) {
+TEST_P(RTCStatsCollectorTest, RTCVideoSourceStatsCollectedForSenderWithTrack) {
   const uint32_t kSsrc = 4;
   const int kAttachmentId = 42;
   const int kVideoSourceWidth = 12;
@@ -3082,20 +3260,25 @@ TEST_F(RTCStatsCollectorTest, RTCVideoSourceStatsCollectedForSenderWithTrack) {
   video_media_info.aggregated_senders[0].local_stats[0].ssrc = kSsrc;
   video_media_info.aggregated_senders[0].framerate_input = 29.0;
   video_media_info.aggregated_senders[0].frames = 10001;
-  pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
 
-  auto video_source = FakeVideoTrackSourceForStats::Create(kVideoSourceWidth,
-                                                           kVideoSourceHeight);
-  auto video_track = FakeVideoTrackForStats::Create(
+  auto video_source = FakeVideoTrackSource::Create(false);
+  video_source->SetSize(kVideoSourceWidth, kVideoSourceHeight);
+  auto video_track = CreateFakeVideoTrackForStats(
       "LocalVideoTrackID", MediaStreamTrackInterface::kLive, video_source);
-  scoped_refptr<MockRtpSenderInternal> sender = CreateMockSender(
-      webrtc::MediaType::VIDEO, video_track, kSsrc, kAttachmentId, {});
-  EXPECT_CALL(*sender, Stop());
-  EXPECT_CALL(*sender, SetMediaChannel(_));
+  scoped_refptr<MockRtpSenderInternal> sender =
+      CreateMockSender(MediaType::VIDEO, video_track, kSsrc, kAttachmentId);
+  EXPECT_CALL(*sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+    return nullptr;
+  });
+  EXPECT_CALL(*sender, SetMediaChannel(_)).WillRepeatedly(Return());
   EXPECT_CALL(*sender, SetSendCodecs(_));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddSender(sender);
+  pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCVideoSourceStats expected_video("SV42", report->timestamp());
   expected_video.track_identifier = "LocalVideoTrackID";
@@ -3114,7 +3297,7 @@ TEST_F(RTCStatsCollectorTest, RTCVideoSourceStatsCollectedForSenderWithTrack) {
 // behavior is to report frame rate even if we have no SSRC.
 // TODO(hbos): When we know the frame rate even if we have no SSRC, update the
 // expectations of this test.
-TEST_F(RTCStatsCollectorTest,
+TEST_P(RTCStatsCollectorTest,
        RTCVideoSourceStatsMissingFrameRateWhenSenderHasNoSsrc) {
   // TODO(https://crbug.com/webrtc/8694): When 0 is no longer a magic value for
   // "none", update this test.
@@ -3127,20 +3310,25 @@ TEST_F(RTCStatsCollectorTest,
   video_media_info.senders.push_back(VideoSenderInfo());
   video_media_info.senders[0].local_stats.push_back(SsrcSenderInfo());
   video_media_info.senders[0].framerate_input = 29.0;
-  pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
 
-  auto video_source = FakeVideoTrackSourceForStats::Create(kVideoSourceWidth,
-                                                           kVideoSourceHeight);
-  auto video_track = FakeVideoTrackForStats::Create(
+  auto video_source = FakeVideoTrackSource::Create(false);
+  video_source->SetSize(kVideoSourceWidth, kVideoSourceHeight);
+  auto video_track = CreateFakeVideoTrackForStats(
       "LocalVideoTrackID", MediaStreamTrackInterface::kLive, video_source);
-  scoped_refptr<MockRtpSenderInternal> sender = CreateMockSender(
-      webrtc::MediaType::VIDEO, video_track, kNoSsrc, kAttachmentId, {});
-  EXPECT_CALL(*sender, Stop());
-  EXPECT_CALL(*sender, SetMediaChannel(_));
+  scoped_refptr<MockRtpSenderInternal> sender =
+      CreateMockSender(MediaType::VIDEO, video_track, kNoSsrc, kAttachmentId);
+  EXPECT_CALL(*sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+    return nullptr;
+  });
+  EXPECT_CALL(*sender, SetMediaChannel(_)).WillRepeatedly(Return());
   EXPECT_CALL(*sender, SetSendCodecs(_));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddSender(sender);
+  pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   ASSERT_TRUE(report->Get("SV42"));
   auto video_stats = report->Get("SV42")->cast_to<RTCVideoSourceStats>();
   EXPECT_FALSE(video_stats.frames_per_second.has_value());
@@ -3149,7 +3337,7 @@ TEST_F(RTCStatsCollectorTest,
 
 // The track not having a source is not expected to be true in practise, but
 // this is true in some tests relying on fakes. This test covers that code path.
-TEST_F(RTCStatsCollectorTest,
+TEST_P(RTCStatsCollectorTest,
        RTCVideoSourceStatsMissingResolutionWhenTrackHasNoSource) {
   const uint32_t kSsrc = 4;
   const int kAttachmentId = 42;
@@ -3159,26 +3347,31 @@ TEST_F(RTCStatsCollectorTest,
   video_media_info.senders[0].local_stats.push_back(SsrcSenderInfo());
   video_media_info.senders[0].local_stats[0].ssrc = kSsrc;
   video_media_info.senders[0].framerate_input = 29.0;
-  pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
 
-  auto video_track = FakeVideoTrackForStats::Create(
+  auto video_track = CreateFakeVideoTrackForStats(
       "LocalVideoTrackID", MediaStreamTrackInterface::kLive,
       /*source=*/nullptr);
-  scoped_refptr<MockRtpSenderInternal> sender = CreateMockSender(
-      webrtc::MediaType::VIDEO, video_track, kSsrc, kAttachmentId, {});
-  EXPECT_CALL(*sender, Stop());
-  EXPECT_CALL(*sender, SetMediaChannel(_));
+  scoped_refptr<MockRtpSenderInternal> sender =
+      CreateMockSender(MediaType::VIDEO, video_track, kSsrc, kAttachmentId);
+  EXPECT_CALL(*sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+    return nullptr;
+  });
+  EXPECT_CALL(*sender, SetMediaChannel(_)).WillRepeatedly(Return());
   EXPECT_CALL(*sender, SetSendCodecs(_));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddSender(sender);
+  pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   ASSERT_TRUE(report->Get("SV42"));
   auto video_stats = report->Get("SV42")->cast_to<RTCVideoSourceStats>();
   EXPECT_FALSE(video_stats.width.has_value());
   EXPECT_FALSE(video_stats.height.has_value());
 }
 
-TEST_F(RTCStatsCollectorTest,
+TEST_P(RTCStatsCollectorTest,
        RTCAudioSourceStatsNotCollectedForSenderWithoutTrack) {
   const uint32_t kSsrc = 4;
   const int kAttachmentId = 42;
@@ -3187,33 +3380,38 @@ TEST_F(RTCStatsCollectorTest,
   voice_media_info.senders.push_back(VoiceSenderInfo());
   voice_media_info.senders[0].local_stats.push_back(SsrcSenderInfo());
   voice_media_info.senders[0].local_stats[0].ssrc = kSsrc;
-  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
   scoped_refptr<MockRtpSenderInternal> sender = CreateMockSender(
-      webrtc::MediaType::AUDIO, /*track=*/nullptr, kSsrc, kAttachmentId, {});
-  EXPECT_CALL(*sender, Stop());
-  EXPECT_CALL(*sender, SetMediaChannel(_));
+      MediaType::AUDIO, /*track=*/nullptr, kSsrc, kAttachmentId);
+  EXPECT_CALL(*sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+    return nullptr;
+  });
+  EXPECT_CALL(*sender, SetMediaChannel(_)).WillRepeatedly(Return());
   EXPECT_CALL(*sender, SetSendCodecs(_));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddSender(sender);
+  pc_->AddVoiceChannel("AudioMid", "TransportName", voice_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   EXPECT_FALSE(report->Get("SA42"));
 }
 
-// Parameterized tests on webrtc::MediaType (audio or video).
+// Parameterized tests on webrtc::MediaType (audio or video) and a boolean
+// indicating if the stats timestamp should use the environment clock.
 class RTCStatsCollectorTestWithParamKind
-    : public RTCStatsCollectorTest,
-      public ::testing::WithParamInterface<webrtc::MediaType> {
+    : public RTCStatsCollectorTestBase,
+      public ::testing::WithParamInterface<std::tuple<MediaType, bool>> {
  public:
-  RTCStatsCollectorTestWithParamKind() : media_type_(GetParam()) {
-    RTC_DCHECK(media_type_ == webrtc::MediaType::AUDIO ||
-               media_type_ == webrtc::MediaType::VIDEO);
+  RTCStatsCollectorTestWithParamKind() : media_type_(std::get<0>(GetParam())) {
+    SetStatsTimestampWithEnvironmentClock(std::get<1>(GetParam()));
   }
 
   std::string MediaTypeCharStr() const {
     switch (media_type_) {
-      case webrtc::MediaType::AUDIO:
+      case MediaType::AUDIO:
         return "A";
-      case webrtc::MediaType::VIDEO:
+      case MediaType::VIDEO:
         return "V";
       default:
         RTC_DCHECK_NOTREACHED();
@@ -3223,9 +3421,9 @@ class RTCStatsCollectorTestWithParamKind
 
   std::string MediaTypeKind() const {
     switch (media_type_) {
-      case webrtc::MediaType::AUDIO:
+      case MediaType::AUDIO:
         return "audio";
-      case webrtc::MediaType::VIDEO:
+      case MediaType::VIDEO:
         return "video";
       default:
         RTC_DCHECK_NOTREACHED();
@@ -3240,7 +3438,7 @@ class RTCStatsCollectorTestWithParamKind
       const std::vector<ReportBlockData>& report_block_datas,
       std::optional<RtpCodecParameters> codec) {
     switch (media_type_) {
-      case webrtc::MediaType::AUDIO: {
+      case MediaType::AUDIO: {
         VoiceMediaInfo voice_media_info;
         for (const auto& report_block_data : report_block_datas) {
           VoiceSenderInfo sender;
@@ -3254,10 +3452,12 @@ class RTCStatsCollectorTestWithParamKind
           sender.report_block_datas.push_back(report_block_data);
           voice_media_info.senders.push_back(sender);
         }
+        RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
         pc_->AddVoiceChannel("mid", transport_name, voice_media_info);
+        RTC_ALLOW_PLAN_B_DEPRECATION_END();
         return;
       }
-      case webrtc::MediaType::VIDEO: {
+      case MediaType::VIDEO: {
         VideoMediaInfo video_media_info;
         for (const auto& report_block_data : report_block_datas) {
           VideoSenderInfo sender;
@@ -3272,24 +3472,30 @@ class RTCStatsCollectorTestWithParamKind
           video_media_info.aggregated_senders.push_back(sender);
           video_media_info.senders.push_back(sender);
         }
+        RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
         pc_->AddVideoChannel("mid", transport_name, video_media_info);
+        RTC_ALLOW_PLAN_B_DEPRECATION_END();
         return;
       }
-      case webrtc::MediaType::DATA:
+      case MediaType::DATA:
       default:
         RTC_DCHECK_NOTREACHED();
     }
   }
 
  protected:
-  webrtc::MediaType media_type_;
+  MediaType media_type_;
 };
 
 // Verifies RTCRemoteInboundRtpStreamStats members that don't require
 // RTCCodecStats (codecId, jitter) and without setting up an RTCP transport.
 TEST_P(RTCStatsCollectorTestWithParamKind,
        RTCRemoteInboundRtpStreamStatsCollectedFromReportBlock) {
-  const Timestamp kReportBlockTimestampUtc = Timestamp::Micros(123456789);
+  constexpr TimeDelta kReportBlockTimestampUtcOffset =
+      TimeDelta::Micros(123456789);
+  const Timestamp kReportBlockTimestampUtc =
+      time_controller_.GetClock()->CurrentTime() +
+      kReportBlockTimestampUtcOffset;
   const Timestamp kReportBlockTimestamp = Timestamp::Micros(12345678);
   const uint8_t kFractionLost = 12;
   const TimeDelta kRoundTripTimeSample1 = TimeDelta::Millis(1'234);
@@ -3297,10 +3503,11 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
 
   // The report block's timestamp cannot be from the future, set the fake clock
   // to match.
-  fake_clock_.SetTime(kReportBlockTimestampUtc);
-  auto ssrcs = {12, 13};
+  time_controller_.AdvanceTime(kReportBlockTimestampUtcOffset);
+  uint32_t ssrcs[] = {12, 13};
   std::vector<ReportBlockData> report_block_datas;
-  for (auto ssrc : ssrcs) {
+  Call::Stats call_stats;
+  for (uint32_t ssrc : ssrcs) {
     rtcp::ReportBlock report_block;
     // The remote-inbound-rtp SSRC and the outbound-rtp SSRC is the same as the
     // `source_ssrc`, "SSRC of the RTP packet sender".
@@ -3315,15 +3522,27 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
     // `RTCRemoteInboundRtpStreamStats::round_trip_time`.
     report_block_data.AddRoundTripTimeSample(kRoundTripTimeSample2);
     report_block_datas.push_back(report_block_data);
+
+    call_stats.received_ccfb_stats_per_ssrc[ssrc] = {
+        .num_packets_received_with_ect1 = 100,
+        .num_packets_received_with_ce = 10,
+        .num_packets_reported_as_lost = 30,
+        .num_packets_reported_as_lost_but_recovered = 20,
+        .num_packets_with_bleached_ect1_marking = 1};
   }
   AddSenderInfoAndMediaChannel("TransportName", report_block_datas,
                                std::nullopt);
+  pc_->SetCallStats(call_stats);
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
-  for (auto ssrc : ssrcs) {
+  const Timestamp expected_timestamp = std::get<1>(GetParam())
+                                           ? kReportBlockTimestamp
+                                           : kReportBlockTimestampUtc;
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
+  for (uint32_t ssrc : ssrcs) {
     std::string stream_id = "" + std::to_string(ssrc);
     RTCRemoteInboundRtpStreamStats expected_remote_inbound_rtp(
-        "RI" + MediaTypeCharStr() + stream_id, kReportBlockTimestampUtc);
+        "RI" + MediaTypeCharStr() + stream_id, expected_timestamp);
     expected_remote_inbound_rtp.ssrc = ssrc;
     expected_remote_inbound_rtp.fraction_lost =
         static_cast<double>(kFractionLost) / (1 << 8);
@@ -3339,13 +3558,20 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
     expected_remote_inbound_rtp.total_round_trip_time =
         (kRoundTripTimeSample1 + kRoundTripTimeSample2).seconds<double>();
     expected_remote_inbound_rtp.round_trip_time_measurements = 2;
+    expected_remote_inbound_rtp.packets_received_with_ect1 = 100;
+    expected_remote_inbound_rtp.packets_received_with_ce = 10;
+    expected_remote_inbound_rtp.packets_reported_as_lost = 30;
+    expected_remote_inbound_rtp.packets_reported_as_lost_but_recovered = 20;
+    expected_remote_inbound_rtp.packets_with_bleached_ect1_marking = 1;
     // This test does not set up RTCCodecStats, so `codec_id` and `jitter` are
     // expected to be missing. These are tested separately.
 
     ASSERT_TRUE(report->Get(expected_remote_inbound_rtp.id()));
-    EXPECT_EQ(report->Get(expected_remote_inbound_rtp.id())
-                  ->cast_to<RTCRemoteInboundRtpStreamStats>(),
-              expected_remote_inbound_rtp);
+    const auto& remote_inbound_rtp =
+        report->Get(expected_remote_inbound_rtp.id())
+            ->cast_to<RTCRemoteInboundRtpStreamStats>();
+    EXPECT_EQ(remote_inbound_rtp, expected_remote_inbound_rtp);
+    EXPECT_EQ(remote_inbound_rtp.timestamp(), expected_timestamp);
     EXPECT_TRUE(report->Get(*expected_remote_inbound_rtp.transport_id));
     ASSERT_TRUE(report->Get(*expected_remote_inbound_rtp.local_id));
     // Lookup works in both directions.
@@ -3358,7 +3584,7 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
 
 TEST_P(RTCStatsCollectorTestWithParamKind,
        RTCRemoteInboundRtpStreamStatsRttMissingBeforeMeasurement) {
-  constexpr Timestamp kReportBlockTimestampUtc = Timestamp::Micros(123456789);
+  const Timestamp kReportBlockTimestampUtc = Timestamp::Micros(123456789);
   const Timestamp kReportBlockTimestamp = Timestamp::Micros(12345678);
 
   rtcp::ReportBlock report_block;
@@ -3372,7 +3598,8 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
   AddSenderInfoAndMediaChannel("TransportName", {report_block_data},
                                std::nullopt);
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   std::string remote_inbound_rtp_id = "RI" + MediaTypeCharStr() + "12";
   ASSERT_TRUE(report->Get(remote_inbound_rtp_id));
@@ -3388,7 +3615,8 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
        RTCRemoteInboundRtpStreamStatsWithTimestampFromReportBlock) {
   const Timestamp kReportBlockTimestampUtc = Timestamp::Micros(123456789);
   const Timestamp kReportBlockTimestamp = Timestamp::Micros(12345678);
-  fake_clock_.SetTime(kReportBlockTimestampUtc);
+  time_controller_.AdvanceTime(kReportBlockTimestampUtc -
+                               time_controller_.GetClock()->CurrentTime());
 
   rtcp::ReportBlock report_block;
   // The remote-inbound-rtp SSRC and the outbound-rtp SSRC is the same as the
@@ -3402,9 +3630,10 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
                                std::nullopt);
 
   // Advance time, it should be OK to have fresher reports than report blocks.
-  fake_clock_.AdvanceTime(TimeDelta::Micros(1234));
+  time_controller_.AdvanceTime(TimeDelta::Micros(1234));
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   std::string remote_inbound_rtp_id = "RI" + MediaTypeCharStr() + "12";
   ASSERT_TRUE(report->Get(remote_inbound_rtp_id));
@@ -3415,14 +3644,19 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
   // is of the time that the report block was received.
   EXPECT_EQ(report->timestamp(),
             kReportBlockTimestampUtc + TimeDelta::Micros(1234));
-  EXPECT_EQ(remote_inbound_rtp.timestamp(), kReportBlockTimestampUtc);
+  if (std::get<1>(GetParam())) {
+    EXPECT_EQ(remote_inbound_rtp.timestamp(), kReportBlockTimestamp);
+  } else {
+    EXPECT_EQ(remote_inbound_rtp.timestamp(), kReportBlockTimestampUtc);
+  }
 }
 
 TEST_P(RTCStatsCollectorTestWithParamKind,
        RTCRemoteInboundRtpStreamStatsWithCodecBasedMembers) {
   const Timestamp kReportBlockTimestampUtc = Timestamp::Micros(123456789);
   const Timestamp kReportBlockTimestamp = Timestamp::Micros(12345678);
-  fake_clock_.SetTime(kReportBlockTimestampUtc);
+  time_controller_.AdvanceTime(kReportBlockTimestampUtc -
+                               time_controller_.GetClock()->CurrentTime());
 
   rtcp::ReportBlock report_block;
   // The remote-inbound-rtp SSRC and the outbound-rtp SSRC is the same as the
@@ -3440,7 +3674,8 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
 
   AddSenderInfoAndMediaChannel("TransportName", {report_block_data}, codec);
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   std::string remote_inbound_rtp_id = "RI" + MediaTypeCharStr() + "12";
   ASSERT_TRUE(report->Get(remote_inbound_rtp_id));
@@ -3460,7 +3695,8 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
        RTCRemoteInboundRtpStreamStatsWithRtcpTransport) {
   const Timestamp kReportBlockTimestampUtc = Timestamp::Micros(123456789);
   const Timestamp kReportBlockTimestamp = Timestamp::Micros(12345678);
-  fake_clock_.SetTime(kReportBlockTimestampUtc);
+  time_controller_.AdvanceTime(kReportBlockTimestampUtc -
+                               time_controller_.GetClock()->CurrentTime());
 
   rtcp::ReportBlock report_block;
   // The remote-inbound-rtp SSRC and the outbound-rtp SSRC is the same as the
@@ -3481,7 +3717,8 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
   AddSenderInfoAndMediaChannel("TransportName", {report_block_data},
                                std::nullopt);
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   std::string remote_inbound_rtp_id = "RI" + MediaTypeCharStr() + "12";
   ASSERT_TRUE(report->Get(remote_inbound_rtp_id));
@@ -3494,21 +3731,25 @@ TEST_P(RTCStatsCollectorTestWithParamKind,
   EXPECT_TRUE(report->Get(*remote_inbound_rtp.transport_id));
 }
 
+INSTANTIATE_TEST_SUITE_P(All, RTCStatsCollectorTest, ::testing::Bool());
+
 INSTANTIATE_TEST_SUITE_P(All,
                          RTCStatsCollectorTestWithParamKind,
-                         ::testing::Values(webrtc::MediaType::AUDIO,    // "/0"
-                                           webrtc::MediaType::VIDEO));  // "/1"
+                         ::testing::Combine(::testing::Values(MediaType::AUDIO,
+                                                              MediaType::VIDEO),
+                                            ::testing::Bool()));
 
 // Checks that no remote outbound stats are collected if not available in
 // `VoiceMediaInfo`.
-TEST_F(RTCStatsCollectorTest,
+TEST_P(RTCStatsCollectorTest,
        RTCRemoteOutboundRtpAudioStreamStatsNotCollected) {
   ExampleStatsGraph graph =
       SetupExampleStatsVoiceGraph(/*add_remote_outbound_stats=*/false);
   EXPECT_FALSE(graph.full_report->Get(graph.remote_outbound_rtp_id));
   // Also check that no other remote outbound report is created (in case the
   // expected ID is incorrect).
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   ASSERT_NE(report->begin(), report->end())
       << "No reports have been generated.";
   for (const auto& stats : *report) {
@@ -3519,7 +3760,7 @@ TEST_F(RTCStatsCollectorTest,
 
 // Checks that the remote outbound stats are collected when available in
 // `VoiceMediaInfo`.
-TEST_F(RTCStatsCollectorTest, RTCRemoteOutboundRtpAudioStreamStatsCollected) {
+TEST_P(RTCStatsCollectorTest, RTCRemoteOutboundRtpAudioStreamStatsCollected) {
   ExampleStatsGraph graph =
       SetupExampleStatsVoiceGraph(/*add_remote_outbound_stats=*/true);
   ASSERT_TRUE(graph.full_report->Get(graph.remote_outbound_rtp_id));
@@ -3535,7 +3776,7 @@ TEST_F(RTCStatsCollectorTest, RTCRemoteOutboundRtpAudioStreamStatsCollected) {
             kRemoteOutboundStatsReportsCount);
 }
 
-TEST_F(RTCStatsCollectorTest,
+TEST_P(RTCStatsCollectorTest,
        RTCVideoSourceStatsNotCollectedForSenderWithoutTrack) {
   const uint32_t kSsrc = 4;
   const int kAttachmentId = 42;
@@ -3545,33 +3786,31 @@ TEST_F(RTCStatsCollectorTest,
   video_media_info.senders[0].local_stats.push_back(SsrcSenderInfo());
   video_media_info.senders[0].local_stats[0].ssrc = kSsrc;
   video_media_info.senders[0].framerate_input = 29.0;
-  pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
 
   scoped_refptr<MockRtpSenderInternal> sender = CreateMockSender(
-      webrtc::MediaType::VIDEO, /*track=*/nullptr, kSsrc, kAttachmentId, {});
-  EXPECT_CALL(*sender, Stop());
-  EXPECT_CALL(*sender, SetMediaChannel(_));
+      MediaType::VIDEO, /*track=*/nullptr, kSsrc, kAttachmentId);
+  EXPECT_CALL(*sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+    return nullptr;
+  });
+  EXPECT_CALL(*sender, SetMediaChannel(_)).WillRepeatedly(Return());
   EXPECT_CALL(*sender, SetSendCodecs(_));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddSender(sender);
+  pc_->AddVideoChannel("VideoMid", "TransportName", video_media_info);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   EXPECT_FALSE(report->Get("SV42"));
 }
 
 // Test collecting echo return loss stats from the audio processor attached to
 // the track, rather than the voice sender info.
-TEST_F(RTCStatsCollectorTest, CollectEchoReturnLossFromTrackAudioProcessor) {
-  scoped_refptr<MediaStream> local_stream =
-      MediaStream::Create("LocalStreamId");
-  pc_->mutable_local_streams()->AddStream(local_stream);
-
+TEST_P(RTCStatsCollectorTest, CollectEchoReturnLossFromTrackAudioProcessor) {
   // Local audio track
-  scoped_refptr<MediaStreamTrackInterface> local_audio_track =
-      CreateFakeTrack(webrtc::MediaType::AUDIO, "LocalAudioTrackID",
-                      MediaStreamTrackInterface::kEnded,
-                      /*create_fake_audio_processor=*/true);
-  local_stream->AddTrack(scoped_refptr<AudioTrackInterface>(
-      static_cast<AudioTrackInterface*>(local_audio_track.get())));
+  scoped_refptr<MediaStreamTrackInterface> local_audio_track = CreateFakeTrack(
+      MediaType::AUDIO, "LocalAudioTrackID", MediaStreamTrackInterface::kEnded,
+      /*create_fake_audio_processor=*/true);
 
   VoiceSenderInfo voice_sender_info_ssrc1;
   voice_sender_info_ssrc1.local_stats.push_back(SsrcSenderInfo());
@@ -3579,9 +3818,10 @@ TEST_F(RTCStatsCollectorTest, CollectEchoReturnLossFromTrackAudioProcessor) {
 
   stats_->CreateMockRtpSendersReceiversAndChannels(
       {std::make_pair(local_audio_track.get(), voice_sender_info_ssrc1)}, {},
-      {}, {}, {local_stream->id()}, {});
+      {}, {});
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   RTCAudioSourceStats expected_audio("SA11", report->timestamp());
   expected_audio.track_identifier = "LocalAudioTrackID";
@@ -3597,7 +3837,7 @@ TEST_F(RTCStatsCollectorTest, CollectEchoReturnLossFromTrackAudioProcessor) {
             expected_audio);
 }
 
-TEST_F(RTCStatsCollectorTest, GetStatsWithSenderSelector) {
+TEST_P(RTCStatsCollectorTest, GetStatsWithSenderSelector) {
   ExampleStatsGraph graph = SetupExampleStatsGraphForSelectorTests();
   // Expected stats graph when filtered by sender:
   //
@@ -3608,8 +3848,11 @@ TEST_F(RTCStatsCollectorTest, GetStatsWithSenderSelector) {
   //                |        |
   //                v        v
   //       codec (send)     transport
-  scoped_refptr<const RTCStatsReport> sender_report =
-      stats_->GetStatsReportWithSenderSelector(graph.sender);
+  scoped_refptr<const RTCStatsReport> sender_report;
+  stats_->stats_collector().GetStatsReport(
+      graph.sender,
+      RTCStatsObtainer::Create(&sender_report, [&] { main_thread_.Quit(); }));
+  main_thread_.Run();
   EXPECT_TRUE(sender_report);
   EXPECT_EQ(sender_report->timestamp(), graph.full_report->timestamp());
   EXPECT_EQ(sender_report->size(), 4u);
@@ -3622,7 +3865,7 @@ TEST_F(RTCStatsCollectorTest, GetStatsWithSenderSelector) {
   EXPECT_TRUE(sender_report->Get(graph.media_source_id));
 }
 
-TEST_F(RTCStatsCollectorTest, GetStatsWithReceiverSelector) {
+TEST_P(RTCStatsCollectorTest, GetStatsWithReceiverSelector) {
   ExampleStatsGraph graph = SetupExampleStatsGraphForSelectorTests();
   // Expected stats graph when filtered by receiver:
   //
@@ -3632,8 +3875,11 @@ TEST_F(RTCStatsCollectorTest, GetStatsWithReceiverSelector) {
   //                               |       |
   //                               v       v
   //                        transport     codec (recv)
-  scoped_refptr<const RTCStatsReport> receiver_report =
-      stats_->GetStatsReportWithReceiverSelector(graph.receiver);
+  scoped_refptr<const RTCStatsReport> receiver_report;
+  stats_->stats_collector().GetStatsReport(
+      graph.receiver,
+      RTCStatsObtainer::Create(&receiver_report, [&] { main_thread_.Quit(); }));
+  main_thread_.Run();
   EXPECT_TRUE(receiver_report);
   EXPECT_EQ(receiver_report->size(), 3u);
   EXPECT_EQ(receiver_report->timestamp(), graph.full_report->timestamp());
@@ -3646,19 +3892,74 @@ TEST_F(RTCStatsCollectorTest, GetStatsWithReceiverSelector) {
   EXPECT_FALSE(receiver_report->Get(graph.media_source_id));
 }
 
-TEST_F(RTCStatsCollectorTest, GetStatsWithNullSenderSelector) {
+TEST_P(RTCStatsCollectorTest,
+       GetStatsDoesNotBlockWhenFetchingSenderParameters) {
+  // We must create a new FakePeerConnectionForStats with a separate worker
+  // thread because the test base uses the current thread for all three, which
+  // bypasses the thread hop and avoids the
+  // RTC_DCHECK_DISALLOW_THREAD_BLOCKING_CALLS check.
+  auto worker_thread = Thread::Create();
+  worker_thread->Start();
+  pc_ = make_ref_counted<FakePeerConnectionForStats>(env_, worker_thread.get());
+  SetStatsTimestampWithEnvironmentClock(GetParam());
+  // Create a track and a real sender to ensure we test the actual blocking
+  // behavior in RtpSenderBase::GetParametersInternal.
+  scoped_refptr<MediaStreamTrackInterface> track = CreateFakeTrack(
+      MediaType::AUDIO, "audioTrack", MediaStreamTrackInterface::kLive);
+
+  auto fake_media_channel = std::make_unique<FakeVoiceMediaSendChannel>(
+      webrtc::AudioOptions(), pc_->network_thread());
+
+  scoped_refptr<AudioRtpSender> sender = AudioRtpSender::Create(
+      env_, pc_->signaling_thread(), pc_->worker_thread(), "sender_id",
+      /*stats=*/nullptr, /*set_streams_observer=*/nullptr,
+      /*enable_sframe_at_owner=*/nullptr,
+      /*media_channel=*/nullptr);
+
+  {
+    ScopedOperationsBatcher worker_tasks(pc_->worker_thread());
+    worker_tasks.Add([&]() {
+      fake_media_channel->AddSendStream(StreamParams::CreateLegacy(1234));
+      sender->SetMediaChannel(fake_media_channel.get());
+    });
+    worker_tasks.AddWithFinalizer(sender->SetSsrcTask(1234, /*layer_count=*/1));
+  }
+  sender->SetTrack(track.get());
+
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
+  pc_->AddSender(sender);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
+
+  scoped_refptr<const RTCStatsReport> report;
+  stats_->stats_collector().GetStatsReport(
+      RTCStatsObtainer::Create(&report, [this] { main_thread_.Quit(); }));
+  main_thread_.Run();
+
+  sender->Stop();
+  sender = nullptr;
+  stats_.reset();
+  pc_ = nullptr;
+}
+
+TEST_P(RTCStatsCollectorTest, GetStatsWithNullSenderSelector) {
   ExampleStatsGraph graph = SetupExampleStatsGraphForSelectorTests();
-  scoped_refptr<const RTCStatsReport> empty_report =
-      stats_->GetStatsReportWithSenderSelector(nullptr);
+  scoped_refptr<const RTCStatsReport> empty_report;
+  stats_->stats_collector().GetStatsReport(
+      scoped_refptr<RtpSenderInternal>(nullptr),
+      RTCStatsObtainer::Create(&empty_report, [&] { main_thread_.Quit(); }));
+  main_thread_.Run();
   EXPECT_TRUE(empty_report);
   EXPECT_EQ(empty_report->timestamp(), graph.full_report->timestamp());
   EXPECT_EQ(empty_report->size(), 0u);
 }
 
-TEST_F(RTCStatsCollectorTest, GetStatsWithNullReceiverSelector) {
+TEST_P(RTCStatsCollectorTest, GetStatsWithNullReceiverSelector) {
   ExampleStatsGraph graph = SetupExampleStatsGraphForSelectorTests();
-  scoped_refptr<const RTCStatsReport> empty_report =
-      stats_->GetStatsReportWithReceiverSelector(nullptr);
+  scoped_refptr<const RTCStatsReport> empty_report;
+  stats_->stats_collector().GetStatsReport(
+      scoped_refptr<RtpReceiverInternal>(nullptr),
+      RTCStatsObtainer::Create(&empty_report, [&] { main_thread_.Quit(); }));
+  main_thread_.Run();
   EXPECT_TRUE(empty_report);
   EXPECT_EQ(empty_report->timestamp(), graph.full_report->timestamp());
   EXPECT_EQ(empty_report->size(), 0u);
@@ -3666,16 +3967,21 @@ TEST_F(RTCStatsCollectorTest, GetStatsWithNullReceiverSelector) {
 
 // Before SetLocalDescription() senders don't have an SSRC.
 // To simulate this case we create a mock sender with SSRC=0.
-TEST_F(RTCStatsCollectorTest, RtpIsMissingWhileSsrcIsZero) {
+TEST_P(RTCStatsCollectorTest, RtpIsMissingWhileSsrcIsZero) {
   scoped_refptr<MediaStreamTrackInterface> track = CreateFakeTrack(
-      webrtc::MediaType::AUDIO, "audioTrack", MediaStreamTrackInterface::kLive);
+      MediaType::AUDIO, "audioTrack", MediaStreamTrackInterface::kLive);
   scoped_refptr<MockRtpSenderInternal> sender =
-      CreateMockSender(webrtc::MediaType::AUDIO, track, 0, 49, {});
-  EXPECT_CALL(*sender, Stop());
+      CreateMockSender(MediaType::AUDIO, track, 0, 49);
+  EXPECT_CALL(*sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+    return nullptr;
+  });
   EXPECT_CALL(*sender, SetSendCodecs(_));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddSender(sender);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
 
   auto outbound_rtps = report->GetStatsOfType<RTCOutboundRtpStreamStats>();
   EXPECT_TRUE(outbound_rtps.empty());
@@ -3683,17 +3989,22 @@ TEST_F(RTCStatsCollectorTest, RtpIsMissingWhileSsrcIsZero) {
 
 // We may also be in a case where the SSRC has been assigned but no
 // `voice_sender_info` stats exist yet.
-TEST_F(RTCStatsCollectorTest, DoNotCrashIfSsrcIsKnownButInfosAreStillMissing) {
+TEST_P(RTCStatsCollectorTest, DoNotCrashIfSsrcIsKnownButInfosAreStillMissing) {
   scoped_refptr<MediaStreamTrackInterface> track = CreateFakeTrack(
-      webrtc::MediaType::AUDIO, "audioTrack", MediaStreamTrackInterface::kLive);
+      MediaType::AUDIO, "audioTrack", MediaStreamTrackInterface::kLive);
   scoped_refptr<MockRtpSenderInternal> sender =
-      CreateMockSender(webrtc::MediaType::AUDIO, track, 4711, 49, {});
-  EXPECT_CALL(*sender, Stop());
+      CreateMockSender(MediaType::AUDIO, track, 4711, 49);
+  EXPECT_CALL(*sender, DetachTrackAndGetStopTask()).WillRepeatedly([] {
+    return nullptr;
+  });
   EXPECT_CALL(*sender, SetSendCodecs(_));
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   pc_->AddSender(sender);
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 
   // We do not generate any matching voice_sender_info stats.
-  scoped_refptr<const RTCStatsReport> report = stats_->GetStatsReport();
+  scoped_refptr<const RTCStatsReport> report =
+      stats_->GetStatsReport(main_thread_);
   auto outbound_rtps = report->GetStatsOfType<RTCOutboundRtpStreamStats>();
   EXPECT_TRUE(outbound_rtps.empty());
 }
@@ -3701,38 +4012,45 @@ TEST_F(RTCStatsCollectorTest, DoNotCrashIfSsrcIsKnownButInfosAreStillMissing) {
 // Used for test below, to test calling GetStatsReport during a callback.
 class RecursiveCallback : public RTCStatsCollectorCallback {
  public:
-  explicit RecursiveCallback(RTCStatsCollectorWrapper* stats) : stats_(stats) {}
+  explicit RecursiveCallback(RTCStatsCollectorWrapper* stats,
+                             RunLoop& loop,
+                             absl::AnyInvocable<void() &&> on_complete)
+      : stats_(stats), loop_(loop), on_complete_(std::move(on_complete)) {}
 
   void OnStatsDelivered(
       const scoped_refptr<const RTCStatsReport>& report) override {
-    stats_->GetStatsReport();
+    stats_->GetStatsReport(loop_);
     called_ = true;
+    if (on_complete_)
+      std::move(on_complete_)();
   }
 
   bool called() const { return called_; }
 
  private:
   RTCStatsCollectorWrapper* stats_;
+  RunLoop& loop_;
+  absl::AnyInvocable<void() &&> on_complete_;
   bool called_ = false;
 };
 
 // Test that nothing bad happens if a callback causes GetStatsReport to be
 // called again recursively. Regression test for crbug.com/webrtc/8973.
-TEST_F(RTCStatsCollectorTest, DoNotCrashWhenGetStatsCalledDuringCallback) {
-  auto callback1 = make_ref_counted<RecursiveCallback>(stats_.get());
-  auto callback2 = make_ref_counted<RecursiveCallback>(stats_.get());
-  stats_->stats_collector()->GetStatsReport(callback1);
-  stats_->stats_collector()->GetStatsReport(callback2);
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return callback1->called(); }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return callback2->called(); }, ::testing::IsTrue(),
-          {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-      IsRtcOk());
+TEST_P(RTCStatsCollectorTest, DoNotCrashWhenGetStatsCalledDuringCallback) {
+  int remaining = 2;
+  auto on_complete = [&] {
+    if (--remaining == 0)
+      main_thread_.Quit();
+  };
+  auto callback1 = make_ref_counted<RecursiveCallback>(
+      stats_.get(), main_thread_, on_complete);
+  auto callback2 = make_ref_counted<RecursiveCallback>(
+      stats_.get(), main_thread_, on_complete);
+  stats_->stats_collector().GetStatsReport(callback1);
+  stats_->stats_collector().GetStatsReport(callback2);
+  main_thread_.Run();
+  EXPECT_TRUE(callback1->called());
+  EXPECT_TRUE(callback2->called());
 }
 
 class RTCTestStats : public RTCStats {
@@ -3752,43 +4070,46 @@ WEBRTC_RTCSTATS_IMPL(RTCTestStats,
 
 // Overrides the stats collection to verify thread usage and that the resulting
 // partial reports are merged.
-class FakeRTCStatsCollector : public RTCStatsCollector,
-                              public RTCStatsCollectorCallback {
+class FakeRTCStatsCollector final : public RTCStatsCollector {
  public:
-  static scoped_refptr<FakeRTCStatsCollector> Create(
+  static std::unique_ptr<FakeRTCStatsCollector> Create(
       PeerConnectionInternal* pc,
       const Environment& env,
-      int64_t cache_lifetime_us) {
-    return scoped_refptr<FakeRTCStatsCollector>(
-        new RefCountedObject<FakeRTCStatsCollector>(pc, env,
-                                                    cache_lifetime_us));
+      int64_t cache_lifetime_us = 50 * kNumMicrosecsPerMillisec) {
+    return std::make_unique<FakeRTCStatsCollector>(pc, env, cache_lifetime_us);
   }
 
-  // Since FakeRTCStatsCollector inherits twice from RefCountInterface, once via
-  // RTCStatsCollector and once via RTCStatsCollectorCallback, scoped_refptr
-  // will get confused about which  AddRef()/Release() methods to call.
-  // So to remove all doubt, we declare them here again in the class that we
-  // give to scoped_refptr.
-  // Satisfying the implementation of these methods and associating them with a
-  // reference counter, will be done by RefCountedObject.
-  virtual void AddRef() const = 0;
-  virtual RefCountReleaseStatus Release() const = 0;
+  FakeRTCStatsCollector(PeerConnectionInternal* pc,
+                        const Environment& env,
+                        int64_t cache_lifetime_us)
+      : RTCStatsCollector(pc, env, cache_lifetime_us),
+        signaling_thread_(pc->signaling_thread()),
+        network_thread_(pc->network_thread()),
+        callback_(make_ref_counted<Callback>(this)) {}
 
-  // RTCStatsCollectorCallback implementation.
-  void OnStatsDelivered(
-      const scoped_refptr<const RTCStatsReport>& report) override {
+  class Callback : public RTCStatsCollectorCallback {
+   public:
+    explicit Callback(FakeRTCStatsCollector* collector)
+        : flag_(collector->safety_.flag()), collector_(collector) {}
+
+    void OnStatsDelivered(
+        const scoped_refptr<const RTCStatsReport>& report) override {
+      if (!flag_->alive())
+        return;
+      collector_->OnStatsDelivered(report);
+    }
+
+   private:
+    scoped_refptr<PendingTaskSafetyFlag> flag_;
+    FakeRTCStatsCollector* collector_;
+  };
+
+  scoped_refptr<Callback> callback() { return callback_; }
+
+  void OnStatsDelivered(const scoped_refptr<const RTCStatsReport>& report) {
     EXPECT_TRUE(signaling_thread_->IsCurrent());
     MutexLock lock(&lock_);
     delivered_report_ = report;
-  }
-
-  void VerifyThreadUsageAndResultsMerging() {
-    GetStatsReport(scoped_refptr<RTCStatsCollectorCallback>(this));
-    EXPECT_THAT(
-        WaitUntil(
-            [&] { return HasVerifiedResults(); }, ::testing::IsTrue(),
-            {.timeout = webrtc::TimeDelta::Millis(kGetStatsReportTimeoutMs)}),
-        IsRtcOk());
   }
 
   bool HasVerifiedResults() {
@@ -3797,28 +4118,19 @@ class FakeRTCStatsCollector : public RTCStatsCollector,
     if (!delivered_report_)
       return false;
     EXPECT_EQ(produced_on_signaling_thread_, 1);
-    EXPECT_EQ(produced_on_network_thread_, 1);
-
     EXPECT_TRUE(delivered_report_->Get("SignalingThreadStats"));
-    EXPECT_TRUE(delivered_report_->Get("NetworkThreadStats"));
 
     produced_on_signaling_thread_ = 0;
-    produced_on_network_thread_ = 0;
     delivered_report_ = nullptr;
     return true;
   }
 
  protected:
-  FakeRTCStatsCollector(PeerConnectionInternal* pc,
-                        const Environment& env,
-                        int64_t cache_lifetime)
-      : RTCStatsCollector(pc, env, cache_lifetime),
-        signaling_thread_(pc->signaling_thread()),
-        worker_thread_(pc->worker_thread()),
-        network_thread_(pc->network_thread()) {}
-
   void ProducePartialResultsOnSignalingThreadImpl(
       Timestamp timestamp,
+      const std::vector<RtpTransceiverStatsInfo>& transceiver_stats_infos,
+      const std::vector<TransceiverReferences>& transceiver_references,
+      const std::optional<AudioDeviceModule::Stats>& audio_device_stats,
       RTCStatsReport* partial_report) override {
     EXPECT_TRUE(signaling_thread_->IsCurrent());
     {
@@ -3830,40 +4142,121 @@ class FakeRTCStatsCollector : public RTCStatsCollector,
     partial_report->AddStats(std::unique_ptr<const RTCStats>(
         new RTCTestStats("SignalingThreadStats", timestamp)));
   }
-  void ProducePartialResultsOnNetworkThreadImpl(
-      Timestamp timestamp,
-      const std::map<std::string, TransportStats>& transport_stats_by_name,
-      const std::map<std::string, CertificateStatsPair>& transport_cert_stats,
-      RTCStatsReport* partial_report) override {
-    EXPECT_TRUE(network_thread_->IsCurrent());
-    {
-      MutexLock lock(&lock_);
-      EXPECT_FALSE(delivered_report_);
-      ++produced_on_network_thread_;
-    }
-
-    partial_report->AddStats(std::unique_ptr<const RTCStats>(
-        new RTCTestStats("NetworkThreadStats", timestamp)));
-  }
 
  private:
   Thread* const signaling_thread_;
-  Thread* const worker_thread_;
   Thread* const network_thread_;
+  ScopedTaskSafety safety_;
+  scoped_refptr<Callback> callback_;
 
   Mutex lock_;
   scoped_refptr<const RTCStatsReport> delivered_report_;
   int produced_on_signaling_thread_ = 0;
-  int produced_on_network_thread_ = 0;
 };
 
+// Simple test that verifies that GetStatsReport() can be called and async
+// results delivered on the same thread.
+// This covers the following steps:
+// * Request stats
+// * Task posted from signaling to network thread.
+// * Task posted from network thread back to signaling
+// * Issue the `OnStatsDelivered` callback on the signaling thread.
+TEST(RTCStatsCollectorSafetyTest, WaitPendingRequestGetsCallback) {
+  RunLoop loop;
+  auto env = CreateTestEnvironment();
+  auto pc = make_ref_counted<FakePeerConnectionForStats>(env);
+  RTCStatsCollectorWrapper wrapper(pc, env);
+  auto callback = make_ref_counted<MockStatsCollectorCallback>();
+  EXPECT_CALL(*callback, OnStatsDelivered(_)).WillOnce([&] { loop.Quit(); });
+  wrapper.stats_collector().GetStatsReport(callback);
+  loop.Run();
+}
+
+// Similar to WaitPendingRequestGetsCallback except that we call
+// CancelPendingRequestAndGetShutdownTask to make sure the callback tasks won't
+// run (and callbacks not issued). This covers the following steps:
+// * Request stats
+// * Task posted from signaling to network thread.
+// * Task posted from network thread back to signaling
+// * The task for the signaling thread will be dropped, no callback.
+TEST(RTCStatsCollectorSafetyTest, CancelPendingRequestReturnsImmediately) {
+  RunLoop loop;
+  std::unique_ptr<Thread> worker_and_network = Thread::Create();
+  worker_and_network->Start();
+
+  auto env = CreateTestEnvironment();
+  auto pc = make_ref_counted<FakePeerConnectionForStats>(
+      env, worker_and_network.get());
+  RTCStatsCollectorWrapper wrapper(pc, env);
+  auto callback = make_ref_counted<MockStatsCollectorCallback>();
+
+  // The callback that should not be called.
+  EXPECT_CALL(*callback, OnStatsDelivered(_)).Times(0);
+
+  // Let's pause the network/worker threads.
+  Event blocker;
+  worker_and_network->PostTask([&]() { blocker.Wait(Event::kForever); });
+
+  // Issue the GetStats call. At this point, cancellation has not been made,
+  // this posts a task to the worker/network threads which will be blocked by
+  // the above task.
+  wrapper.stats_collector().GetStatsReport(callback);
+  ScopedOperationsBatcher network_tasks(worker_and_network.get());
+  ScopedOperationsBatcher worker_tasks(worker_and_network.get());
+
+  // Now cancel any ongoing stats gathering operations.
+  // This should cancel the outstanding operations and invoke pending callbacks
+  // immediately.
+  wrapper.stats_collector().CancelPendingRequestAndGetShutdownTasks(
+      network_tasks, worker_tasks);
+
+  // Resume the network and worker threads.
+  blocker.Set();
+
+  // Run the cleanup tasks.
+  network_tasks.Run();
+  worker_tasks.Run();
+}
+
+// This covers the following steps:
+// * Mark the network thread as not alive (via CancelPendingRequest)
+// * Request stats
+// * Task posted from signaling to network thread.
+// * The task for the network thread will be dropped, no further work done.
+TEST(RTCStatsCollectorSafetyTest, NetworkThreadSafetyPreventsCallback) {
+  RunLoop loop;
+  auto env = CreateTestEnvironment();
+  auto pc = make_ref_counted<FakePeerConnectionForStats>(env);
+  RTCStatsCollectorWrapper wrapper(pc, env);
+  auto callback = make_ref_counted<MockStatsCollectorCallback>();
+  EXPECT_CALL(*callback, OnStatsDelivered(_)).Times(0);
+  // Start by canceling any ongoing tasks. There aren't actually any ongoing
+  // tasks, but this gives us the network cleanup task.
+  ScopedOperationsBatcher network_tasks(pc->network_thread());
+  ScopedOperationsBatcher worker_tasks(pc->worker_thread());
+  wrapper.stats_collector().CancelPendingRequestAndGetShutdownTasks(
+      network_tasks, worker_tasks);
+  // Clean up the state on the network thread. This will have the effect of
+  // dropping any tasks targeting the network thread.
+  network_tasks.Run();
+  worker_tasks.Run();
+  // Now, attempt to get a stats report. This will try to post a task to the
+  // network thread, which will be dropped.
+  wrapper.stats_collector().GetStatsReport(callback);
+
+  loop.Flush();
+}
+
 TEST(RTCStatsCollectorTestWithFakeCollector, ThreadUsageAndResultsMerging) {
-  AutoThread main_thread_;
-  auto pc = make_ref_counted<FakePeerConnectionForStats>();
-  scoped_refptr<FakeRTCStatsCollector> stats_collector(
-      FakeRTCStatsCollector::Create(pc.get(), CreateEnvironment(),
-                                    50 * kNumMicrosecsPerMillisec));
-  stats_collector->VerifyThreadUsageAndResultsMerging();
+  GlobalSimulatedTimeController time_controller{Timestamp::Seconds(1234)};
+  Environment env = CreateTestEnvironment({.time = &time_controller});
+  scoped_refptr<FakePeerConnectionForStats> pc =
+      make_ref_counted<FakePeerConnectionForStats>(env);
+  std::unique_ptr<FakeRTCStatsCollector> stats_collector =
+      FakeRTCStatsCollector::Create(pc.get(), env);
+  stats_collector->GetStatsReport(stats_collector->callback());
+  time_controller.AdvanceTime(TimeDelta::Zero());
+  EXPECT_TRUE(stats_collector->HasVerifiedResults());
 }
 
 }  // namespace

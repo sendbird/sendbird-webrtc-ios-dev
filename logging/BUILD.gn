@@ -37,7 +37,6 @@ rtc_source_set("rtc_event_log_parse_status") {
   sources = [ "rtc_event_log/events/rtc_event_log_parse_status.h" ]
   deps = [
     "../rtc_base:checks",
-    "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/strings:string_view",
   ]
 }
@@ -58,13 +57,11 @@ rtc_library("rtc_event_field") {
   deps = [
     ":rtc_event_log_parse_status",
     ":rtc_event_number_encodings",
-    "../api:array_view",
     "../api/rtc_event_log",
     "../api/units:timestamp",
     "../rtc_base:bitstream_reader",
     "../rtc_base:checks",
     "../rtc_base:logging",
-    "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/strings:string_view",
   ]
 }
@@ -92,7 +89,6 @@ rtc_library("rtc_event_pacing") {
   deps = [
     ":rtc_event_field",
     ":rtc_event_log_parse_status",
-    "../api:array_view",
     "../api/rtc_event_log",
     "../api/units:timestamp",
     "//third_party/abseil-cpp/absl/memory",
@@ -119,7 +115,6 @@ rtc_library("rtc_event_audio") {
     ":rtc_event_field",
     ":rtc_event_log_parse_status",
     ":rtc_stream_config",
-    "../api:array_view",
     "../api/rtc_event_log",
     "../api/units:timestamp",
     "../modules/audio_coding:audio_network_adaptor_config",
@@ -140,7 +135,6 @@ rtc_library("rtc_event_begin_end") {
   deps = [
     ":rtc_event_field",
     ":rtc_event_log_parse_status",
-    "../api:array_view",
     "../api/rtc_event_log",
     "../api/units:timestamp",
     "//third_party/abseil-cpp/absl/strings:string_view",
@@ -168,10 +162,29 @@ rtc_library("rtc_event_bwe") {
   deps = [
     ":rtc_event_field",
     ":rtc_event_log_parse_status",
-    "../api:array_view",
     "../api/rtc_event_log",
     "../api/transport:bandwidth_usage",
     "../api/units:data_rate",
+    "../api/units:timestamp",
+    "../rtc_base:checks",
+    "//third_party/abseil-cpp/absl/memory",
+    "//third_party/abseil-cpp/absl/strings:string_view",
+  ]
+}
+
+rtc_library("rtc_event_bwe_update_scream") {
+  visibility = [ "*" ]
+  sources = [
+    "rtc_event_log/events/rtc_event_bwe_update_scream.cc",
+    "rtc_event_log/events/rtc_event_bwe_update_scream.h",
+  ]
+
+  deps = [
+    ":rtc_event_log_parse_status",
+    "../api/rtc_event_log",
+    "../api/units:data_rate",
+    "../api/units:data_size",
+    "../api/units:time_delta",
     "../api/units:timestamp",
     "../rtc_base:checks",
     "//third_party/abseil-cpp/absl/memory",
@@ -188,32 +201,9 @@ rtc_library("rtc_event_frame_events") {
   deps = [
     ":rtc_event_field",
     ":rtc_event_log_parse_status",
-    "../api:array_view",
     "../api/rtc_event_log",
     "../api/units:timestamp",
     "../api/video:video_frame",
-    "../rtc_base:timeutils",
-    "//third_party/abseil-cpp/absl/memory",
-    "//third_party/abseil-cpp/absl/strings:string_view",
-  ]
-}
-
-rtc_library("rtc_event_generic_packet_events") {
-  visibility = [ "*" ]
-  sources = [
-    "rtc_event_log/events/rtc_event_generic_ack_received.cc",
-    "rtc_event_log/events/rtc_event_generic_ack_received.h",
-    "rtc_event_log/events/rtc_event_generic_packet_received.cc",
-    "rtc_event_log/events/rtc_event_generic_packet_received.h",
-    "rtc_event_log/events/rtc_event_generic_packet_sent.cc",
-    "rtc_event_log/events/rtc_event_generic_packet_sent.h",
-  ]
-  deps = [
-    ":rtc_event_field",
-    ":rtc_event_log_parse_status",
-    "../api:array_view",
-    "../api/rtc_event_log",
-    "../api/units:timestamp",
     "../rtc_base:timeutils",
     "//third_party/abseil-cpp/absl/memory",
     "//third_party/abseil-cpp/absl/strings:string_view",
@@ -237,7 +227,6 @@ rtc_library("rtc_event_rtp_rtcp") {
   deps = [
     ":rtc_event_field",
     ":rtc_event_log_parse_status",
-    "../api:array_view",
     "../api:rtp_headers",
     "../api/rtc_event_log",
     "../api/units:timestamp",
@@ -262,7 +251,6 @@ rtc_library("rtc_event_video") {
     ":rtc_event_field",
     ":rtc_event_log_parse_status",
     ":rtc_stream_config",
-    "../api:array_view",
     "../api/rtc_event_log",
     "../api/units:timestamp",
     "../rtc_base:checks",
@@ -362,22 +350,20 @@ rtc_library("rtc_event_log_impl_encoder") {
       ":rtc_event_audio",
       ":rtc_event_begin_end",
       ":rtc_event_bwe",
+      ":rtc_event_bwe_update_scream",
       ":rtc_event_field",
       ":rtc_event_frame_events",
-      ":rtc_event_generic_packet_events",
       ":rtc_event_log2_proto",
       ":rtc_event_log_api",
       ":rtc_event_log_blob_encoding",
       ":rtc_event_log_delta_encoding",
-      ":rtc_event_log_proto",
       ":rtc_event_pacing",
       ":rtc_event_rtp_rtcp",
       ":rtc_event_video",
       ":rtc_stream_config",
-      "../api:array_view",
       "../api:candidate",
       "../api:dtls_transport_interface",
-      "../api/rtc_event_log:rtc_event_log",
+      "../api/rtc_event_log",
       "../api/transport:bandwidth_usage",
       "../api/units:timestamp",
       "../api/video:video_frame",
@@ -386,8 +372,6 @@ rtc_library("rtc_event_log_impl_encoder") {
       "../modules/rtp_rtcp:rtp_rtcp_format",
     ]
     sources += [
-      "rtc_event_log/encoder/rtc_event_log_encoder_legacy.cc",
-      "rtc_event_log/encoder/rtc_event_log_encoder_legacy.h",
       "rtc_event_log/encoder/rtc_event_log_encoder_new_format.cc",
       "rtc_event_log/encoder/rtc_event_log_encoder_new_format.h",
       "rtc_event_log/encoder/rtc_event_log_encoder_v3.cc",
@@ -407,8 +391,6 @@ if (rtc_enable_protobuf) {
       ":rtc_event_log_delta_encoding",
       ":rtc_event_log_optional_blob_encoding",
       ":rtc_event_log_parse_status",
-      ":rtc_event_log_proto",  # Why does this need to be included here?
-      "../api:array_view",
       "../rtc_base:bitstream_reader",
       "../rtc_base:checks",
       "../rtc_base:logging",
@@ -428,7 +410,7 @@ if (rtc_enable_protobuf) {
 if (rtc_enable_protobuf) {
   rtc_library("rtc_event_log_impl") {
     visibility = [
-      ":rtc_event_log_tests",
+      ":*",
       "../api/rtc_event_log:rtc_event_log_factory",
     ]
     sources = [
@@ -446,6 +428,7 @@ if (rtc_enable_protobuf) {
       "../api/rtc_event_log",
       "../api/task_queue",
       "../api/units:time_delta",
+      "../api/units:timestamp",
       "../rtc_base:checks",
       "../rtc_base:logging",
       "../rtc_base:macromagic",
@@ -482,6 +465,8 @@ rtc_library("fake_rtc_event_log") {
 
 if (rtc_enable_protobuf) {
   proto_library("rtc_event_log_proto") {
+    # Deprecated V1 event log format. Retained for offline parsing tools and
+    # historical log analysis pipelines (do not link into production binaries).
     visibility = [ "*" ]
     sources = [ "rtc_event_log/rtc_event_log.proto" ]
     proto_out_dir = "logging/rtc_event_log"
@@ -509,8 +494,8 @@ if (rtc_enable_protobuf) {
       ":rtc_event_audio",
       ":rtc_event_begin_end",
       ":rtc_event_bwe",
+      ":rtc_event_bwe_update_scream",
       ":rtc_event_frame_events",
-      ":rtc_event_generic_packet_events",
       ":rtc_event_log2_proto",
       ":rtc_event_log_blob_encoding",
       ":rtc_event_log_delta_encoding",
@@ -525,6 +510,7 @@ if (rtc_enable_protobuf) {
       "../api:candidate",
       "../api:dtls_transport_interface",
       "../api:function_view",
+      "../api:rtp_header_extension_id",
       "../api:rtp_headers",
       "../api:rtp_parameters",
       "../api/rtc_event_log",
@@ -535,6 +521,7 @@ if (rtc_enable_protobuf) {
       "../api/video:video_frame",
       "../modules:module_api_public",
       "../modules/audio_coding:audio_network_adaptor",
+      "../modules/rtp_rtcp:ntp_time_util",
       "../modules/rtp_rtcp:rtp_rtcp_format",
       "../rtc_base:checks",
       "../rtc_base:copy_on_write_buffer",
@@ -542,96 +529,239 @@ if (rtc_enable_protobuf) {
       "../rtc_base:protobuf_utils",
       "../rtc_base:rtc_numerics",
       "../rtc_base:safe_conversions",
+      "../rtc_base:sequence_number_util",
       "../rtc_base/system:file_wrapper",
-      "//third_party/abseil-cpp/absl/base:core_headers",
       "//third_party/abseil-cpp/absl/memory",
       "//third_party/abseil-cpp/absl/strings:string_view",
     ]
+
+    # Normally public deps should not be used, but the proto must be included
+    # by all targets depending on rtc_event_log_parser.
+    public_deps +=  # no-presubmit-check TODO(webrtc:8603)
+        [ ":rtc_event_log_proto" ]
   }
 
   if (rtc_include_tests) {
-    rtc_library("rtc_event_log_tests") {
+    rtc_library("rtc_event_log_unittest_helper") {
       testonly = true
       assert(rtc_enable_protobuf)
       sources = [
-        "rtc_event_log/dependency_descriptor_encoder_decoder_unittest.cc",
-        "rtc_event_log/encoder/blob_encoding_unittest.cc",
-        "rtc_event_log/encoder/delta_encoding_unittest.cc",
-        "rtc_event_log/encoder/optional_blob_encoding_unittest.cc",
-        "rtc_event_log/encoder/rtc_event_log_encoder_common_unittest.cc",
-        "rtc_event_log/encoder/rtc_event_log_encoder_unittest.cc",
-        "rtc_event_log/events/rtc_event_field_encoding_unittest.cc",
-        "rtc_event_log/events/rtc_event_field_extraction_unittest.cc",
-        "rtc_event_log/rtc_event_log_impl_unittest.cc",
-        "rtc_event_log/rtc_event_log_unittest.cc",
         "rtc_event_log/rtc_event_log_unittest_helper.cc",
         "rtc_event_log/rtc_event_log_unittest_helper.h",
-        "rtc_event_log/rtc_event_processor_unittest.cc",
       ]
       deps = [
-        ":dependency_descriptor_encoder_decoder",
         ":ice_log",
         ":rtc_event_audio",
         ":rtc_event_begin_end",
         ":rtc_event_bwe",
-        ":rtc_event_field",
+        ":rtc_event_bwe_update_scream",
         ":rtc_event_frame_events",
-        ":rtc_event_generic_packet_events",
         ":rtc_event_log2_proto",
-        ":rtc_event_log2_proto_include",
-        ":rtc_event_log_api",
-        ":rtc_event_log_blob_encoding",
-        ":rtc_event_log_delta_encoding",
-        ":rtc_event_log_impl",
-        ":rtc_event_log_impl_encoder",
-        ":rtc_event_log_optional_blob_encoding",
         ":rtc_event_log_parser",
         ":rtc_event_log_proto",
-        ":rtc_event_number_encodings",
         ":rtc_event_pacing",
         ":rtc_event_rtp_rtcp",
         ":rtc_event_video",
         ":rtc_stream_config",
-        "../api:array_view",
         "../api:candidate",
         "../api:dtls_transport_interface",
-        "../api:field_trials_view",
-        "../api:libjingle_logging_api",
-        "../api:rtc_event_log_output_file",
+        "../api:rtp_header_extension_id",
         "../api:rtp_headers",
         "../api:rtp_parameters",
-        "../api/environment",
-        "../api/environment:environment_factory",
         "../api/rtc_event_log",
-        "../api/rtc_event_log:rtc_event_log_factory",
         "../api/transport:bandwidth_usage",
         "../api/units:data_rate",
+        "../api/units:data_size",
         "../api/units:time_delta",
         "../api/units:timestamp",
         "../api/video:video_frame",
-        "../call",
-        "../call:call_interfaces",
         "../modules/audio_coding:audio_network_adaptor",
+        "../modules/audio_coding:audio_network_adaptor_config",
         "../modules/rtp_rtcp:rtp_rtcp_format",
         "../rtc_base:buffer",
         "../rtc_base:checks",
-        "../rtc_base:logging",
-        "../rtc_base:macromagic",
         "../rtc_base:random",
-        "../rtc_base:rtc_base_tests_utils",
-        "../rtc_base:safe_conversions",
-        "../rtc_base:timeutils",
         "../system_wrappers",
-        "../test:explicit_key_value_config",
-        "../test:fileutils",
+        "../test:near_matcher",
         "../test:test_support",
-        "../test/logging:log_writer",
-        "../test/time_controller",
-        "//testing/gtest",
         "//third_party/abseil-cpp/absl/algorithm:container",
-        "//third_party/abseil-cpp/absl/memory",
+        "//third_party/abseil-cpp/absl/base:nullability",
         "//third_party/abseil-cpp/absl/strings:string_view",
       ]
+    }
+
+    if (!build_with_chromium) {
+      rtc_cc_test("dependency_descriptor_encoder_decoder_unittest") {
+        sources = [
+          "rtc_event_log/dependency_descriptor_encoder_decoder_unittest.cc",
+        ]
+        deps = [
+          ":dependency_descriptor_encoder_decoder",
+          ":rtc_event_log2_proto_include",
+          ":rtc_event_log_delta_encoding",
+          ":rtc_event_log_optional_blob_encoding",
+          "../rtc_base:checks",
+          "../test:test_support",
+        ]
+      }
+
+      rtc_cc_test("blob_encoding_unittest") {
+        sources = [ "rtc_event_log/encoder/blob_encoding_unittest.cc" ]
+        deps = [
+          ":rtc_event_log_blob_encoding",
+          ":rtc_event_number_encodings",
+          "../rtc_base:checks",
+          "../test:test_support",
+          "//third_party/abseil-cpp/absl/strings:string_view",
+        ]
+      }
+
+      rtc_cc_test("delta_encoding_unittest") {
+        sources = [ "rtc_event_log/encoder/delta_encoding_unittest.cc" ]
+        deps = [
+          ":rtc_event_log_delta_encoding",
+          "../rtc_base:checks",
+          "../rtc_base:random",
+          "../test:test_support",
+        ]
+      }
+
+      rtc_cc_test("optional_blob_encoding_unittest") {
+        sources = [ "rtc_event_log/encoder/optional_blob_encoding_unittest.cc" ]
+        deps = [
+          ":rtc_event_log_optional_blob_encoding",
+          "../test:test_support",
+        ]
+      }
+
+      rtc_cc_test("rtc_event_log_encoder_common_unittest") {
+        sources =
+            [ "rtc_event_log/encoder/rtc_event_log_encoder_common_unittest.cc" ]
+        deps = [
+          ":rtc_event_number_encodings",
+          "../test:test_support",
+        ]
+      }
+
+      rtc_cc_test("rtc_event_log_encoder_unittest") {
+        sources = [ "rtc_event_log/encoder/rtc_event_log_encoder_unittest.cc" ]
+        deps = [
+          ":rtc_event_audio",
+          ":rtc_event_bwe",
+          ":rtc_event_bwe_update_scream",
+          ":rtc_event_frame_events",
+          ":rtc_event_log2_proto",
+          ":rtc_event_log_api",
+          ":rtc_event_log_impl_encoder",
+          ":rtc_event_log_parser",
+          ":rtc_event_log_proto",
+          ":rtc_event_log_unittest_helper",
+          ":rtc_event_pacing",
+          ":rtc_event_rtp_rtcp",
+          ":rtc_event_video",
+          "../api:field_trials_view",
+          "../api/rtc_event_log",
+          "../api/units:time_delta",
+          "../api/units:timestamp",
+          "../modules/audio_coding:audio_network_adaptor_config",
+          "../modules/rtp_rtcp:rtp_rtcp_format",
+          "../rtc_base:buffer",
+          "../rtc_base:checks",
+          "../rtc_base:logging",
+          "../rtc_base:random",
+          "../rtc_base:safe_conversions",
+          "../rtc_base:timeutils",
+          "../system_wrappers",
+          "../test:create_test_field_trials",
+          "../test:test_support",
+        ]
+      }
+
+      rtc_cc_test("rtc_event_field_encoding_unittest") {
+        sources =
+            [ "rtc_event_log/events/rtc_event_field_encoding_unittest.cc" ]
+        deps = [
+          ":rtc_event_field",
+          ":rtc_event_number_encodings",
+          "../api/rtc_event_log",
+          "../rtc_base:checks",
+          "../test:test_support",
+          "//third_party/abseil-cpp/absl/strings:string_view",
+        ]
+      }
+
+      rtc_cc_test("rtc_event_field_extraction_unittest") {
+        sources =
+            [ "rtc_event_log/events/rtc_event_field_extraction_unittest.cc" ]
+        deps = [
+          ":rtc_event_field",
+          "../rtc_base:random",
+          "../test:test_support",
+        ]
+      }
+
+      rtc_cc_test("rtc_event_log_impl_unittest") {
+        sources = [ "rtc_event_log/rtc_event_log_impl_unittest.cc" ]
+        deps = [
+          ":rtc_event_log_api",
+          ":rtc_event_log_impl",
+          "../api:libjingle_logging_api",
+          "../api/rtc_event_log",
+          "../api/units:time_delta",
+          "../api/units:timestamp",
+          "../rtc_base:checks",
+          "../test:create_test_environment",
+          "../test:test_support",
+          "../test/time_controller",
+          "//third_party/abseil-cpp/absl/strings:string_view",
+        ]
+      }
+
+      rtc_cc_test("rtc_event_log_unittest") {
+        sources = [ "rtc_event_log/rtc_event_log_unittest.cc" ]
+        deps = [
+          ":ice_log",
+          ":rtc_event_audio",
+          ":rtc_event_bwe",
+          ":rtc_event_bwe_update_scream",
+          ":rtc_event_frame_events",
+          ":rtc_event_log_parser",
+          ":rtc_event_log_unittest_helper",
+          ":rtc_event_pacing",
+          ":rtc_event_rtp_rtcp",
+          ":rtc_event_video",
+          "../api/rtc_event_log",
+          "../api/rtc_event_log:rtc_event_log_factory",
+          "../api/units:time_delta",
+          "../api/units:timestamp",
+          "../modules/rtp_rtcp:rtp_rtcp_format",
+          "../rtc_base:checks",
+          "../rtc_base:random",
+          "../rtc_base:timeutils",
+          "../system_wrappers",
+          "../test:create_test_environment",
+          "../test:fileutils",
+          "../test:near_matcher",
+          "../test:test_support",
+          "../test/logging:log_writer",
+          "../test/time_controller",
+        ]
+      }
+
+      rtc_cc_test("rtc_event_processor_unittest") {
+        sources = [ "rtc_event_log/rtc_event_processor_unittest.cc" ]
+        deps = [
+          ":rtc_event_begin_end",
+          ":rtc_event_bwe",
+          ":rtc_event_log_parser",
+          ":rtc_event_rtp_rtcp",
+          "../api:rtp_headers",
+          "../api/units:timestamp",
+          "../rtc_base:checks",
+          "../rtc_base:random",
+          "../test:test_support",
+        ]
+      }
     }
 
     if (!build_with_chromium) {
@@ -641,7 +771,6 @@ if (rtc_enable_protobuf) {
         deps = [
           ":rtc_event_log_parser",
           ":rtc_event_rtp_rtcp",
-          "../api:array_view",
           "../api:rtp_headers",
           "../api/rtc_event_log",
           "../modules/rtp_rtcp",
@@ -679,7 +808,6 @@ rtc_library("ice_log") {
   deps = [
     ":rtc_event_field",
     ":rtc_event_log_parse_status",
-    "../api:array_view",
     "../api:candidate",
     "../api:dtls_transport_interface",
     "../api:libjingle_logging_api",

@@ -36,7 +36,10 @@ rtc_library("logging_delay_variation_calculator") {
   deps = [
     ":delay_variation_calculator",
     "../../api/test/metrics:global_metrics_logger_and_exporter",
+    "../../api/test/metrics:metric",
+    "../../api/test/metrics:metrics_logger",
     "../../api/units:data_size",
+    "../../api/units:timestamp",
     "../../api/video:video_frame_type",
     "../../rtc_base:logging",
     "//third_party/abseil-cpp/absl/strings:string_view",
@@ -44,17 +47,25 @@ rtc_library("logging_delay_variation_calculator") {
 }
 
 if (rtc_include_tests) {
-  rtc_library("jitter_unittests") {
-    testonly = true
-    sources = [
-      "delay_variation_calculator_unittest.cc",
-      "logging_delay_variation_calculator_unittest.cc",
-    ]
+  rtc_cc_test("delay_variation_calculator_unittest") {
+    sources = [ "delay_variation_calculator_unittest.cc" ]
     deps = [
       ":delay_variation_calculator",
-      ":logging_delay_variation_calculator",
       "../../api/numerics",
+      "../../api/units:data_size",
+      "../../api/units:timestamp",
+      "../../api/video:video_frame_type",
+      "../../test:test_support",
+    ]
+  }
+
+  rtc_cc_test("logging_delay_variation_calculator_unittest") {
+    sources = [ "logging_delay_variation_calculator_unittest.cc" ]
+    deps = [
+      ":logging_delay_variation_calculator",
+      "../../api/test/metrics:metric",
       "../../api/test/metrics:metrics_logger",
+      "../../api/units:data_size",
       "../../api/units:timestamp",
       "../../system_wrappers",
       "../../test:test_support",

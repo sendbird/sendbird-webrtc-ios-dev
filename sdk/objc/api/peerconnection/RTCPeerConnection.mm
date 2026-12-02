@@ -28,12 +28,13 @@
 
 #include <memory>
 
-#include "api/jsep_ice_candidate.h"
+#include "api/jsep.h"
 #include "api/rtc_event_log_output_file.h"
 #include "api/set_local_description_observer_interface.h"
 #include "api/set_remote_description_observer_interface.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/numerics/safe_conversions.h"
+#include "rtc_base/system/plan_b_only.h"
 #include "sdk/objc/native/api/ssl_certificate_verifier.h"
 
 NSString *const kRTCPeerConnectionErrorDomain =
@@ -151,6 +152,7 @@ void PeerConnectionDelegateAdapter::OnSignalingChange(
 
 void PeerConnectionDelegateAdapter::OnAddStream(
     webrtc::scoped_refptr<MediaStreamInterface> stream) {
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   RTC_OBJC_TYPE(RTCPeerConnection) *peer_connection = peer_connection_;
   if (peer_connection == nil) {
     return;
@@ -165,10 +167,12 @@ void PeerConnectionDelegateAdapter::OnAddStream(
       alloc] initWithFactory:peer_connection.factory nativeMediaStream:stream];
 
   [delegate peerConnection:peer_connection didAddStream:media_stream];
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 }
 
 void PeerConnectionDelegateAdapter::OnRemoveStream(
     webrtc::scoped_refptr<MediaStreamInterface> stream) {
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   RTC_OBJC_TYPE(RTCPeerConnection) *peer_connection = peer_connection_;
   if (peer_connection == nil) {
     return;
@@ -182,6 +186,7 @@ void PeerConnectionDelegateAdapter::OnRemoveStream(
       alloc] initWithFactory:peer_connection.factory nativeMediaStream:stream];
 
   [delegate peerConnection:peer_connection didRemoveStream:mediaStream];
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 }
 
 void PeerConnectionDelegateAdapter::OnTrack(
@@ -309,7 +314,7 @@ void PeerConnectionDelegateAdapter::OnIceGatheringChange(
 }
 
 void PeerConnectionDelegateAdapter::OnIceCandidate(
-    const IceCandidateInterface *candidate) {
+    const IceCandidate *candidate) {
   RTC_OBJC_TYPE(RTCPeerConnection) *peer_connection = peer_connection_;
   if (peer_connection == nil) {
     return;
@@ -354,8 +359,8 @@ void PeerConnectionDelegateAdapter::OnIceCandidateError(
   }
 }
 
-void PeerConnectionDelegateAdapter::OnIceCandidatesRemoved(
-    const std::vector<webrtc::Candidate> &candidates) {
+void PeerConnectionDelegateAdapter::OnIceCandidateRemoved(
+    const webrtc::IceCandidate *c) {
   RTC_OBJC_TYPE(RTCPeerConnection) *peer_connection = peer_connection_;
   if (peer_connection == nil) {
     return;
@@ -365,16 +370,10 @@ void PeerConnectionDelegateAdapter::OnIceCandidatesRemoved(
   if (delegate == nil) {
     return;
   }
-  NSMutableArray *ice_candidates =
-      [NSMutableArray arrayWithCapacity:candidates.size()];
-  for (const auto &candidate : candidates) {
-    JsepIceCandidate candidate_wrapper(
-        candidate.transport_name(), -1, candidate);
-    RTC_OBJC_TYPE(RTCIceCandidate) *ice_candidate =
-        [[RTC_OBJC_TYPE(RTCIceCandidate) alloc]
-            initWithNativeCandidate:&candidate_wrapper];
-    [ice_candidates addObject:ice_candidate];
-  }
+  NSMutableArray *ice_candidates = [NSMutableArray arrayWithCapacity:1];
+  RTC_OBJC_TYPE(RTCIceCandidate) *ice_candidate =
+      [[RTC_OBJC_TYPE(RTCIceCandidate) alloc] initWithNativeCandidate:c];
+  [ice_candidates addObject:ice_candidate];
   [delegate peerConnection:peer_connection
       didRemoveIceCandidates:ice_candidates];
 }
@@ -391,17 +390,13 @@ void PeerConnectionDelegateAdapter::OnIceSelectedCandidatePairChanged(
     return;
   }
   const auto &selected_pair = event.selected_candidate_pair;
-  JsepIceCandidate local_candidate_wrapper(
-      selected_pair.local_candidate().transport_name(),
-      -1,
-      selected_pair.local_candidate());
+  IceCandidate local_candidate_wrapper(
+      event.transport_name, -1, selected_pair.local_candidate());
   RTC_OBJC_TYPE(RTCIceCandidate) *local_candidate =
       [[RTC_OBJC_TYPE(RTCIceCandidate) alloc]
           initWithNativeCandidate:&local_candidate_wrapper];
-  JsepIceCandidate remote_candidate_wrapper(
-      selected_pair.remote_candidate().transport_name(),
-      -1,
-      selected_pair.remote_candidate());
+  IceCandidate remote_candidate_wrapper(
+      event.transport_name, -1, selected_pair.remote_candidate());
   RTC_OBJC_TYPE(RTCIceCandidate) *remote_candidate =
       [[RTC_OBJC_TYPE(RTCIceCandidate) alloc]
           initWithNativeCandidate:&remote_candidate_wrapper];
@@ -614,7 +609,7 @@ void PeerConnectionDelegateAdapter::OnRemoveTrack(
 }
 
 - (void)addIceCandidate:(RTC_OBJC_TYPE(RTCIceCandidate) *)candidate {
-  std::unique_ptr<const webrtc::IceCandidateInterface> iceCandidate(
+  std::unique_ptr<const webrtc::IceCandidate> iceCandidate(
       candidate.nativeCandidate);
   _peerConnection->AddIceCandidate(iceCandidate.get());
 }
@@ -637,32 +632,30 @@ void PeerConnectionDelegateAdapter::OnRemoveTrack(
 }
 - (void)removeIceCandidates:
     (NSArray<RTC_OBJC_TYPE(RTCIceCandidate) *> *)iceCandidates {
-  std::vector<webrtc::Candidate> candidates;
   for (RTC_OBJC_TYPE(RTCIceCandidate) * iceCandidate in iceCandidates) {
-    std::unique_ptr<const webrtc::IceCandidateInterface> candidate(
+    std::unique_ptr<webrtc::IceCandidate> candidate(
         iceCandidate.nativeCandidate);
     if (candidate) {
-      candidates.push_back(candidate->candidate());
-      // Need to fill the transport name from the sdp_mid.
-      candidates.back().set_transport_name(candidate->sdp_mid());
+      _peerConnection->RemoveIceCandidate(candidate.get());
     }
-  }
-  if (!candidates.empty()) {
-    _peerConnection->RemoveIceCandidates(candidates);
   }
 }
 
 - (void)addStream:(RTC_OBJC_TYPE(RTCMediaStream) *)stream {
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   if (!_peerConnection->AddStream(stream.nativeMediaStream.get())) {
     RTCLogError(@"Failed to add stream: %@", stream);
     return;
   }
   [_localStreams addObject:stream];
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 }
 
 - (void)removeStream:(RTC_OBJC_TYPE(RTCMediaStream) *)stream {
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   _peerConnection->RemoveStream(stream.nativeMediaStream.get());
   [_localStreams removeObject:stream];
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
 }
 
 - (nullable RTC_OBJC_TYPE(RTCRtpSender) *)
@@ -862,8 +855,10 @@ void PeerConnectionDelegateAdapter::OnRemoveTrack(
                                        streamId:(NSString *)streamId {
   std::string nativeKind = [NSString stdStringForString:kind];
   std::string nativeStreamId = [NSString stdStringForString:streamId];
+  RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN();
   webrtc::scoped_refptr<webrtc::RtpSenderInterface> nativeSender(
       _peerConnection->CreateSender(nativeKind, nativeStreamId));
+  RTC_ALLOW_PLAN_B_DEPRECATION_END();
   return nativeSender ?
       [[RTC_OBJC_TYPE(RTCRtpSender) alloc] initWithFactory:self.factory
                                            nativeRtpSender:nativeSender] :

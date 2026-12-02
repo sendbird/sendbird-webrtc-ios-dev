@@ -17,15 +17,15 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 
-#include "api/array_view.h"
 #include "api/scoped_refptr.h"
 #include "api/video/color_space.h"
 #include "api/video/encoded_image.h"
 #include "api/video/render_resolution.h"
+#include "api/video/video_codec_constants.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_frame_buffer.h"
-#include "api/video/video_frame_type.h"
 #include "api/video_codecs/video_decoder.h"
 #include "common_video/include/video_frame_buffer.h"
 #include "modules/video_coding/codecs/vp9/vp9_frame_buffer_pool.h"
@@ -33,10 +33,10 @@
 #include "modules/video_coding/utility/vp9_uncompressed_header_parser.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
-#include "vpx/vp8dx.h"
-#include "vpx/vpx_decoder.h"
-#include "vpx/vpx_encoder.h"
-#include "vpx/vpx_image.h"
+#include "third_party/libvpx/source/libvpx/vpx/vp8dx.h"
+#include "third_party/libvpx/source/libvpx/vpx/vpx_decoder.h"
+#include "third_party/libvpx/source/libvpx/vpx/vpx_encoder.h"
+#include "third_party/libvpx/source/libvpx/vpx/vpx_image.h"
 
 namespace webrtc {
 namespace {
@@ -207,10 +207,10 @@ int LibvpxVp9Decoder::Decode(const EncodedImage& input_image,
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
 
-  if (input_image._frameType == VideoFrameType::kVideoFrameKey) {
+  if (input_image.IsKey()) {
     std::optional<Vp9UncompressedHeader> frame_info =
         ParseUncompressedVp9Header(
-            MakeArrayView(input_image.data(), input_image.size()));
+            std::span(input_image.data(), input_image.size()));
     if (frame_info) {
       RenderResolution frame_resolution(frame_info->frame_width,
                                         frame_info->frame_height);
@@ -231,8 +231,9 @@ int LibvpxVp9Decoder::Decode(const EncodedImage& input_image,
 
   // Always start with a complete key frame.
   if (key_frame_required_) {
-    if (input_image._frameType != VideoFrameType::kVideoFrameKey)
+    if (!input_image.IsKey()) {
       return WEBRTC_VIDEO_CODEC_ERROR;
+    }
     key_frame_required_ = false;
   }
   vpx_codec_iter_t iter = nullptr;
@@ -245,7 +246,7 @@ int LibvpxVp9Decoder::Decode(const EncodedImage& input_image,
   // `libvpx_buffer_pool_`. In practice libvpx keeps a few (~3-4) buffers alive
   // at a time.
   if (vpx_codec_decode(decoder_, buffer,
-                       static_cast<unsigned int>(input_image.size()), 0,
+                       static_cast<unsigned int>(input_image.size()), nullptr,
                        VPX_DL_REALTIME)) {
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
@@ -265,13 +266,28 @@ int LibvpxVp9Decoder::Decode(const EncodedImage& input_image,
   return WEBRTC_VIDEO_CODEC_OK;
 }
 
-int LibvpxVp9Decoder::ReturnFrame(
-    const vpx_image_t* img,
-    uint32_t timestamp,
-    int qp,
-    const webrtc::ColorSpace* explicit_color_space) {
+int LibvpxVp9Decoder::ReturnFrame(const vpx_image_t* img,
+                                  uint32_t timestamp,
+                                  int qp,
+                                  const ColorSpace* explicit_color_space) {
   if (img == nullptr) {
     // Decoder OK and nullptr image => No show frame.
+    return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+  }
+
+  if (img->d_w > kMaxFrameSidePixels || img->d_h > kMaxFrameSidePixels) {
+    RTC_LOG(LS_ERROR)
+        << "Unsupported frame dimensions produced by the decoder: " << img->d_w
+        << "x" << img->d_h;
+    return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+  }
+
+  // The buffer types below only represent 8-bit and 10-bit content. Without
+  // this check, e.g. 12-bit samples (VP9 profile 2 and 3) would be wrapped as
+  // 10-bit buffers, and ExtractVP9ColorSpace() would get an unexpected depth.
+  if (img->bit_depth != 8 && img->bit_depth != 10) {
+    RTC_LOG(LS_ERROR) << "Unsupported bit depth produced by the decoder: "
+                      << img->bit_depth;
     return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
   }
 
