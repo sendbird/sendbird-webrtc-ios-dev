@@ -21,31 +21,21 @@
     # This is required because WebRTC mb.py overwrites the default configs
     # and Chromium's mb.py checks the default config contains 'chromium'.
     'chromium': {},
-    'chromium.infra.codesearch': {
-      'codesearch-gen-webrtc-android': {
-        'android': 'android_debug_static_bot_arm',
-      },
-      'codesearch-gen-webrtc-linux': {
-        'linux': 'codesearch_gen_linux_bot',
-      }
-    },
     'client.webrtc': {
       # Android
-      'Android32': 'android_release_bot_arm',
-      'Android32 (dbg)': 'android_debug_static_bot_arm',
-      'Android32 (more configs)': {
-        'bwe_test_logging': 'bwe_test_logging_android_arm',
-        'dummy_audio_file_devices_no_protobuf':
-        'dummy_audio_file_devices_no_protobuf_android_arm',
-        'rtti_no_sctp': 'rtti_no_sctp_android_arm',
-      },
       'Android32 Builder arm': 'android_pure_release_bot_arm',
       'Android32 Builder x86': 'android_release_bot_x86',
-      'Android32 Builder x86 (dbg)': 'android_debug_static_bot_x86',
+      'Android32 Builder x86 (dbg)': 'android_debug_bot_x86',
       'Android64': 'android_release_bot_arm64',
-      'Android64 (dbg)': 'android_debug_static_bot_arm64',
+      'Android64 (dbg)': 'android_debug_bot_arm64',
+      'Android64 (more configs)': {
+        'dummy_audio_file_devices_no_protobuf':
+        'dummy_audio_file_devices_no_protobuf_android_arm64',
+        'rtti_no_sctp': 'rtti_no_sctp_android_arm64',
+        'cxx23': 'use_cxx23_android_arm64',
+      },
       'Android64 Builder arm64': 'android_pure_release_bot_arm64',
-      'Android64 Builder x64 (dbg)': 'android_debug_static_bot_x64',
+      'Android64 Builder x64 (dbg)': 'android_debug_bot_x64',
 
       # Fuchsia
       'Fuchsia Builder': 'release_bot_x64_fuchsia',
@@ -55,10 +45,16 @@
       # "More configs" bots will build all the following configs in sequence.
       # This is using MB's "phases" feature.
       'Linux (more configs)': {
-        'bwe_test_logging': 'bwe_test_logging_x64',
         'dummy_audio_file_devices_no_protobuf':
         'dummy_audio_file_devices_no_protobuf_x64',
         'rtti_no_sctp': 'rtti_no_sctp_x64',
+        'disable_trace_events': 'disable_trace_events_x64',
+        'perfetto': 'perfetto_x64',
+        'openssl': 'openssl_x64',
+        'libstdcpp': 'libstdcpp_x64',
+        'no_lld': 'no_lld_x64',
+        'no_psnr': 'no_psnr_x64',
+        'cxx23': 'use_cxx23_x64',
       },
       'Linux Asan': 'asan_lsan_clang_release_bot_x64',
       'Linux MSan': 'msan_clang_release_bot_x64',
@@ -77,19 +73,18 @@
       'Linux64 Release (Libfuzzer)': 'libfuzzer_asan_release_bot_x64',
 
       # Mac
-      'Mac Asan': 'mac_asan_clang_release_bot_x64',
-      'Mac64 Builder': 'pure_release_bot_x64',
-      'Mac64 Debug': 'debug_bot_x64',
-      'Mac64 Release': 'release_bot_x64',
+      'Mac Asan': 'mac_asan_clang_release_bot_arm64',
+      'Mac64 Debug': 'debug_bot_arm64',
+      'Mac64 Release': 'release_bot_arm64',
       'MacARM64 M1 Release': 'release_bot_arm64',
       'MacArm64 Builder': 'release_bot_arm64',
 
       # Windows
       'Win (more configs)': {
-        'bwe_test_logging': 'bwe_test_logging_x86',
         'dummy_audio_file_devices_no_protobuf':
         'dummy_audio_file_devices_no_protobuf_x86',
         'rtti_no_sctp': 'rtti_no_sctp_no_unicode_win_x86',
+        'cxx23': 'use_cxx23_x86',
       },
       'Win32 Debug (Clang)': 'win_clang_debug_bot_x86',
       'Win32 Release (Clang)': 'win_clang_release_bot_x86',
@@ -99,22 +94,9 @@
       'Win64 Release (Clang)': 'win_clang_release_bot_x64',
 
       # iOS
-      'iOS Debug (simulator)': 'ios_debug_bot_x64',
+      'iOS Debug (simulator)': 'ios_debug_bot_arm64',
       'iOS64 Debug': 'ios_debug_bot_arm64',
       'iOS64 Release': 'ios_release_bot_arm64',
-    },
-    'client.webrtc.fyi': {
-      # Android
-      'Android ASan (swarming)': 'android_asan_shared_release_bot_arm',
-      'Android Perf (swarming)': 'android_pure_release_bot_arm',
-
-      # Mac
-      'Mac (swarming)': 'release_bot_x64',
-
-      # Windows
-      'Win (swarming)': 'release_bot_x86',
-      'Win64 Debug (Win10)': 'debug_bot_x64',
-      'Win64 Debug (Win8)': 'debug_bot_x64',
     },
     'client.webrtc.perf': {
       # These are here because testers need to gn gen + ninja for the
@@ -122,41 +104,30 @@
       # build anything).
       # TODO(http://crbug.com/1029452): Nuke these and isolate on builder
       # instead?
-      'Perf Android32 (O Pixel2)': 'release_bot_x64',
       'Perf Android32 (R Pixel5)': 'release_bot_x64',
-      'Perf Android64 (O Pixel2)': 'release_bot_x64',
       'Perf Android64 (R Pixel5)': 'release_bot_x64',
       'Perf Fuchsia': 'release_bot_x64_fuchsia',
-      'Perf Linux Bionic': 'release_bot_x64',
-      'Perf Linux Trusty': 'release_bot_x64',
-      'Perf Mac 11': 'release_bot_x64',
+      'Perf Linux': 'release_bot_x64',
       'Perf Mac M1 Arm64 12': 'release_bot_x64',
       'Perf Win 10': 'release_bot_x64',
     },
-    'internal.client.webrtc': {
-      'iOS64 Debug': 'ios_internal_debug_bot_arm64',
-      'iOS64 Perf': 'ios_internal_pure_release_bot_arm64',
-      'iOS64 Release': 'ios_internal_release_bot_arm64',
-    },
     'tryserver.webrtc': {
       # Android
-      'android_arm64_dbg': 'android_release_bot_arm64',
-      'android_arm64_rel': 'android_release_bot_arm64',
-      'android_arm_dbg': 'android_debug_static_bot_arm',
+      'android_arm_dbg': 'android_debug_bot_arm64',
       'android_arm_more_configs': {
-        'bwe_test_logging': 'bwe_test_logging_android_arm',
         'dummy_audio_file_devices_no_protobuf':
-        'dummy_audio_file_devices_no_protobuf_android_arm',
-        'rtti_no_sctp': 'rtti_no_sctp_android_arm',
+        'dummy_audio_file_devices_no_protobuf_android_arm64',
+        'rtti_no_sctp': 'rtti_no_sctp_android_arm64',
+        'disable_trace_events': 'disable_trace_events_android_arm64',
+        'perfetto': 'perfetto_android_arm64',
+        'cxx23': 'use_cxx23_android_arm64',
       },
-      'android_arm_rel': 'android_release_bot_arm',
-      'android_compile_arm64_dbg': 'android_debug_static_bot_arm64',
-      'android_compile_arm64_rel': 'android_pure_release_bot_arm64',
-      'android_compile_arm_dbg': 'android_debug_static_bot_arm',
-      'android_compile_arm_rel': 'android_pure_release_bot_arm',
-      'android_compile_x64_dbg': 'android_debug_static_bot_x64',
+      'android_arm_rel': 'android_release_bot_arm64',
+      'android_compile_arm_dbg': 'android_debug_bot_arm64',
+      'android_compile_arm_rel': 'android_pure_release_bot_arm64',
+      'android_compile_x64_dbg': 'android_debug_bot_x64',
       'android_compile_x64_rel': 'android_release_bot_x64',
-      'android_compile_x86_dbg': 'android_debug_static_bot_x86',
+      'android_compile_x86_dbg': 'android_debug_bot_x86',
       'android_compile_x86_rel': 'android_release_bot_x86',
 
       # Fuchsia
@@ -165,7 +136,10 @@
       # iOS
       'ios_compile_arm64_dbg': 'ios_debug_bot_arm64',
       'ios_compile_arm64_rel': 'ios_release_bot_arm64',
-      'ios_dbg_simulator': 'ios_debug_bot_x64',
+      'ios_dbg_simulator': 'ios_debug_bot_arm64',
+
+      # Include What You Use
+      'iwyu_verifier': 'release_bot_x64',
 
       # Linux
       'linux_asan': 'asan_lsan_clang_release_bot_x64',
@@ -181,10 +155,16 @@
       'linux_dbg': 'debug_bot_x64',
       'linux_libfuzzer_rel': 'libfuzzer_asan_release_bot_x64',
       'linux_more_configs': {
-        'bwe_test_logging': 'bwe_test_logging_x64',
         'dummy_audio_file_devices_no_protobuf':
         'dummy_audio_file_devices_no_protobuf_x64',
         'rtti_no_sctp': 'rtti_no_sctp_x64',
+        'disable_trace_events': 'disable_trace_events_x64',
+        'perfetto': 'perfetto_x64',
+        'openssl': 'openssl_x64',
+        'libstdcpp': 'libstdcpp_x64',
+        'no_lld': 'no_lld_x64',
+        'no_psnr': 'no_psnr_x64',
+        'cxx23': 'use_cxx23_x64',
       },
       'linux_msan': 'msan_clang_release_bot_x64',
       'linux_rel': 'release_bot_x64',
@@ -195,15 +175,17 @@
       'linux_x86_rel': 'release_bot_x86',
 
       # Mac
-      'mac_asan': 'mac_asan_clang_release_bot_x64',
-      'mac_compile_dbg': 'debug_bot_x64',
-      'mac_compile_rel': 'pure_release_bot_x64',
-      'mac_dbg': 'debug_bot_x64',
+      'mac_asan': 'mac_asan_clang_release_bot_arm64',
+      'mac_compile_dbg': 'debug_bot_arm64',
+      'mac_compile_rel': 'pure_release_bot_arm64',
+      'mac_dbg': 'debug_bot_arm64',
       'mac_dbg_m1': 'debug_bot_arm64',
-      'mac_rel': 'release_bot_x64',
+      'mac_rel': 'release_bot_arm64',
       'mac_rel_m1': 'release_bot_arm64',
 
       # Windows
+      'win11_debug': 'win_clang_debug_bot_x64',
+      'win11_release': 'win_clang_release_bot_x64',
       'win_asan': 'win_asan_clang_release_bot_x64',
       'win_compile_x64_clang_dbg': 'win_clang_debug_bot_x64',
       'win_compile_x64_clang_rel': 'win_clang_release_bot_x64',
@@ -214,10 +196,12 @@
       'win_x86_clang_dbg': 'win_clang_debug_bot_x86',
       'win_x86_clang_rel': 'win_clang_release_bot_x86',
       'win_x86_more_configs': {
-        'bwe_test_logging': 'bwe_test_logging_x86',
         'dummy_audio_file_devices_no_protobuf':
         'dummy_audio_file_devices_no_protobuf_x86',
         'rtti_no_sctp': 'rtti_no_sctp_no_unicode_win_x86',
+        'disable_trace_events': 'disable_trace_events_x86',
+        'perfetto': 'perfetto_x86',
+        'cxx23': 'use_cxx23_x86',
       },
     }
   },
@@ -227,130 +211,239 @@
   # A given config *may* be platform-specific but is not necessarily so (i.e.,
   # we might have mac, win, and linux bots all using the 'release_bot' config).
   'configs': {
-    'android_asan_shared_release_bot_arm':
-    ['android', 'asan', 'clang', 'pure_release_bot', 'arm'],
-    'android_debug_static_bot_arm': ['android', 'debug_static_bot', 'arm'],
-    'android_debug_static_bot_arm64': ['android', 'debug_static_bot', 'arm64'],
-    'android_debug_static_bot_x64': ['android', 'debug_static_bot', 'x64'],
-    'android_debug_static_bot_x86': ['android', 'debug_static_bot', 'x86'],
-    'android_pure_release_bot_arm': ['android', 'pure_release_bot', 'arm'],
-    'android_pure_release_bot_arm64': ['android', 'pure_release_bot', 'arm64'],
-    'android_release_bot_arm': ['android', 'release_bot', 'arm'],
-    'android_release_bot_arm64': ['android', 'release_bot', 'arm64'],
-    'android_release_bot_x64': ['android', 'release_bot', 'x64'],
-    'android_release_bot_x86': ['android', 'release_bot', 'x86'],
-    'asan_lsan_clang_release_bot_x64':
-    ['asan', 'lsan', 'clang', 'openh264', 'pure_release_bot', 'x64'],
-    'bwe_test_logging_android_arm':
-    ['android', 'debug_static_bot', 'arm', 'bwe_test_logging'],
-    'bwe_test_logging_x64': ['debug_bot', 'x64', 'bwe_test_logging'],
-    'bwe_test_logging_x86': ['debug_bot', 'x86', 'bwe_test_logging'],
-    'code_coverage_bot_x64': [
-      'openh264', 'release_bot', 'x64', 'code_coverage',
-      'partial_code_coverage_instrumentation'
+    'android_debug_bot_arm64': [
+      'android',
+      'debug_bot',
+      'arm64',
+      'h265',
     ],
-    'codesearch_gen_linux_bot': ['openh264', 'debug_bot', 'minimal_symbols'],
-    'debug_bot_arm': ['openh264', 'debug_bot', 'arm'],
-    'debug_bot_arm64': ['openh264', 'debug_bot', 'arm64'],
-    'debug_bot_x64': ['openh264', 'debug_bot', 'x64'],
-    'debug_bot_x86': ['openh264', 'debug_bot', 'x86'],
-    'dummy_audio_file_devices_no_protobuf_android_arm': [
-      'android', 'debug_static_bot', 'arm', 'dummy_audio_file_devices',
-      'no_protobuf'
+    'android_debug_bot_x64': [
+      'android',
+      'debug_bot',
+      'x64',
+      'h265',
     ],
-    'dummy_audio_file_devices_no_protobuf_x64':
-    ['debug_bot', 'x64', 'dummy_audio_file_devices', 'no_protobuf'],
-    'dummy_audio_file_devices_no_protobuf_x86':
-    ['debug_bot', 'x86', 'dummy_audio_file_devices', 'no_protobuf'],
-    'ios_debug_bot_arm64':
-    ['ios', 'debug_bot', 'arm64', 'no_ios_code_signing', 'xctest'],
-    'ios_debug_bot_x64': ['ios', 'debug_bot', 'x64', 'xctest'],
-    'ios_internal_debug_bot_arm64': [
-      'ios', 'debug_bot', 'arm64', 'ios_code_signing_identity_description',
-      'xctest'
+    'android_debug_bot_x86': [
+      'android',
+      'debug_bot',
+      'x86',
+      'h265',
     ],
-    'ios_internal_pure_release_bot_arm64': [
-      'ios', 'pure_release_bot', 'arm64',
-      'ios_code_signing_identity_description', 'xctest'
+    'android_pure_release_bot_arm': [
+      'android',
+      'pure_release_bot',
+      'arm',
     ],
-    'ios_internal_release_bot_arm64': [
-      'ios', 'release_bot', 'arm64', 'ios_code_signing_identity_description',
-      'xctest'
+    'android_pure_release_bot_arm64': [
+      'android',
+      'pure_release_bot',
+      'arm64',
     ],
-    'ios_release_bot_arm64': [
-      'ios', 'release_bot', 'arm64', 'no_ios_code_signing', 'xctest',
+    'android_release_bot_arm64': [
+      'android',
+      'release_bot',
+      'arm64',
+      'h265',
     ],
-    'libfuzzer_asan_release_bot_x64': [
-      'libfuzzer', 'asan', 'optimize_for_fuzzing', 'openh264',
-      'pure_release_bot', 'x64'
+    'android_release_bot_x64': [
+      'android',
+      'release_bot',
+      'x64',
+      'h265',
     ],
-    'mac_asan_clang_release_bot_x64': [
+    'android_release_bot_x86': [
+      'android',
+      'release_bot',
+      'x86',
+      'h265',
+    ],
+    'asan_lsan_clang_release_bot_x64': [
       'asan',
+      'lsan',
       'clang',
       'openh264',
       'pure_release_bot',
       'x64',
+      'h265',
+    ],
+    'code_coverage_bot_x64': [
+      'openh264', 'release_bot', 'x64', 'code_coverage',
+      'partial_code_coverage_instrumentation', 'h265'
+    ],
+    'debug_bot_arm': ['openh264', 'debug_bot', 'arm', 'h265'],
+    'debug_bot_arm64': ['openh264', 'debug_bot', 'arm64', 'h265'],
+    'debug_bot_x64': ['openh264', 'debug_bot', 'x64', 'h265'],
+    'debug_bot_x86': ['openh264', 'debug_bot', 'x86', 'h265'],
+    'disable_trace_events_android_arm64': [
+      'android',
+      'arm64',
+      'disable_trace_events',
+      'release_bot',
+    ],
+    'disable_trace_events_x64': ['x64', 'disable_trace_events', 'release_bot'],
+    'disable_trace_events_x86': [
+      'x86',
+      'disable_trace_events',
+      'release_bot',
+    ],
+    'dummy_audio_file_devices_no_protobuf_android_arm64': [
+      'android',
+      'arm64',
+      'debug_bot',
+      'dummy_audio_file_devices',
+      'no_protobuf',
+    ],
+    'dummy_audio_file_devices_no_protobuf_x64':
+    ['debug_bot', 'x64', 'dummy_audio_file_devices', 'no_protobuf'],
+    'dummy_audio_file_devices_no_protobuf_x86': [
+      'debug_bot',
+      'x86',
+      'dummy_audio_file_devices',
+      'no_protobuf',
+    ],
+    'ios_debug_bot_arm64': [
+      'ios',
+      'ios_simulator',
+      'debug_bot',
+      'arm64',
+      'xctest',
+    ],
+    'ios_release_bot_arm64': [
+      'ios',
+      'ios_simulator',
+      'release_bot',
+      'arm64',
+      'no_ios_code_signing',
+      'xctest',
+      'rtc_objc_test_prefix',
+    ],
+    'libfuzzer_asan_release_bot_x64': [
+      'asan',
+      'h265',
+      'libfuzzer',
+      'openh264',
+      'optimize_for_fuzzing',
+      'pure_release_bot',
+      'x64',
+    ],
+    'libstdcpp_x64': ['debug_bot', 'x64', 'no_custom_libcxx'],
+    'mac_asan_clang_release_bot_arm64': [
+      'asan',
+      'clang',
+      'openh264',
+      'pure_release_bot',
+      'arm64',
+      'h265',
     ],
     'msan_clang_release_bot_x64':
-    ['msan', 'clang', 'openh264', 'pure_release_bot', 'x64'],
+    ['msan', 'clang', 'openh264', 'pure_release_bot', 'x64', 'h265'],
     'no_h264_debug_bot_x86': ['debug_bot', 'x86'],
-    'pure_release_bot_x64': ['openh264', 'pure_release_bot', 'x64'],
-    'pure_release_bot_x86': ['openh264', 'pure_release_bot', 'x86'],
-    'release_bot_arm': ['openh264', 'release_bot', 'arm'],
-    'release_bot_arm64': ['openh264', 'release_bot', 'arm64'],
-    'release_bot_x64': ['openh264', 'release_bot', 'x64'],
-    'release_bot_x64_fuchsia': ['openh264', 'release_bot', 'x64', 'fuchsia'],
-    'release_bot_x86': ['openh264', 'release_bot', 'x86'],
-    'rtti_no_sctp_android_arm':
-    ['android', 'debug_static_bot', 'arm', 'rtti', 'no_sctp'],
-    'rtti_no_sctp_no_unicode_win_x86':
-    ['debug_bot', 'x86', 'rtti', 'no_sctp', 'win_undef_unicode'],
+    'no_lld_x64': ['debug_bot', 'x64', 'no_lld'],
+    'no_psnr_x64': ['debug_bot', 'x64', 'no_psnr'],
+    'openssl_x64': ['debug_bot', 'x64', 'no_build_ssl'],
+    'perfetto_android_arm64': [
+      'android',
+      'arm64',
+      'perfetto',
+      'release_bot',
+    ],
+    'perfetto_x64': ['x64', 'perfetto', 'release_bot'],
+    'perfetto_x86': ['x86', 'perfetto', 'release_bot'],
+    'pure_release_bot_arm64': [
+      'openh264',
+      'pure_release_bot',
+      'no_symbols',
+      'arm64',
+      'h265',
+    ],
+    'pure_release_bot_x64': ['openh264', 'pure_release_bot', 'x64', 'h265'],
+    'pure_release_bot_x86': ['openh264', 'pure_release_bot', 'x86', 'h265'],
+    'release_bot_arm': ['openh264', 'release_bot', 'arm', 'h265'],
+    'release_bot_arm64': ['openh264', 'release_bot', 'arm64', 'h265'],
+    'release_bot_x64': ['openh264', 'release_bot', 'x64', 'h265'],
+    'release_bot_x64_fuchsia':
+    ['openh264', 'release_bot', 'x64', 'fuchsia', 'h265'],
+    'release_bot_x86': ['openh264', 'release_bot', 'x86', 'h265'],
+    'rtti_no_sctp_android_arm64': [
+      'android',
+      'arm64',
+      'debug_bot',
+      'no_sctp',
+      'rtti',
+    ],
+    'rtti_no_sctp_no_unicode_win_x86': [
+      'debug_bot',
+      'x86',
+      'rtti',
+      'no_sctp',
+      'win_undef_unicode',
+    ],
     'rtti_no_sctp_x64': ['debug_bot', 'x64', 'rtti', 'no_sctp'],
     'tsan_clang_release_bot_x64':
-    ['tsan', 'clang', 'openh264', 'pure_release_bot', 'x64'],
-    'ubsan_clang_release_bot_x64': [
-      'ubsan', 'clang', 'openh264', 'pure_release_bot', 'x64'
+    ['tsan', 'clang', 'openh264', 'pure_release_bot', 'x64', 'h265'],
+    'ubsan_clang_release_bot_x64':
+    ['ubsan', 'clang', 'openh264', 'pure_release_bot', 'x64', 'h265'],
+    'ubsan_vptr_clang_release_bot_x64':
+    ['ubsan_vptr', 'clang', 'openh264', 'pure_release_bot', 'x64', 'h265'],
+    'use_cxx23_android_arm64': [
+      'android',
+      'arm64',
+      'debug_bot',
+      'use_cxx23_flag',
     ],
-    'ubsan_vptr_clang_release_bot_x64': [
-      'ubsan_vptr', 'clang', 'openh264', 'pure_release_bot', 'x64'
+    'use_cxx23_x64': [
+      'debug_bot',
+      'use_cxx23_flag',
+      'x64',
+    ],
+    'use_cxx23_x86': [
+      'debug_bot',
+      'use_cxx23_flag',
+      'x86',
     ],
     'win_asan_clang_release_bot_x64': [
       'asan',
       'clang',
-      'full_symbols',
       'openh264',
       'pure_release_bot',
       'x64',
+      'h265',
     ],
     'win_clang_debug_bot_x64': [
       'clang',
       'openh264',
       'debug_bot',
       'x64',
+      'h265',
     ],
     'win_clang_debug_bot_x86': [
       'clang',
       'openh264',
       'debug_bot',
       'x86',
+      'h265',
     ],
     'win_clang_pure_release_bot_x64': [
       'clang',
       'openh264',
       'pure_release_bot',
+      'no_symbols',
       'x64',
+      'h265',
     ],
     'win_clang_release_bot_x64': [
       'clang',
       'openh264',
       'release_bot',
       'x64',
+      'h265',
     ],
     'win_clang_release_bot_x86': [
       'clang',
       'openh264',
       'release_bot',
       'x86',
+      'h265',
     ],
   },
 
@@ -358,7 +451,7 @@
   # mb should use. See //tools/mb/docs/user_guide.md for more information.
   'mixins': {
     'android': {
-      'gn_args': 'target_os="android"',
+      'gn_args': 'target_os="android" android_static_analysis="on"',
     },
     'arm': {
       'gn_args': 'target_cpu="arm"',
@@ -368,9 +461,6 @@
     },
     'asan': {
       'gn_args': 'is_asan=true',
-    },
-    'bwe_test_logging': {
-      'gn_args': 'rtc_enable_bwe_test_logging=true',
     },
     # is_clang=true by default, this is only to guard from upstream changes.
     'clang': {
@@ -389,10 +479,16 @@
       'gn_args': 'is_debug=true',
     },
     'debug_bot': {
-      'mixins': ['debug', 'reclient'],
+      'mixins': [
+        'debug',
+        'minimal_symbols',
+        'no_cc_test_bins',
+        'remoteexec',
+        'strict_field_trials',
+      ],
     },
-    'debug_static_bot': {
-      'mixins': ['debug', 'minimal_symbols', 'reclient'],
+    'disable_trace_events': {
+      'gn_args': 'rtc_disable_trace_events=true',
     },
     'dummy_audio_file_devices': {
       'gn_args': 'rtc_use_dummy_audio_file_devices=true',
@@ -400,17 +496,18 @@
     'fuchsia': {
       'gn_args': 'target_os="fuchsia"'
     },
-    'full_symbols': {
-      'gn_args': 'symbol_level=2',
+    'h265': {
+      'gn_args': 'rtc_use_h265=true',
     },
     'ios': {
       'gn_args': 'target_os="ios"',
     },
-    'ios_code_signing_identity_description': {
-      'gn_args': 'ios_code_signing_identity_description="Apple Development"',
+    'ios_simulator': {
+      'gn_args': 'target_environment="simulator"'
     },
     'libfuzzer': {
-      'gn_args': 'use_libfuzzer=true',
+      # use_fuzztest_wrapper=false by default, this is only for visibility.
+      'gn_args': 'use_libfuzzer=true use_fuzztest_wrapper=false',
     },
     'lsan': {
       'gn_args': 'is_lsan=true',
@@ -419,17 +516,34 @@
       'gn_args': 'symbol_level=1',
     },
     'msan': {
-      'gn_args': 'is_msan=true msan_track_origins=2'
-                 ' instrumented_libraries_release = "focal"',
+      'gn_args': 'is_msan=true msan_track_origins=2',
+    },
+    'no_build_ssl': {
+      'gn_args': 'rtc_build_ssl=false libsrtp_build_boringssl=false',
+    },
+    'no_cc_test_bins': {
+      'gn_args': 'rtc_build_cc_test_bins=false',
+    },
+    'no_custom_libcxx': {
+      'gn_args': 'use_custom_libcxx=false',
     },
     'no_ios_code_signing': {
       'gn_args': 'ios_enable_code_signing=false',
     },
+    'no_lld': {
+      'gn_args': 'use_lld=false',
+    },
     'no_protobuf': {
       'gn_args': 'rtc_enable_protobuf=false',
     },
+    'no_psnr': {
+      'gn_args': 'rtc_video_psnr=false',
+    },
     'no_sctp': {
       'gn_args': 'rtc_enable_sctp=false',
+    },
+    'no_symbols': {
+      'gn_args': 'symbol_level=0',
     },
     'openh264': {
       'gn_args': 'ffmpeg_branding="Chrome" rtc_use_h264=true',
@@ -441,23 +555,42 @@
       'gn_args':
       'coverage_instrumentation_input_file="//.code-coverage/files_to_instrument.txt"'
     },
+    'perfetto': {
+      'gn_args': 'rtc_use_perfetto=true',
+    },
     # The 'pure_release_bot' configuration is for release bots that are doing a
     # 100% release build without DCHECKs while 'release_bot' is a partial
     # release configs since `dcheck_always_on` is set to true.
     'pure_release_bot': {
-      'mixins': ['release', 'reclient', 'dcheck_off'],
-    },
-    'reclient': {
-      'gn_args': 'use_remoteexec=true',
+      'mixins': [
+        'release',
+        'remoteexec',
+        'dcheck_off',
+        'no_cc_test_bins'
+      ],
     },
     'release': {
       'gn_args': 'is_debug=false',
     },
     'release_bot': {
-      'mixins': ['pure_release_bot', 'dcheck_always_on'],
+      'mixins': [
+        'pure_release_bot',
+        'dcheck_always_on',
+        'no_symbols',
+        'strict_field_trials',
+      ],
+    },
+    'remoteexec': {
+      'gn_args': 'use_remoteexec=true use_reclient=false use_siso=true',
+    },
+    'rtc_objc_test_prefix': {
+      'gn_args': 'rtc_objc_prefix="RTC_TESTING"',
     },
     'rtti': {
       'gn_args': 'use_rtti=true',
+    },
+    'strict_field_trials': {
+      'gn_args': 'rtc_strict_field_trials="dcheck"',
     },
     'tsan': {
       'gn_args': 'is_tsan=true',
@@ -467,6 +600,9 @@
     },
     'ubsan_vptr': {
       'gn_args': 'is_ubsan_vptr=true is_ubsan_no_recover=true',
+    },
+    'use_cxx23_flag': {
+      'gn_args': 'use_cxx23=true',
     },
     'win_undef_unicode': {
       'gn_args': 'rtc_win_undef_unicode=true',

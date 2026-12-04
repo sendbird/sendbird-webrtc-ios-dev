@@ -15,42 +15,33 @@
 #include <stdint.h>
 
 #include <map>
-#include <memory>
-#include <set>
 
+#include "api/sequence_checker.h"
+#include "api/units/timestamp.h"
 #include "call/video_send_stream.h"
 #include "modules/include/module_common_types_public.h"
-#include "rtc_base/synchronization/mutex.h"
+#include "rtc_base/system/no_unique_address.h"
 #include "rtc_base/thread_annotations.h"
 #include "system_wrappers/include/clock.h"
 #include "video/stats_counter.h"
 
 namespace webrtc {
 
-// Used to collect delay stats for video streams. The class gets callbacks
-// from more than one threads and internally uses a mutex for data access
-// synchronization.
-// TODO(bugs.webrtc.org/11993): OnSendPacket and OnSentPacket will eventually
-// be called consistently on the same thread. Once we're there, we should be
-// able to avoid locking (at least for the fast path).
-class SendDelayStats : public SendPacketObserver {
+// Used to collect delay stats for video streams.
+class SendDelayStats {
  public:
   explicit SendDelayStats(Clock* clock);
-  ~SendDelayStats() override;
+  ~SendDelayStats();
 
   // Adds the configured ssrcs for the rtp streams.
   // Stats will be calculated for these streams.
   void AddSsrcs(const VideoSendStream::Config& config);
 
   // Called when a packet is sent (leaving socket).
-  bool OnSentPacket(int packet_id, int64_t time_ms);
+  bool OnSentPacket(int packet_id, Timestamp time);
 
- protected:
-  // From SendPacketObserver.
   // Called when a packet is sent to the transport.
-  void OnSendPacket(uint16_t packet_id,
-                    int64_t capture_time_ms,
-                    uint32_t ssrc) override;
+  void OnSendPacket(uint16_t packet_id, Timestamp capture_time, uint32_t ssrc);
 
  private:
   // Map holding sent packets (mapped by sequence number).
@@ -60,34 +51,26 @@ class SendDelayStats : public SendPacketObserver {
     }
   };
   struct Packet {
-    Packet(uint32_t ssrc, int64_t capture_time_ms, int64_t send_time_ms)
-        : ssrc(ssrc),
-          capture_time_ms(capture_time_ms),
-          send_time_ms(send_time_ms) {}
-    uint32_t ssrc;
-    int64_t capture_time_ms;
-    int64_t send_time_ms;
+    AvgCounter* send_delay;
+    Timestamp capture_time;
+    Timestamp send_time;
   };
-  typedef std::map<uint16_t, Packet, SequenceNumberOlderThan> PacketMap;
 
   void UpdateHistograms();
-  void RemoveOld(int64_t now, PacketMap* packets)
-      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
-  AvgCounter* GetSendDelayCounter(uint32_t ssrc)
-      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void RemoveOld(Timestamp now) RTC_RUN_ON(worker_sequence_checker_);
 
   Clock* const clock_;
-  Mutex mutex_;
 
-  PacketMap packets_ RTC_GUARDED_BY(mutex_);
-  size_t num_old_packets_ RTC_GUARDED_BY(mutex_);
-  size_t num_skipped_packets_ RTC_GUARDED_BY(mutex_);
+  RTC_NO_UNIQUE_ADDRESS SequenceChecker worker_sequence_checker_;
 
-  std::set<uint32_t> ssrcs_ RTC_GUARDED_BY(mutex_);
+  std::map<uint16_t, Packet, SequenceNumberOlderThan> packets_
+      RTC_GUARDED_BY(worker_sequence_checker_);
+  size_t num_old_packets_ RTC_GUARDED_BY(worker_sequence_checker_);
+  size_t num_skipped_packets_ RTC_GUARDED_BY(worker_sequence_checker_);
 
   // Mapped by SSRC.
-  std::map<uint32_t, std::unique_ptr<AvgCounter>> send_delay_counters_
-      RTC_GUARDED_BY(mutex_);
+  std::map<uint32_t, AvgCounter> send_delay_counters_
+      RTC_GUARDED_BY(worker_sequence_checker_);
 };
 
 }  // namespace webrtc

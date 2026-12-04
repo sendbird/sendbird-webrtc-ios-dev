@@ -12,24 +12,37 @@
 
 #include <string>
 
-#include "rtc_base/gunit.h"
+#include "api/environment/environment.h"
 #include "rtc_tools/network_tester/test_controller.h"
+#include "test/create_test_environment.h"
 #include "test/gtest.h"
+#include "test/run_loop.h"
 #include "test/testsupport/file_utils.h"
+#include "test/wait_until.h"
 
 namespace webrtc {
 
 TEST(NetworkTesterTest, ServerClient) {
-  rtc::AutoThread main_thread;
-  TestController client(
-      0, 0, webrtc::test::ResourcePath("network_tester/client_config", "dat"),
-      webrtc::test::OutputPath() + "client_packet_log.dat");
-  TestController server(
-      9090, 9090,
-      webrtc::test::ResourcePath("network_tester/server_config", "dat"),
-      webrtc::test::OutputPath() + "server_packet_log.dat");
-  client.SendConnectTo("127.0.0.1", 9090);
-  EXPECT_TRUE_WAIT(server.IsTestDone() && client.IsTestDone(), 2000);
+  test::RunLoop main_thread;
+  Environment env = CreateTestEnvironment();
+
+  const std::string client_log =
+      test::TempFilename(test::OutputPath(), "client_packet_log.dat");
+  const std::string server_log =
+      test::TempFilename(test::OutputPath(), "server_packet_log.dat");
+  {
+    TestController client(
+        env, 0, 0, test::ResourcePath("network_tester/client_config", "dat"),
+        client_log);
+    TestController server(
+        env, 0, 0, test::ResourcePath("network_tester/server_config", "dat"),
+        server_log);
+    client.SendConnectTo("127.0.0.1", server.local_port());
+    EXPECT_TRUE(
+        WaitUntil([&] { return server.IsTestDone() && client.IsTestDone(); }));
+  }
+  EXPECT_TRUE(test::RemoveFile(client_log));
+  EXPECT_TRUE(test::RemoveFile(server_log));
 }
 
 }  // namespace webrtc

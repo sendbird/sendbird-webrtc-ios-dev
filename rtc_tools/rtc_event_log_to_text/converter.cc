@@ -10,11 +10,17 @@
 
 #include "rtc_tools/rtc_event_log_to_text/converter.h"
 
-#include <inttypes.h>
-
+#include <cinttypes>
+#include <cstdio>
+#include <functional>
 #include <map>
+#include <string>
 #include <vector>
 
+#include "api/candidate.h"
+#include "api/rtp_parameters.h"
+#include "api/transport/bandwidth_usage.h"
+#include "api/video/video_codec_type.h"
 #include "logging/rtc_event_log/events/logged_rtp_rtcp.h"
 #include "logging/rtc_event_log/events/rtc_event_alr_state.h"
 #include "logging/rtc_event_log/events/rtc_event_audio_network_adaptation.h"
@@ -24,13 +30,11 @@
 #include "logging/rtc_event_log/events/rtc_event_begin_log.h"
 #include "logging/rtc_event_log/events/rtc_event_bwe_update_delay_based.h"
 #include "logging/rtc_event_log/events/rtc_event_bwe_update_loss_based.h"
+#include "logging/rtc_event_log/events/rtc_event_bwe_update_scream.h"
 #include "logging/rtc_event_log/events/rtc_event_dtls_transport_state.h"
 #include "logging/rtc_event_log/events/rtc_event_dtls_writable_state.h"
 #include "logging/rtc_event_log/events/rtc_event_end_log.h"
 #include "logging/rtc_event_log/events/rtc_event_frame_decoded.h"
-#include "logging/rtc_event_log/events/rtc_event_generic_ack_received.h"
-#include "logging/rtc_event_log/events/rtc_event_generic_packet_received.h"
-#include "logging/rtc_event_log/events/rtc_event_generic_packet_sent.h"
 #include "logging/rtc_event_log/events/rtc_event_ice_candidate_pair.h"
 #include "logging/rtc_event_log/events/rtc_event_ice_candidate_pair_config.h"
 #include "logging/rtc_event_log/events/rtc_event_neteq_set_minimum_delay.h"
@@ -45,6 +49,7 @@
 #include "logging/rtc_event_log/rtc_event_processor.h"
 #include "logging/rtc_event_log/rtc_stream_config.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/strings/str_join.h"
 
 namespace webrtc {
 namespace {
@@ -56,10 +61,22 @@ void PrintHeaderExtensionConfig(
     return;
   fprintf(output, " extension_map=");
   for (const RtpExtension& extension : rtp_extensions) {
-    fprintf(output, "{uri:%s,id:%d}", extension.uri.c_str(), extension.id);
+    fprintf(output, "{uri:%s,id:%d}", extension.uri.c_str(),
+            extension.id.value());
   }
 }
 
+inline const char* GetLabel(PacketDirection direction) {
+  static constexpr char kInLabel[] = "IN";
+  static constexpr char kOutLabel[] = "OUT";
+  return direction == PacketDirection::kIncomingPacket ? kInLabel : kOutLabel;
+}
+
+template <typename T>
+auto bind_direction(std::function<void(const T&, PacketDirection)> f,
+                    PacketDirection direction) {
+  return [f, direction](const T& msg) { f(msg, direction); };
+}
 }  // namespace
 
 bool Convert(std::string inputfile,
@@ -67,7 +84,7 @@ bool Convert(std::string inputfile,
              ParsedRtcEventLog::UnconfiguredHeaderExtensions
                  handle_unconfigured_extensions) {
   ParsedRtcEventLog parsed_log(handle_unconfigured_extensions,
-                               /*allow_incomplete_logs=*/true);
+                               /*allow_incomplete_log=*/true);
 
   auto status = parsed_log.ParseFile(inputfile);
   if (!status.ok()) {
@@ -175,7 +192,8 @@ bool Convert(std::string inputfile,
   auto bwe_probe_failure_handler =
       [&](const LoggedBweProbeFailureEvent& event) {
         fprintf(output, "BWE_PROBE_FAILURE %" PRId64 " id=%d reason=%d\n",
-                event.log_time_ms(), event.id, event.failure_reason);
+                event.log_time_ms(), event.id,
+                static_cast<int>(event.failure_reason));
       };
 
   auto bwe_probe_success_handler =
@@ -206,10 +224,23 @@ bool Convert(std::string inputfile,
             event.expected_packets);
   };
 
+  auto bwe_scream_update_handler = [&](const LoggedBweScreamUpdate& event) {
+    fprintf(output,
+            "BWE_SCREAM %" PRId64 "ref_window_bytes=%" PRId64
+            " data_in_flight_bytes=%" PRId64 " target_rate_kbps=%" PRId64
+            " smoothed_rtt_ms=%" PRId64 " avg_queue_delay_ms=%" PRId64
+            " l4s_marked_permille=%u\n",
+            event.log_time_ms(), event.ref_window.bytes(),
+            event.data_in_flight.bytes(), event.target_rate.kbps(),
+            event.smoothed_rtt.ms(), event.avg_queue_delay.ms(),
+            event.l4s_marked_permille);
+  };
+
   auto dtls_transport_state_handler =
       [&](const LoggedDtlsTransportState& event) {
         fprintf(output, "DTLS_TRANSPORT_STATE %" PRId64 " state=%d\n",
-                event.log_time_ms(), event.dtls_transport_state);
+                event.log_time_ms(),
+                static_cast<int>(event.dtls_transport_state));
       };
 
   auto dtls_transport_writable_handler =
@@ -229,12 +260,10 @@ bool Convert(std::string inputfile,
                 {IceCandidatePairConfigType::kNumValues, "NUM_VALUES"}};
 
         static const std::map<IceCandidateType, std::string>
-            candidate_type_name{{IceCandidateType::kUnknown, "UNKNOWN"},
-                                {IceCandidateType::kLocal, "LOCAL"},
-                                {IceCandidateType::kStun, "STUN"},
+            candidate_type_name{{IceCandidateType::kHost, "LOCAL"},
+                                {IceCandidateType::kSrflx, "STUN"},
                                 {IceCandidateType::kPrflx, "PRFLX"},
-                                {IceCandidateType::kRelay, "RELAY"},
-                                {IceCandidateType::kNumValues, "NUM_VALUES"}};
+                                {IceCandidateType::kRelay, "RELAY"}};
 
         static const std::map<IceCandidatePairProtocol, std::string>
             protocol_name{{IceCandidatePairProtocol::kUnknown, "UNKNOWN"},
@@ -321,7 +350,7 @@ bool Convert(std::string inputfile,
   auto incoming_rtp_packet_handler = [&](const LoggedRtpPacketIncoming& event) {
     fprintf(output, "RTP_IN %" PRId64, event.log_time_ms());
     fprintf(output, " ssrc=%u", event.rtp.header.ssrc);
-    fprintf(output, " seq_no=%u", event.rtp.header.sequenceNumber);
+    fprintf(output, " seq_num=%u", event.rtp.header.sequenceNumber);
     fprintf(output, " marker=%u", event.rtp.header.markerBit);
     fprintf(output, " pt=%u", event.rtp.header.payloadType);
     fprintf(output, " timestamp=%u", event.rtp.header.timestamp);
@@ -333,17 +362,18 @@ bool Convert(std::string inputfile,
       fprintf(output, " transmission_offset=%d",
               event.rtp.header.extension.transmissionTimeOffset);
     }
-    if (event.rtp.header.extension.hasAudioLevel) {
+    if (event.rtp.header.extension.audio_level()) {
       fprintf(output, " voice_activity=%d",
-              event.rtp.header.extension.voiceActivity);
-      fprintf(output, " audio_level=%u", event.rtp.header.extension.audioLevel);
+              event.rtp.header.extension.audio_level()->voice_activity());
+      fprintf(output, " audio_level=%u",
+              event.rtp.header.extension.audio_level()->level());
     }
     if (event.rtp.header.extension.hasVideoRotation) {
       fprintf(output, " video_rotation=%d",
               event.rtp.header.extension.videoRotation);
     }
     if (event.rtp.header.extension.hasTransportSequenceNumber) {
-      fprintf(output, " transport_seq_no=%u",
+      fprintf(output, " transport_seq_num=%u",
               event.rtp.header.extension.transportSequenceNumber);
     }
     fprintf(output, " header_length=%zu", event.rtp.header_length);
@@ -355,7 +385,7 @@ bool Convert(std::string inputfile,
   auto outgoing_rtp_packet_handler = [&](const LoggedRtpPacketOutgoing& event) {
     fprintf(output, "RTP_OUT %" PRId64, event.log_time_ms());
     fprintf(output, " ssrc=%u", event.rtp.header.ssrc);
-    fprintf(output, " seq_no=%u", event.rtp.header.sequenceNumber);
+    fprintf(output, " seq_num=%u", event.rtp.header.sequenceNumber);
     fprintf(output, " marker=%u", event.rtp.header.markerBit);
     fprintf(output, " pt=%u", event.rtp.header.payloadType);
     fprintf(output, " timestamp=%u", event.rtp.header.timestamp);
@@ -367,17 +397,18 @@ bool Convert(std::string inputfile,
       fprintf(output, " transmission_offset=%d",
               event.rtp.header.extension.transmissionTimeOffset);
     }
-    if (event.rtp.header.extension.hasAudioLevel) {
+    if (event.rtp.header.extension.audio_level()) {
       fprintf(output, " voice_activity=%d",
-              event.rtp.header.extension.voiceActivity);
-      fprintf(output, " audio_level=%u", event.rtp.header.extension.audioLevel);
+              event.rtp.header.extension.audio_level()->voice_activity());
+      fprintf(output, " audio_level=%u",
+              event.rtp.header.extension.audio_level()->level());
     }
     if (event.rtp.header.extension.hasVideoRotation) {
       fprintf(output, " video_rotation=%d",
               event.rtp.header.extension.videoRotation);
     }
     if (event.rtp.header.extension.hasTransportSequenceNumber) {
-      fprintf(output, " transport_seq_no=%u",
+      fprintf(output, " transport_seq_num=%u",
               event.rtp.header.extension.transportSequenceNumber);
     }
     fprintf(output, " header_length=%zu", event.rtp.header_length);
@@ -398,27 +429,75 @@ bool Convert(std::string inputfile,
                 event.log_time_ms());
       };
 
-  auto generic_packet_received_handler =
-      [&](const LoggedGenericPacketReceived& event) {
-        fprintf(output,
-                "GENERIC_PACKET_RECV %" PRId64 " packet_no=%" PRId64
-                " length=%d\n",
-                event.log_time_ms(), event.packet_number, event.packet_length);
-      };
-
-  auto generic_packet_sent_handler = [&](const LoggedGenericPacketSent& event) {
-    fprintf(output,
-            "GENERIC_PACKET_SENT %" PRId64 " packet_no=%" PRId64
-            " overhead_length=%zu "
-            "payload_length=%zu padding_length=%zu\n",
-            event.log_time_ms(), event.packet_number, event.overhead_length,
-            event.payload_length, event.padding_length);
+  auto rr_handler = [&output](const LoggedRtcpPacketReceiverReport& msg,
+                              PacketDirection direction) {
+    fprintf(output, "RTCP_RR_%s %" PRId64 " <contents omitted>\n",
+            GetLabel(direction), msg.log_time_ms());
   };
 
-  auto generic_ack_received_handler =
-      [&](const LoggedGenericAckReceived& event) {
-        fprintf(output, "GENERIC_ACK_RECV %" PRId64 " <contents omitted>\n",
-                event.log_time_ms());
+  auto sr_handler = [&output](const LoggedRtcpPacketSenderReport& msg,
+                              PacketDirection direction) {
+    fprintf(output, "RTCP_SR_%s %" PRId64 " <contents omitted>\n",
+            GetLabel(direction), msg.log_time_ms());
+  };
+
+  auto xr_handler = [&output](const LoggedRtcpPacketExtendedReports& msg,
+                              PacketDirection direction) {
+    fprintf(output, "RTCP_XR_%s %" PRId64 " <contents omitted>\n",
+            GetLabel(direction), msg.log_time_ms());
+  };
+
+  auto nack_handler = [&output](const LoggedRtcpPacketNack& msg,
+                                PacketDirection direction) {
+    fprintf(output, "RTCP_NACK_%s %" PRId64 " seq_nums=%s\n",
+            GetLabel(direction), msg.log_time_ms(),
+            StrJoin(msg.nack.packet_ids(), ",").c_str());
+  };
+
+  auto remb_handler = [&output](const LoggedRtcpPacketRemb& msg,
+                                PacketDirection direction) {
+    fprintf(output, "RTCP_REMB_%s %" PRId64 " <contents omitted>\n",
+            GetLabel(direction), msg.log_time_ms());
+  };
+
+  auto fir_handler = [&output](const LoggedRtcpPacketFir& msg,
+                               PacketDirection direction) {
+    fprintf(output, "RTCP_FIR_%s %" PRId64 " <contents omitted>\n",
+            GetLabel(direction), msg.log_time_ms());
+  };
+
+  auto pli_handler = [&output](const LoggedRtcpPacketPli& msg,
+                               PacketDirection direction) {
+    fprintf(output, "RTCP_PLI_%s %" PRId64 " <contents omitted>\n",
+            GetLabel(direction), msg.log_time_ms());
+  };
+
+  auto bye_handler = [&output](const LoggedRtcpPacketBye& msg,
+                               PacketDirection direction) {
+    fprintf(output, "RTCP_BYE_%s %" PRId64 " <contents omitted>\n",
+            GetLabel(direction), msg.log_time_ms());
+  };
+
+  auto transport_feedback_handler =
+      [&output](const LoggedRtcpPacketTransportFeedback& msg,
+                PacketDirection direction) {
+        fprintf(output, "RTCP_TWCC_%s %" PRId64 " <contents omitted>\n",
+                GetLabel(direction), msg.log_time_ms());
+      };
+
+  auto congestion_feedback_handler =
+      [&output](const LoggedRtcpCongestionControlFeedback& msg,
+                PacketDirection direction) {
+        fprintf(output, "RTCP_CCFB_%s %" PRId64 " <contents omitted>\n",
+                GetLabel(direction), msg.log_time_ms());
+      };
+
+  auto loss_notification_handler =
+      [&output](const LoggedRtcpPacketLossNotification& msg,
+                PacketDirection direction) {
+        fprintf(output,
+                "RTCP_LOSS_NOTIFICATION_%s %" PRId64 " <contents omitted>\n",
+                GetLabel(direction), msg.log_time_ms());
       };
 
   auto decoded_frame_handler = [&](const LoggedFrameDecoded& event) {
@@ -428,7 +507,7 @@ bool Convert(std::string inputfile,
         {VideoCodecType::kVideoCodecVP9, "VP9"},
         {VideoCodecType::kVideoCodecAV1, "AV1"},
         {VideoCodecType::kVideoCodecH264, "H264"},
-        {VideoCodecType::kVideoCodecMultiplex, "MULTIPLEX"}};
+        {VideoCodecType::kVideoCodecH265, "H265"}};
 
     fprintf(output,
             "FRAME_DECODED %" PRId64 " render_time=%" PRId64
@@ -478,6 +557,8 @@ bool Convert(std::string inputfile,
   processor.AddEvents(parsed_log.bwe_loss_updates(), bwe_loss_update_handler);
   processor.AddEvents(parsed_log.remote_estimate_events(),
                       remote_estimate_handler);
+  processor.AddEvents(parsed_log.bwe_scream_updates(),
+                      bwe_scream_update_handler);
 
   // Connectivity
   processor.AddEvents(parsed_log.dtls_transport_states(),
@@ -498,19 +579,112 @@ bool Convert(std::string inputfile,
     processor.AddEvents(stream.outgoing_packets, outgoing_rtp_packet_handler);
   }
 
-  // RTCP
+  // RTCP packets
   processor.AddEvents(parsed_log.incoming_rtcp_packets(),
                       incoming_rtcp_packet_handler);
   processor.AddEvents(parsed_log.outgoing_rtcp_packets(),
                       outgoing_rtcp_packet_handler);
 
-  // Generic packets
-  processor.AddEvents(parsed_log.generic_packets_received(),
-                      generic_packet_received_handler);
-  processor.AddEvents(parsed_log.generic_packets_sent(),
-                      generic_packet_sent_handler);
-  processor.AddEvents(parsed_log.generic_acks_received(),
-                      generic_ack_received_handler);
+  // RTCP submessages
+  processor.AddEvents(parsed_log.receiver_reports(kIncomingPacket),
+                      bind_direction<LoggedRtcpPacketReceiverReport>(
+                          rr_handler, kIncomingPacket),
+                      kIncomingPacket);
+
+  processor.AddEvents(parsed_log.receiver_reports(kOutgoingPacket),
+                      bind_direction<LoggedRtcpPacketReceiverReport>(
+                          rr_handler, kOutgoingPacket),
+                      kOutgoingPacket);
+
+  processor.AddEvents(
+      parsed_log.sender_reports(kIncomingPacket),
+      bind_direction<LoggedRtcpPacketSenderReport>(sr_handler, kIncomingPacket),
+      kIncomingPacket);
+  processor.AddEvents(
+      parsed_log.sender_reports(kOutgoingPacket),
+      bind_direction<LoggedRtcpPacketSenderReport>(sr_handler, kOutgoingPacket),
+      kOutgoingPacket);
+
+  processor.AddEvents(parsed_log.extended_reports(kIncomingPacket),
+                      bind_direction<LoggedRtcpPacketExtendedReports>(
+                          xr_handler, kIncomingPacket),
+                      kIncomingPacket);
+  processor.AddEvents(parsed_log.extended_reports(kOutgoingPacket),
+                      bind_direction<LoggedRtcpPacketExtendedReports>(
+                          xr_handler, kOutgoingPacket),
+                      kOutgoingPacket);
+
+  processor.AddEvents(
+      parsed_log.nacks(kIncomingPacket),
+      bind_direction<LoggedRtcpPacketNack>(nack_handler, kIncomingPacket),
+      kIncomingPacket);
+  processor.AddEvents(
+      parsed_log.nacks(kOutgoingPacket),
+      bind_direction<LoggedRtcpPacketNack>(nack_handler, kOutgoingPacket),
+      kOutgoingPacket);
+
+  processor.AddEvents(
+      parsed_log.rembs(kIncomingPacket),
+      bind_direction<LoggedRtcpPacketRemb>(remb_handler, kIncomingPacket),
+      kIncomingPacket);
+  processor.AddEvents(
+      parsed_log.rembs(kOutgoingPacket),
+      bind_direction<LoggedRtcpPacketRemb>(remb_handler, kOutgoingPacket),
+      kOutgoingPacket);
+
+  processor.AddEvents(
+      parsed_log.firs(kIncomingPacket),
+      bind_direction<LoggedRtcpPacketFir>(fir_handler, kIncomingPacket),
+      kIncomingPacket);
+  processor.AddEvents(
+      parsed_log.firs(kOutgoingPacket),
+      bind_direction<LoggedRtcpPacketFir>(fir_handler, kOutgoingPacket),
+      kOutgoingPacket);
+
+  processor.AddEvents(
+      parsed_log.plis(kIncomingPacket),
+      bind_direction<LoggedRtcpPacketPli>(pli_handler, kIncomingPacket),
+      kIncomingPacket);
+  processor.AddEvents(
+      parsed_log.plis(kOutgoingPacket),
+      bind_direction<LoggedRtcpPacketPli>(pli_handler, kOutgoingPacket),
+      kOutgoingPacket);
+
+  processor.AddEvents(
+      parsed_log.byes(kIncomingPacket),
+      bind_direction<LoggedRtcpPacketBye>(bye_handler, kIncomingPacket),
+      kIncomingPacket);
+  processor.AddEvents(
+      parsed_log.byes(kOutgoingPacket),
+      bind_direction<LoggedRtcpPacketBye>(bye_handler, kOutgoingPacket),
+      kOutgoingPacket);
+
+  processor.AddEvents(parsed_log.transport_feedbacks(kIncomingPacket),
+                      bind_direction<LoggedRtcpPacketTransportFeedback>(
+                          transport_feedback_handler, kIncomingPacket),
+                      kIncomingPacket);
+  processor.AddEvents(parsed_log.transport_feedbacks(kOutgoingPacket),
+                      bind_direction<LoggedRtcpPacketTransportFeedback>(
+                          transport_feedback_handler, kOutgoingPacket),
+                      kOutgoingPacket);
+
+  processor.AddEvents(parsed_log.congestion_feedback(kIncomingPacket),
+                      bind_direction<LoggedRtcpCongestionControlFeedback>(
+                          congestion_feedback_handler, kIncomingPacket),
+                      kIncomingPacket);
+  processor.AddEvents(parsed_log.congestion_feedback(kOutgoingPacket),
+                      bind_direction<LoggedRtcpCongestionControlFeedback>(
+                          congestion_feedback_handler, kOutgoingPacket),
+                      kOutgoingPacket);
+
+  processor.AddEvents(parsed_log.loss_notifications(kIncomingPacket),
+                      bind_direction<LoggedRtcpPacketLossNotification>(
+                          loss_notification_handler, kIncomingPacket),
+                      kIncomingPacket);
+  processor.AddEvents(parsed_log.loss_notifications(kOutgoingPacket),
+                      bind_direction<LoggedRtcpPacketLossNotification>(
+                          loss_notification_handler, kOutgoingPacket),
+                      kOutgoingPacket);
 
   // Video frames
   for (const auto& kv : parsed_log.decoded_frames()) {
@@ -520,6 +694,6 @@ bool Convert(std::string inputfile,
   processor.ProcessEventsInOrder();
 
   return true;
-}
+}  // NOLINT(readability/fn_size)
 
 }  // namespace webrtc

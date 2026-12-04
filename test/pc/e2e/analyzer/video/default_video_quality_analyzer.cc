@@ -11,35 +11,48 @@
 #include "test/pc/e2e/analyzer/video/default_video_quality_analyzer.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "api/array_view.h"
+#include "absl/flags/flag.h"
+#include "absl/strings/string_view.h"
 #include "api/numerics/samples_stats_counter.h"
+#include "api/rtp_packet_info.h"
 #include "api/test/metrics/metric.h"
+#include "api/test/metrics/metrics_logger.h"
+#include "api/units/data_size.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
+#include "api/video/encoded_image.h"
 #include "api/video/video_frame.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/strings/string_builder.h"
+#include "rtc_base/synchronization/mutex.h"
+#include "system_wrappers/include/clock.h"
 #include "test/pc/e2e/analyzer/video/default_video_quality_analyzer_frame_in_flight.h"
 #include "test/pc/e2e/analyzer/video/default_video_quality_analyzer_frames_comparator.h"
 #include "test/pc/e2e/analyzer/video/default_video_quality_analyzer_internal_shared_objects.h"
 #include "test/pc/e2e/analyzer/video/default_video_quality_analyzer_shared_objects.h"
 #include "test/pc/e2e/analyzer/video/default_video_quality_analyzer_stream_state.h"
+#include "test/pc/e2e/analyzer/video/names_collection.h"
 #include "test/pc/e2e/metric_metadata_keys.h"
+#include "test/test_flags.h"
 
 namespace webrtc {
 namespace {
 
-using ::webrtc::test::ImprovementDirection;
-using ::webrtc::test::Unit;
-using ::webrtc::webrtc_pc_e2e::MetricMetadataKey;
+using test::ImprovementDirection;
+using test::Unit;
+using webrtc_pc_e2e::MetricMetadataKey;
 
 constexpr int kBitsInByte = 8;
 constexpr absl::string_view kSkipRenderedFrameReasonProcessed = "processed";
@@ -110,28 +123,24 @@ void LogStreamInternalStats(const std::string& name,
 }
 
 template <typename T>
-absl::optional<T> MaybeGetValue(const std::map<size_t, T>& map, size_t key) {
+std::optional<T> MaybeGetValue(const std::map<size_t, T>& map, size_t key) {
   auto it = map.find(key);
   if (it == map.end()) {
-    return absl::nullopt;
+    return std::nullopt;
   }
   return it->second;
-}
-
-SamplesStatsCounter::StatsSample StatsSample(double value,
-                                             Timestamp sampling_time) {
-  return SamplesStatsCounter::StatsSample{value, sampling_time};
 }
 
 }  // namespace
 
 DefaultVideoQualityAnalyzer::DefaultVideoQualityAnalyzer(
-    webrtc::Clock* clock,
+    Clock* clock,
     test::MetricsLogger* metrics_logger,
     DefaultVideoQualityAnalyzerOptions options)
     : options_(options),
       clock_(clock),
       metrics_logger_(metrics_logger),
+      frames_storage_(options.max_frames_storage_duration, clock_),
       frames_comparator_(clock, cpu_measurer_, options) {
   RTC_CHECK(metrics_logger_);
 }
@@ -140,10 +149,9 @@ DefaultVideoQualityAnalyzer::~DefaultVideoQualityAnalyzer() {
   Stop();
 }
 
-void DefaultVideoQualityAnalyzer::Start(
-    std::string test_case_name,
-    rtc::ArrayView<const std::string> peer_names,
-    int max_threads_count) {
+void DefaultVideoQualityAnalyzer::Start(std::string test_case_name,
+                                        std::span<const std::string> peer_names,
+                                        int max_threads_count) {
   test_label_ = std::move(test_case_name);
   frames_comparator_.Start(max_threads_count);
   {
@@ -161,7 +169,7 @@ void DefaultVideoQualityAnalyzer::Start(
 uint16_t DefaultVideoQualityAnalyzer::OnFrameCaptured(
     absl::string_view peer_name,
     const std::string& stream_label,
-    const webrtc::VideoFrame& frame) {
+    const VideoFrame& frame) {
   // `next_frame_id` is atomic, so we needn't lock here.
   Timestamp captured_time = Now();
   Timestamp start_time = Timestamp::MinusInfinity();
@@ -204,14 +212,20 @@ uint16_t DefaultVideoQualityAnalyzer::OnFrameCaptured(
     auto state_it = stream_states_.find(stream_index);
     if (state_it == stream_states_.end()) {
       stream_states_.emplace(
-          stream_index,
-          StreamState(peer_index, frame_receivers_indexes, captured_time));
+          stream_index, AnalyzerStreamState(peer_index, frame_receivers_indexes,
+                                            captured_time, clock_));
     }
-    StreamState* state = &stream_states_.at(stream_index);
+    AnalyzerStreamState* state = &stream_states_.at(stream_index);
     state->PushBack(frame_id);
+    std::optional<TimeDelta> time_between_captured_frames = std::nullopt;
+    if (state->last_captured_frame_time().has_value()) {
+      time_between_captured_frames =
+          captured_time - *state->last_captured_frame_time();
+    }
+    state->SetLastCapturedFrameTime(captured_time);
     // Update frames in flight info.
-    auto it = captured_frames_in_flight_.find(frame_id);
-    if (it != captured_frames_in_flight_.end()) {
+    auto captured_frame_it = captured_frames_in_flight_.find(frame_id);
+    if (captured_frame_it != captured_frames_in_flight_.end()) {
       // If we overflow uint16_t and hit previous frame id and this frame is
       // still in flight, it means that this stream wasn't rendered for long
       // time and we need to process existing frame as dropped.
@@ -222,26 +236,36 @@ uint16_t DefaultVideoQualityAnalyzer::OnFrameCaptured(
 
         uint16_t oldest_frame_id = state->PopFront(i);
         RTC_DCHECK_EQ(frame_id, oldest_frame_id);
+
+        if (state->GetPausableState(i)->IsPaused()) {
+          continue;
+        }
+
         frame_counters_.dropped++;
         InternalStatsKey key(stream_index, peer_index, i);
         stream_frame_counters_.at(key).dropped++;
 
         analyzer_stats_.frames_in_flight_left_count.AddSample(
-            StatsSample(captured_frames_in_flight_.size(), Now()));
+            {.value = static_cast<double>(captured_frames_in_flight_.size()),
+             .time = Now()});
         frames_comparator_.AddComparison(
             InternalStatsKey(stream_index, peer_index, i),
-            /*captured=*/absl::nullopt,
-            /*rendered=*/absl::nullopt, FrameComparisonType::kDroppedFrame,
-            it->second.GetStatsForPeer(i));
+            /*captured=*/std::nullopt,
+            /*rendered=*/std::nullopt, FrameComparisonType::kDroppedFrame,
+            captured_frame_it->second.GetStatsForPeer(i));
       }
 
-      captured_frames_in_flight_.erase(it);
+      frames_storage_.Remove(captured_frame_it->second.id());
+      captured_frames_in_flight_.erase(captured_frame_it);
     }
     captured_frames_in_flight_.emplace(
-        frame_id, FrameInFlight(stream_index, frame, captured_time,
+        frame_id, FrameInFlight(stream_index, frame_id, captured_time,
+                                time_between_captured_frames,
                                 std::move(frame_receivers_indexes)));
-    // Set frame id on local copy of the frame
-    captured_frames_in_flight_.at(frame_id).SetFrameId(frame_id);
+    // Store local copy of the frame with frame_id set.
+    VideoFrame local_frame(frame);
+    local_frame.set_id(frame_id);
+    frames_storage_.Add(std::move(local_frame), captured_time);
 
     // Update history stream<->frame mapping
     for (auto it = stream_to_frame_id_history_.begin();
@@ -251,39 +275,28 @@ uint16_t DefaultVideoQualityAnalyzer::OnFrameCaptured(
     stream_to_frame_id_history_[stream_index].insert(frame_id);
     stream_to_frame_id_full_history_[stream_index].push_back(frame_id);
 
-    // If state has too many frames that are in flight => remove the oldest
-    // queued frame in order to avoid to use too much memory.
-    if (state->GetAliveFramesCount() >
-        options_.max_frames_in_flight_per_stream_count) {
-      uint16_t frame_id_to_remove = state->MarkNextAliveFrameAsDead();
-      auto it = captured_frames_in_flight_.find(frame_id_to_remove);
-      RTC_CHECK(it != captured_frames_in_flight_.end())
-          << "Frame with ID " << frame_id_to_remove
-          << " is expected to be in flight, but hasn't been found in "
-          << "|captured_frames_in_flight_|";
-      bool is_removed = it->second.RemoveFrame();
-      RTC_DCHECK(is_removed)
-          << "Invalid stream state: alive frame is removed already";
-    }
     if (options_.report_infra_metrics) {
       analyzer_stats_.on_frame_captured_processing_time_ms.AddSample(
-          (Now() - captured_time).ms<double>());
+          {.value = (Now() - captured_time).ms<double>(), .time = Now()});
     }
   }
   return frame_id;
 }
 
-void DefaultVideoQualityAnalyzer::OnFramePreEncode(
-    absl::string_view peer_name,
-    const webrtc::VideoFrame& frame) {
+void DefaultVideoQualityAnalyzer::OnFramePreEncode(absl::string_view peer_name,
+                                                   const VideoFrame& frame) {
   Timestamp processing_started = Now();
   MutexLock lock(&mutex_);
   RTC_CHECK_EQ(state_, State::kActive)
       << "DefaultVideoQualityAnalyzer has to be started before use";
 
   auto it = captured_frames_in_flight_.find(frame.id());
-  RTC_CHECK(it != captured_frames_in_flight_.end())
-      << "Frame id=" << frame.id() << " not found";
+  if (it == captured_frames_in_flight_.end()) {
+    // If the frame is not found, it is possible that it has been encoded twice
+    // and that it was received by all the participants the first time.
+    RTC_LOG(LS_WARNING) << "Frame id=" << frame.id() << " not found.";
+    return;
+  }
   FrameInFlight& frame_in_flight = it->second;
   frame_counters_.pre_encoded++;
   size_t peer_index = peers_->index(peer_name);
@@ -297,14 +310,14 @@ void DefaultVideoQualityAnalyzer::OnFramePreEncode(
 
   if (options_.report_infra_metrics) {
     analyzer_stats_.on_frame_pre_encode_processing_time_ms.AddSample(
-        (Now() - processing_started).ms<double>());
+        {.value = (Now() - processing_started).ms<double>(), .time = Now()});
   }
 }
 
 void DefaultVideoQualityAnalyzer::OnFrameEncoded(
     absl::string_view peer_name,
     uint16_t frame_id,
-    const webrtc::EncodedImage& encoded_image,
+    const EncodedImage& encoded_image,
     const EncoderStats& stats,
     bool discarded) {
   if (discarded)
@@ -341,6 +354,13 @@ void DefaultVideoQualityAnalyzer::OnFrameEncoded(
     }
   }
   Timestamp now = Now();
+  AnalyzerStreamState& state = stream_states_.at(frame_in_flight.stream());
+  std::optional<TimeDelta> time_between_encoded_frames = std::nullopt;
+  if (state.last_encoded_frame_time().has_value()) {
+    time_between_encoded_frames = now - *state.last_encoded_frame_time();
+  }
+  state.SetLastEncodedFrameTime(now);
+
   StreamCodecInfo used_encoder;
   used_encoder.codec_name = stats.encoder_name;
   used_encoder.first_frame_id = frame_id;
@@ -354,25 +374,24 @@ void DefaultVideoQualityAnalyzer::OnFrameEncoded(
   size_t stream_index = encoded_image.SpatialIndex().value_or(
       encoded_image.SimulcastIndex().value_or(0));
   frame_in_flight.OnFrameEncoded(
-      now, encoded_image._frameType, DataSize::Bytes(encoded_image.size()),
-      stats.target_encode_bitrate, stream_index, stats.qp, used_encoder);
+      now, time_between_encoded_frames, encoded_image.frame_type(),
+      DataSize::Bytes(encoded_image.size()), stats.target_encode_bitrate,
+      stream_index, stats.qp, used_encoder);
 
   if (options_.report_infra_metrics) {
     analyzer_stats_.on_frame_encoded_processing_time_ms.AddSample(
-        (Now() - processing_started).ms<double>());
+        {.value = (Now() - processing_started).ms<double>(), .time = Now()});
   }
 }
 
-void DefaultVideoQualityAnalyzer::OnFrameDropped(
-    absl::string_view peer_name,
-    webrtc::EncodedImageCallback::DropReason reason) {
+void DefaultVideoQualityAnalyzer::OnFrameDropped(absl::string_view peer_name) {
   // Here we do nothing, because we will see this drop on renderer side.
 }
 
 void DefaultVideoQualityAnalyzer::OnFramePreDecode(
     absl::string_view peer_name,
     uint16_t frame_id,
-    const webrtc::EncodedImage& input_image) {
+    const EncodedImage& input_image) {
   Timestamp processing_started = Now();
   MutexLock lock(&mutex_);
   RTC_CHECK_EQ(state_, State::kActive)
@@ -413,19 +432,18 @@ void DefaultVideoQualityAnalyzer::OnFramePreDecode(
   it->second.OnFramePreDecode(peer_index,
                               /*received_time=*/last_receive_time,
                               /*decode_start_time=*/Now(),
-                              input_image._frameType,
+                              input_image.frame_type(),
                               DataSize::Bytes(input_image.size()));
 
   if (options_.report_infra_metrics) {
     analyzer_stats_.on_frame_pre_decode_processing_time_ms.AddSample(
-        (Now() - processing_started).ms<double>());
+        {.value = (Now() - processing_started).ms<double>(), .time = Now()});
   }
 }
 
-void DefaultVideoQualityAnalyzer::OnFrameDecoded(
-    absl::string_view peer_name,
-    const webrtc::VideoFrame& frame,
-    const DecoderStats& stats) {
+void DefaultVideoQualityAnalyzer::OnFrameDecoded(absl::string_view peer_name,
+                                                 const VideoFrame& frame,
+                                                 const DecoderStats& stats) {
   Timestamp processing_started = Now();
   MutexLock lock(&mutex_);
   RTC_CHECK_EQ(state_, State::kActive)
@@ -461,17 +479,16 @@ void DefaultVideoQualityAnalyzer::OnFrameDecoded(
   used_decoder.switched_on_at = now;
   used_decoder.switched_from_at = now;
   it->second.OnFrameDecoded(peer_index, now, frame.width(), frame.height(),
-                            used_decoder);
+                            used_decoder, stats.qp);
 
   if (options_.report_infra_metrics) {
     analyzer_stats_.on_frame_decoded_processing_time_ms.AddSample(
-        (Now() - processing_started).ms<double>());
+        {.value = (Now() - processing_started).ms<double>(), .time = Now()});
   }
 }
 
-void DefaultVideoQualityAnalyzer::OnFrameRendered(
-    absl::string_view peer_name,
-    const webrtc::VideoFrame& frame) {
+void DefaultVideoQualityAnalyzer::OnFrameRendered(absl::string_view peer_name,
+                                                  const VideoFrame& frame) {
   Timestamp processing_started = Now();
   MutexLock lock(&mutex_);
   RTC_CHECK_EQ(state_, State::kActive)
@@ -488,7 +505,8 @@ void DefaultVideoQualityAnalyzer::OnFrameRendered(
   auto frame_it = captured_frames_in_flight_.find(frame.id());
   if (frame_it == captured_frames_in_flight_.end() ||
       frame_it->second.HasRenderedTime(peer_index) ||
-      frame_it->second.IsDropped(peer_index)) {
+      frame_it->second.IsDropped(peer_index) ||
+      frame_it->second.IsSuperfluous(peer_index)) {
     // It means this frame was rendered or dropped before, so we can skip it.
     // It may happen when we have multiple simulcast streams in one track and
     // received the same frame from two different streams because SFU can't
@@ -499,7 +517,8 @@ void DefaultVideoQualityAnalyzer::OnFrameRendered(
     if (frame_it != captured_frames_in_flight_.end()) {
       if (frame_it->second.HasRenderedTime(peer_index)) {
         reason = kSkipRenderedFrameReasonRendered;
-      } else if (frame_it->second.IsDropped(peer_index)) {
+      } else if (frame_it->second.IsDropped(peer_index) ||
+                 frame_it->second.IsSuperfluous(peer_index)) {
         reason = kSkipRenderedFrameReasonDropped;
       }
     }
@@ -512,10 +531,10 @@ void DefaultVideoQualityAnalyzer::OnFrameRendered(
 
   // Find corresponding captured frame.
   FrameInFlight* frame_in_flight = &frame_it->second;
-  absl::optional<VideoFrame> captured_frame = frame_in_flight->frame();
+  std::optional<VideoFrame> captured_frame = frames_storage_.Get(frame.id());
 
   const size_t stream_index = frame_in_flight->stream();
-  StreamState* state = &stream_states_.at(stream_index);
+  AnalyzerStreamState* state = &stream_states_.at(stream_index);
   const InternalStatsKey stats_key(stream_index, state->sender(), peer_index);
 
   // Update frames counters.
@@ -528,64 +547,52 @@ void DefaultVideoQualityAnalyzer::OnFrameRendered(
   // After we received frame here we need to check if there are any dropped
   // frames between this one and last one, that was rendered for this video
   // stream.
-  int dropped_count = 0;
-  while (!state->IsEmpty(peer_index) &&
-         state->Front(peer_index) != frame.id()) {
-    dropped_count++;
-    uint16_t dropped_frame_id = state->PopFront(peer_index);
-    // Frame with id `dropped_frame_id` was dropped. We need:
-    // 1. Update global and stream frame counters
-    // 2. Extract corresponding frame from `captured_frames_in_flight_`
-    // 3. Send extracted frame to comparison with dropped=true
-    // 4. Cleanup dropped frame
-    frame_counters_.dropped++;
-    stream_frame_counters_.at(stats_key).dropped++;
-
-    auto dropped_frame_it = captured_frames_in_flight_.find(dropped_frame_id);
-    RTC_DCHECK(dropped_frame_it != captured_frames_in_flight_.end());
-    dropped_frame_it->second.MarkDropped(peer_index);
-
-    analyzer_stats_.frames_in_flight_left_count.AddSample(
-        StatsSample(captured_frames_in_flight_.size(), Now()));
-    frames_comparator_.AddComparison(
-        stats_key, /*captured=*/absl::nullopt, /*rendered=*/absl::nullopt,
-        FrameComparisonType::kDroppedFrame,
-        dropped_frame_it->second.GetStatsForPeer(peer_index));
-
-    if (dropped_frame_it->second.HaveAllPeersReceived()) {
-      captured_frames_in_flight_.erase(dropped_frame_it);
-    }
-  }
+  int dropped_count = ProcessNotSeenFramesBeforeRendered(peer_index, frame.id(),
+                                                         stats_key, *state);
   RTC_DCHECK(!state->IsEmpty(peer_index));
   state->PopFront(peer_index);
 
-  if (state->last_rendered_frame_time(peer_index)) {
+  if (state->last_rendered_frame_time(peer_index).has_value()) {
+    TimeDelta time_between_rendered_frames =
+        state->GetPausableState(peer_index)
+            ->GetActiveDurationFrom(
+                *state->last_rendered_frame_time(peer_index));
+    if (state->GetPausableState(peer_index)->IsPaused()) {
+      // If stream is currently paused for this receiver, but we still received
+      // frame, we have to add time from last pause up to Now() to the time
+      // between rendered frames.
+      time_between_rendered_frames +=
+          Now() - state->GetPausableState(peer_index)->GetLastEventTime();
+    }
+    frame_in_flight->SetTimeBetweenRenderedFrames(peer_index,
+                                                  time_between_rendered_frames);
     frame_in_flight->SetPrevFrameRenderedTime(
-        peer_index, state->last_rendered_frame_time(peer_index).value());
+        peer_index, *state->last_rendered_frame_time(peer_index));
   }
   state->SetLastRenderedFrameTime(peer_index,
                                   frame_in_flight->rendered_time(peer_index));
   analyzer_stats_.frames_in_flight_left_count.AddSample(
-      StatsSample(captured_frames_in_flight_.size(), Now()));
+      {.value = static_cast<double>(captured_frames_in_flight_.size()),
+       .time = Now()});
   frames_comparator_.AddComparison(
       stats_key, dropped_count, captured_frame, /*rendered=*/frame,
       FrameComparisonType::kRegular,
       frame_in_flight->GetStatsForPeer(peer_index));
 
   if (frame_it->second.HaveAllPeersReceived()) {
+    frames_storage_.Remove(frame_it->second.id());
     captured_frames_in_flight_.erase(frame_it);
   }
 
   if (options_.report_infra_metrics) {
     analyzer_stats_.on_frame_rendered_processing_time_ms.AddSample(
-        (Now() - processing_started).ms<double>());
+        {.value = (Now() - processing_started).ms<double>(), .time = Now()});
   }
 }
 
-void DefaultVideoQualityAnalyzer::OnEncoderError(
-    absl::string_view peer_name,
-    const webrtc::VideoFrame& frame,
-    int32_t error_code) {
+void DefaultVideoQualityAnalyzer::OnEncoderError(absl::string_view peer_name,
+                                                 const VideoFrame& frame,
+                                                 int32_t error_code) {
   RTC_LOG(LS_ERROR) << "Encoder error for frame.id=" << frame.id()
                     << ", code=" << error_code;
 }
@@ -635,7 +642,7 @@ void DefaultVideoQualityAnalyzer::OnDecoderError(absl::string_view peer_name,
 
   if (options_.report_infra_metrics) {
     analyzer_stats_.on_decoder_error_processing_time_ms.AddSample(
-        (Now() - processing_started).ms<double>());
+        {.value = (Now() - processing_started).ms<double>(), .time = Now()});
   }
 }
 
@@ -696,7 +703,7 @@ void DefaultVideoQualityAnalyzer::UnregisterParticipantInCall(
     absl::string_view peer_name) {
   MutexLock lock(&mutex_);
   RTC_CHECK(peers_->HasName(peer_name));
-  absl::optional<size_t> peer_index = peers_->RemoveIfPresent(peer_name);
+  std::optional<size_t> peer_index = peers_->RemoveIfPresent(peer_name);
   RTC_CHECK(peer_index.has_value());
 
   for (auto& [stream_index, stream_state] : stream_states_) {
@@ -727,9 +734,42 @@ void DefaultVideoQualityAnalyzer::UnregisterParticipantInCall(
     // is no FrameInFlight for the received encoded image.
     if (frame_in_flight.HasEncodedTime() &&
         frame_in_flight.HaveAllPeersReceived()) {
+      frames_storage_.Remove(frame_in_flight.id());
       it = captured_frames_in_flight_.erase(it);
     } else {
       it++;
+    }
+  }
+}
+
+void DefaultVideoQualityAnalyzer::OnPauseAllStreamsFrom(
+    absl::string_view sender_peer_name,
+    absl::string_view receiver_peer_name) {
+  MutexLock lock(&mutex_);
+  if (peers_->HasName(sender_peer_name) &&
+      peers_->HasName(receiver_peer_name)) {
+    size_t sender_peer_index = peers_->index(sender_peer_name);
+    size_t receiver_peer_index = peers_->index(receiver_peer_name);
+    for (auto& [unused, stream_state] : stream_states_) {
+      if (stream_state.sender() == sender_peer_index) {
+        stream_state.GetPausableState(receiver_peer_index)->Pause();
+      }
+    }
+  }
+}
+
+void DefaultVideoQualityAnalyzer::OnResumeAllStreamsFrom(
+    absl::string_view sender_peer_name,
+    absl::string_view receiver_peer_name) {
+  MutexLock lock(&mutex_);
+  if (peers_->HasName(sender_peer_name) &&
+      peers_->HasName(receiver_peer_name)) {
+    size_t sender_peer_index = peers_->index(sender_peer_name);
+    size_t receiver_peer_index = peers_->index(receiver_peer_name);
+    for (auto& [unused, stream_state] : stream_states_) {
+      if (stream_state.sender() == sender_peer_index) {
+        stream_state.GetPausableState(receiver_peer_index)->Resume();
+      }
     }
   }
 }
@@ -749,11 +789,12 @@ void DefaultVideoQualityAnalyzer::Stop() {
     // Add the amount of frames in flight to the analyzer stats before all left
     // frames in flight will be sent to the `frames_compartor_`.
     analyzer_stats_.frames_in_flight_left_count.AddSample(
-        StatsSample(captured_frames_in_flight_.size(), Now()));
+        {.value = static_cast<double>(captured_frames_in_flight_.size()),
+         .time = Now()});
 
     for (auto& state_entry : stream_states_) {
       const size_t stream_index = state_entry.first;
-      StreamState& stream_state = state_entry.second;
+      AnalyzerStreamState& stream_state = state_entry.second;
 
       // Populate `last_rendered_frame_times` map for all peers that were met in
       // call, not only for the currently presented ones.
@@ -811,19 +852,17 @@ void DefaultVideoQualityAnalyzer::Stop() {
 }
 
 std::string DefaultVideoQualityAnalyzer::GetStreamLabel(uint16_t frame_id) {
-  MutexLock lock1(&mutex_);
-  auto it = captured_frames_in_flight_.find(frame_id);
-  if (it != captured_frames_in_flight_.end()) {
-    return streams_.name(it->second.stream());
-  }
-  for (auto hist_it = stream_to_frame_id_history_.begin();
-       hist_it != stream_to_frame_id_history_.end(); ++hist_it) {
-    auto hist_set_it = hist_it->second.find(frame_id);
-    if (hist_set_it != hist_it->second.end()) {
-      return streams_.name(hist_it->first);
-    }
-  }
-  RTC_CHECK(false) << "Unknown frame_id=" << frame_id;
+  MutexLock lock(&mutex_);
+  return GetStreamLabelInternal(frame_id);
+}
+
+std::string DefaultVideoQualityAnalyzer::GetSenderPeerName(
+    uint16_t frame_id) const {
+  MutexLock lock(&mutex_);
+  std::string stream_label = GetStreamLabelInternal(frame_id);
+  size_t stream_index = streams_.index(stream_label);
+  size_t sender_peer_index = stream_states_.at(stream_index).sender();
+  return peers_->name(sender_peer_index);
 }
 
 std::set<StatsKey> DefaultVideoQualityAnalyzer::GetKnownVideoStreams() const {
@@ -915,25 +954,126 @@ uint16_t DefaultVideoQualityAnalyzer::GetNextFrameId() {
 }
 
 void DefaultVideoQualityAnalyzer::
-    AddExistingFramesInFlightForStreamToComparator(size_t stream_index,
-                                                   StreamState& stream_state,
-                                                   size_t peer_index) {
+    AddExistingFramesInFlightForStreamToComparator(
+        size_t stream_index,
+        AnalyzerStreamState& stream_state,
+        size_t peer_index) {
   InternalStatsKey stats_key(stream_index, stream_state.sender(), peer_index);
 
   // Add frames in flight for this stream into frames comparator.
   // Frames in flight were not rendered, so they won't affect stream's
   // last rendered frame time.
-  while (!stream_state.IsEmpty(peer_index)) {
+  while (!stream_state.IsEmpty(peer_index) &&
+         !stream_state.GetPausableState(peer_index)->IsPaused()) {
     uint16_t frame_id = stream_state.PopFront(peer_index);
     auto it = captured_frames_in_flight_.find(frame_id);
     RTC_DCHECK(it != captured_frames_in_flight_.end());
     FrameInFlight& frame = it->second;
 
-    frames_comparator_.AddComparison(stats_key, /*captured=*/absl::nullopt,
-                                     /*rendered=*/absl::nullopt,
+    frames_comparator_.AddComparison(stats_key, /*captured=*/std::nullopt,
+                                     /*rendered=*/std::nullopt,
                                      FrameComparisonType::kFrameInFlight,
                                      frame.GetStatsForPeer(peer_index));
   }
+}
+
+int DefaultVideoQualityAnalyzer::ProcessNotSeenFramesBeforeRendered(
+    size_t peer_index,
+    uint16_t rendered_frame_id,
+    const InternalStatsKey& stats_key,
+    AnalyzerStreamState& state) {
+  int dropped_count = 0;
+  while (!state.IsEmpty(peer_index) &&
+         state.Front(peer_index) != rendered_frame_id) {
+    uint16_t next_frame_id = state.PopFront(peer_index);
+    auto next_frame_it = captured_frames_in_flight_.find(next_frame_id);
+    RTC_DCHECK(next_frame_it != captured_frames_in_flight_.end());
+    FrameInFlight& next_frame = next_frame_it->second;
+
+    // Depending if the receiver was subscribed to this stream or not at the
+    // time when frame was captured, the frame should be considered as dropped
+    // or superfluous (see below for explanation). Superfluous frames must be
+    // excluded from stats calculations.
+    //
+    // We should consider next cases:
+    // Legend:
+    //    + - frame captured on the stream
+    //    p - stream is paused
+    //    r - stream is resumed
+    //
+    //    last                                                   currently
+    //  rendered                                                  rendered
+    //    frame                                                    frame
+    //      |---------------------- dropped -------------------------|
+    // (1) -[]---+---+---+---+---+---+---+---+---+---+---+---+---+---[]-> time
+    //      |                                                        |
+    //      |                                                        |
+    //      |-- dropped ---┐       ┌- dropped -┐       ┌- dropped ---|
+    // (2) -[]---+---+---+-|-+---+-|-+---+---+-|-+---+-|-+---+---+---[]-> time
+    //      |              p       r           p       r             |
+    //      |                                                        |
+    //      |-- dropped ---┐       ┌------------ dropped ------------|
+    // (3) -[]---+---+---+-|-+---+-|-+---+---+---+---+---+-|-+---+---[]-> time
+    //                     p       r                       p
+    //
+    // Cases explanation:
+    //   (1) Regular media flow, frame is received after freeze.
+    //   (2) Stream was paused and received multiple times. Frame is received
+    //       after freeze from last resume.
+    //   (3) Stream was paused and received multiple times. Frame is received
+    //       after stream was paused because frame was already in the network.
+    //
+    // Based on that if stream wasn't paused when `next_frame_id` was captured,
+    // then `next_frame_id` should be considered as dropped. If stream was NOT
+    // resumed after `next_frame_id` was captured but we still received a
+    // `rendered_frame_id` on this stream, then `next_frame_id` also should
+    // be considered as dropped. In other cases `next_frame_id` should be
+    // considered as superfluous, because receiver wasn't expected to receive
+    // `next_frame_id` at all.
+
+    bool is_dropped = false;
+    bool is_paused = state.GetPausableState(peer_index)
+                         ->WasPausedAt(next_frame.captured_time());
+    if (!is_paused) {
+      is_dropped = true;
+    } else {
+      bool was_resumed_after =
+          state.GetPausableState(peer_index)
+              ->WasResumedAfter(next_frame.captured_time());
+      if (!was_resumed_after) {
+        is_dropped = true;
+      }
+    }
+
+    if (is_dropped) {
+      dropped_count++;
+      // Frame with id `dropped_frame_id` was dropped. We need:
+      // 1. Update global and stream frame counters
+      // 2. Extract corresponding frame from `captured_frames_in_flight_`
+      // 3. Send extracted frame to comparison with dropped=true
+      // 4. Cleanup dropped frame
+      frame_counters_.dropped++;
+      stream_frame_counters_.at(stats_key).dropped++;
+
+      next_frame.MarkDropped(peer_index);
+
+      analyzer_stats_.frames_in_flight_left_count.AddSample(
+          {.value = static_cast<double>(captured_frames_in_flight_.size()),
+           .time = Now()});
+      frames_comparator_.AddComparison(stats_key, /*captured=*/std::nullopt,
+                                       /*rendered=*/std::nullopt,
+                                       FrameComparisonType::kDroppedFrame,
+                                       next_frame.GetStatsForPeer(peer_index));
+    } else {
+      next_frame.MarkSuperfluous(peer_index);
+    }
+
+    if (next_frame_it->second.HaveAllPeersReceived()) {
+      frames_storage_.Remove(next_frame_it->second.id());
+      captured_frames_in_flight_.erase(next_frame_it);
+    }
+  }
+  return dropped_count;
 }
 
 void DefaultVideoQualityAnalyzer::ReportResults() {
@@ -942,11 +1082,9 @@ void DefaultVideoQualityAnalyzer::ReportResults() {
     ReportResults(item.first, item.second,
                   stream_frame_counters_.at(item.first));
   }
-  // TODO(bugs.webrtc.org/14757): Remove kExperimentalTestNameMetadataKey.
-  metrics_logger_->LogSingleValueMetric(
-      "cpu_usage_%", test_label_, GetCpuUsagePercent(), Unit::kUnitless,
-      ImprovementDirection::kSmallerIsBetter,
-      {{MetricMetadataKey::kExperimentalTestNameMetadataKey, test_label_}});
+  metrics_logger_->LogSingleValueMetric("cpu_usage_%", test_label_,
+                                        GetCpuUsagePercent(), Unit::kUnitless,
+                                        ImprovementDirection::kSmallerIsBetter);
   LogFrameCounters("Global", frame_counters_);
   if (!unknown_sender_frame_counters_.empty()) {
     RTC_LOG(LS_INFO) << "Received frame counters with unknown frame id:";
@@ -1038,39 +1176,11 @@ void DefaultVideoQualityAnalyzer::ReportResults(
     const FrameCounters& frame_counters) {
   TimeDelta test_duration = Now() - start_time_;
   std::string test_case_name = GetTestCaseName(ToMetricName(key));
-  // TODO(bugs.webrtc.org/14757): Remove kExperimentalTestNameMetadataKey.
   std::map<std::string, std::string> metric_metadata{
       {MetricMetadataKey::kPeerMetadataKey, peers_->name(key.sender)},
       {MetricMetadataKey::kVideoStreamMetadataKey, streams_.name(key.stream)},
       {MetricMetadataKey::kSenderMetadataKey, peers_->name(key.sender)},
-      {MetricMetadataKey::kReceiverMetadataKey, peers_->name(key.receiver)},
-      {MetricMetadataKey::kExperimentalTestNameMetadataKey, test_label_}};
-
-  double sum_squared_interframe_delays_secs = 0;
-  Timestamp video_start_time = Timestamp::PlusInfinity();
-  Timestamp video_end_time = Timestamp::MinusInfinity();
-  for (const SamplesStatsCounter::StatsSample& sample :
-       stats.time_between_rendered_frames_ms.GetTimedSamples()) {
-    double interframe_delay_ms = sample.value;
-    const double interframe_delays_secs = interframe_delay_ms / 1000.0;
-    // Sum of squared inter frame intervals is used to calculate the harmonic
-    // frame rate metric. The metric aims to reflect overall experience related
-    // to smoothness of video playback and includes both freezes and pauses.
-    sum_squared_interframe_delays_secs +=
-        interframe_delays_secs * interframe_delays_secs;
-    if (sample.time < video_start_time) {
-      video_start_time = sample.time;
-    }
-    if (sample.time > video_end_time) {
-      video_end_time = sample.time;
-    }
-  }
-  double harmonic_framerate_fps = 0;
-  TimeDelta video_duration = video_end_time - video_start_time;
-  if (sum_squared_interframe_delays_secs > 0.0 && video_duration.IsFinite()) {
-    harmonic_framerate_fps =
-        video_duration.seconds<double>() / sum_squared_interframe_delays_secs;
-  }
+      {MetricMetadataKey::kReceiverMetadataKey, peers_->name(key.receiver)}};
 
   metrics_logger_->LogMetric(
       "psnr_dB", test_case_name, stats.psnr, Unit::kUnitless,
@@ -1091,7 +1201,7 @@ void DefaultVideoQualityAnalyzer::ReportResults(
       stats.time_between_rendered_frames_ms, Unit::kMilliseconds,
       ImprovementDirection::kSmallerIsBetter, metric_metadata);
   metrics_logger_->LogSingleValueMetric(
-      "harmonic_framerate", test_case_name, harmonic_framerate_fps,
+      "harmonic_framerate", test_case_name, stats.harmonic_framerate_fps,
       Unit::kHertz, ImprovementDirection::kBiggerIsBetter, metric_metadata);
   metrics_logger_->LogSingleValueMetric(
       "encode_frame_rate", test_case_name,
@@ -1151,6 +1261,9 @@ void DefaultVideoQualityAnalyzer::ReportResults(
                                ImprovementDirection::kSmallerIsBetter,
                                std::move(qp_metadata));
   }
+  metrics_logger_->LogMetric(
+      "rendered_frame_qp", test_case_name, stats.rendered_frame_qp,
+      Unit::kUnitless, ImprovementDirection::kSmallerIsBetter, metric_metadata);
   metrics_logger_->LogSingleValueMetric(
       "actual_encode_bitrate", test_case_name,
       static_cast<double>(stats.total_encoded_images_payload) /
@@ -1191,7 +1304,10 @@ void DefaultVideoQualityAnalyzer::ReportResults(
 
 std::string DefaultVideoQualityAnalyzer::GetTestCaseName(
     const std::string& stream_label) const {
-  return test_label_ + "/" + stream_label;
+  if (!absl::GetFlag(FLAGS_isolated_script_test_perf_output).empty()) {
+    return test_label_ + "/" + stream_label;
+  }
+  return test_label_;
 }
 
 Timestamp DefaultVideoQualityAnalyzer::Now() {
@@ -1210,13 +1326,29 @@ std::string DefaultVideoQualityAnalyzer::ToMetricName(
     // TODO(titovartem): remove this special case.
     return stream_label;
   }
-  rtc::StringBuilder out;
+  StringBuilder out;
   out << stream_label << "_" << peers_->name(key.sender) << "_"
       << peers_->name(key.receiver);
   return out.str();
 }
 
-double DefaultVideoQualityAnalyzer::GetCpuUsagePercent() {
+std::string DefaultVideoQualityAnalyzer::GetStreamLabelInternal(
+    uint16_t frame_id) const {
+  auto it = captured_frames_in_flight_.find(frame_id);
+  if (it != captured_frames_in_flight_.end()) {
+    return streams_.name(it->second.stream());
+  }
+  for (auto hist_it = stream_to_frame_id_history_.begin();
+       hist_it != stream_to_frame_id_history_.end(); ++hist_it) {
+    auto hist_set_it = hist_it->second.find(frame_id);
+    if (hist_set_it != hist_it->second.end()) {
+      return streams_.name(hist_it->first);
+    }
+  }
+  RTC_CHECK(false) << "Unknown frame_id=" << frame_id;
+}
+
+double DefaultVideoQualityAnalyzer::GetCpuUsagePercent() const {
   return cpu_measurer_.GetCpuUsagePercent();
 }
 

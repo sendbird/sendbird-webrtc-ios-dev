@@ -11,20 +11,30 @@
 #include "p2p/base/stun_request.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/memory/memory.h"
+#include "absl/strings/string_view.h"
+#include "api/environment/environment.h"
+#include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
+#include "api/task_queue/task_queue_base.h"
+#include "api/transport/stun.h"
+#include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
+#include "rtc_base/byte_buffer.h"
 #include "rtc_base/checks.h"
-#include "rtc_base/helpers.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/string_encode.h"
-#include "rtc_base/time_utils.h"  // For TimeMillis
+#include "rtc_base/string_utils.h"
 
-namespace cricket {
-using ::webrtc::SafeTask;
+namespace webrtc {
 
 // RFC 5389 says SHOULD be 500ms.
 // For years, this was 100ms, but for networks that
@@ -35,7 +45,7 @@ const int STUN_INITIAL_RTO = 250;  // milliseconds
 // The timeout doubles each retransmission, up to this many times
 // RFC 5389 says SHOULD retransmit 7 times.
 // This has been 8 for years (not sure why).
-const int STUN_MAX_RETRANSMISSIONS = 8;           // Total sends: 9
+const int STUN_MAX_RETRANSMISSIONS = 8;  // Total sends: 9
 
 // We also cap the doubling, even though the standard doesn't say to.
 // This has been 1.6 seconds for years, but for networks that
@@ -44,23 +54,24 @@ const int STUN_MAX_RETRANSMISSIONS = 8;           // Total sends: 9
 const int STUN_MAX_RTO = 8000;  // milliseconds, or 5 doublings
 
 StunRequestManager::StunRequestManager(
-    webrtc::TaskQueueBase* thread,
-    std::function<void(const void*, size_t, StunRequest*)> send_packet)
+    TaskQueueBase* thread,
+    std::function<void(std::span<const uint8_t>, StunRequest*)> send_packet)
     : thread_(thread), send_packet_(std::move(send_packet)) {}
 
 StunRequestManager::~StunRequestManager() = default;
 
-void StunRequestManager::Send(StunRequest* request) {
-  SendDelayed(request, 0);
-}
-
-void StunRequestManager::SendDelayed(StunRequest* request, int delay) {
+void StunRequestManager::Send(std::unique_ptr<StunRequest> request,
+                              TimeDelta delay) {
   RTC_DCHECK_RUN_ON(thread_);
   RTC_DCHECK_EQ(this, request->manager());
+  RTC_DCHECK(!request->AuthenticationRequired() ||
+             request->msg()->integrity() !=
+                 StunMessage::IntegrityStatus::kNotSet)
+      << "Sending request w/o integrity!";
   auto [iter, was_inserted] =
-      requests_.emplace(request->id(), absl::WrapUnique(request));
+      requests_.emplace(request->id(), std::move(request));
   RTC_DCHECK(was_inserted);
-  request->Send(webrtc::TimeDelta::Millis(delay));
+  iter->second->Send(delay);
 }
 
 void StunRequestManager::FlushForTest(int msg_type) {
@@ -74,7 +85,7 @@ void StunRequestManager::FlushForTest(int msg_type) {
       // of canceling any outstanding tasks and prepare a new flag for
       // operations related to this call to `Send`.
       request->ResetTasksForTest();
-      request->Send(webrtc::TimeDelta::Zero());
+      request->Send(TimeDelta::Zero());
     }
   }
 }
@@ -104,36 +115,59 @@ bool StunRequestManager::CheckResponse(StunMessage* msg) {
   StunRequest* request = iter->second.get();
 
   // Now that we know the request, we can see if the response is
-  // integrity-protected or not.
-  // For some tests, the message integrity is not set in the request.
-  // Complain, and then don't check.
+  // integrity-protected or not. Some requests explicitly disables
+  // integrity checks using SetAuthenticationRequired.
+  // TODO(chromium:1177125): Remove below!
+  // And we suspect that for some tests, the message integrity is not set in the
+  // request. Complain, and then don't check.
   bool skip_integrity_checking =
       (request->msg()->integrity() == StunMessage::IntegrityStatus::kNotSet);
-  if (skip_integrity_checking) {
+  if (!request->AuthenticationRequired()) {
+    if (request->type() != STUN_BINDING_REQUEST) {
+      if (msg->type() == GetStunSuccessResponseType(request->type())) {
+        RTC_LOG(LS_WARNING)
+            << "Discarding unauthenticated success response (0x"
+            << ToHex(msg->type()) << ") to TURN request of type 0x"
+            << ToHex(request->type())
+            << ", id=" << hex_encode(msg->transaction_id());
+        return false;
+      }
+      if (msg->type() == GetStunErrorResponseType(request->type())) {
+        int error_code = msg->GetErrorCodeValue();
+        if (error_code != STUN_ERROR_UNAUTHORIZED &&
+            error_code != STUN_ERROR_TRY_ALTERNATE) {
+          RTC_LOG(LS_WARNING)
+              << "Discarding unauthenticated error response with code "
+              << error_code << " to TURN request of type 0x"
+              << ToHex(request->type())
+              << ", id=" << hex_encode(msg->transaction_id());
+          return false;
+        }
+      }
+    }
+  } else if (skip_integrity_checking) {
+    // TODO(chromium:1177125): Remove below!
     // This indicates lazy test writing (not adding integrity attribute).
     // Complain, but only in debug mode (while developing).
-    RTC_DLOG(LS_ERROR)
+    RTC_LOG(LS_ERROR)
+        << "CheckResponse called on a passwordless request. Fix test!";
+    RTC_DCHECK(false)
         << "CheckResponse called on a passwordless request. Fix test!";
   } else {
     if (msg->integrity() == StunMessage::IntegrityStatus::kNotSet) {
       // Checking status for the first time. Normal.
       msg->ValidateMessageIntegrity(request->msg()->password());
-    } else if (msg->integrity() == StunMessage::IntegrityStatus::kIntegrityOk &&
-               msg->password() == request->msg()->password()) {
+    } else if (msg->password() == request->msg()->password()) {
       // Status is already checked, with the same password. This is the case
       // we would want to see happen.
-    } else if (msg->integrity() ==
-               StunMessage::IntegrityStatus::kIntegrityBad) {
-      // This indicates that the original check had the wrong password.
+    } else {
+      // This indicates that the original check had a different password
+      // (e.g. ice-pwd changed between ping and response).
       // Bad design, needs revisiting.
       // TODO(crbug.com/1177125): Fix this.
       msg->RevalidateMessageIntegrity(request->msg()->password());
-    } else {
-      RTC_CHECK_NOTREACHED();
     }
   }
-
-  bool success = true;
 
   if (!msg->GetNonComprehendedAttributes().empty()) {
     // If a response contains unknown comprehension-required attributes, it's
@@ -141,23 +175,33 @@ bool StunRequestManager::CheckResponse(StunMessage* msg) {
     // sections 7.3.3 and 7.3.4.
     RTC_LOG(LS_ERROR) << ": Discarding response due to unknown "
                          "comprehension-required attribute.";
-    success = false;
+    requests_.erase(iter);
+    return false;
   } else if (msg->type() == GetStunSuccessResponseType(request->type())) {
     if (!msg->IntegrityOk() && !skip_integrity_checking) {
       return false;
     }
-    request->OnResponse(msg);
+    // Erase element from hash before calling callback. This ensures
+    // that the callback can modify the StunRequestManager any way it
+    // sees fit.
+    std::unique_ptr<StunRequest> owned_request = std::move(iter->second);
+    requests_.erase(iter);
+    owned_request->OnResponse(msg);
+    return true;
   } else if (msg->type() == GetStunErrorResponseType(request->type())) {
-    request->OnErrorResponse(msg);
+    // Erase element from hash before calling callback. This ensures
+    // that the callback can modify the StunRequestManager any way it
+    // sees fit.
+    std::unique_ptr<StunRequest> owned_request = std::move(iter->second);
+    requests_.erase(iter);
+    owned_request->OnErrorResponse(msg);
+    return true;
   } else {
     RTC_LOG(LS_ERROR) << "Received response with wrong type: " << msg->type()
                       << " (expecting "
                       << GetStunSuccessResponseType(request->type()) << ")";
     return false;
   }
-
-  requests_.erase(iter);
-  return success;
 }
 
 bool StunRequestManager::empty() const {
@@ -165,28 +209,27 @@ bool StunRequestManager::empty() const {
   return requests_.empty();
 }
 
-bool StunRequestManager::CheckResponse(const char* data, size_t size) {
+bool StunRequestManager::CheckResponse(std::span<const uint8_t> payload) {
   RTC_DCHECK_RUN_ON(thread_);
   // Check the appropriate bytes of the stream to see if they match the
   // transaction ID of a response we are expecting.
 
-  if (size < 20)
+  if (payload.size() < 20)
     return false;
 
-  std::string id;
-  id.append(data + kStunTransactionIdOffset, kStunTransactionIdLength);
-
+  absl::string_view id(
+      reinterpret_cast<const char*>(payload.data()) + kStunTransactionIdOffset,
+      kStunTransactionIdLength);
   RequestMap::iterator iter = requests_.find(id);
   if (iter == requests_.end())
     return false;
 
   // Parse the STUN message and continue processing as usual.
 
-  rtc::ByteBufferReader buf(data, size);
+  ByteBufferReader buf(payload);
   std::unique_ptr<StunMessage> response(iter->second->msg_->CreateNew());
   if (!response->Read(&buf)) {
-    RTC_LOG(LS_WARNING) << "Failed to read STUN response "
-                        << rtc::hex_encode(id);
+    RTC_LOG(LS_WARNING) << "Failed to read STUN response " << hex_encode(id);
     return false;
   }
 
@@ -198,27 +241,29 @@ void StunRequestManager::OnRequestTimedOut(StunRequest* request) {
   requests_.erase(request->id());
 }
 
-void StunRequestManager::SendPacket(const void* data,
-                                    size_t size,
+void StunRequestManager::SendPacket(std::span<const uint8_t> data,
                                     StunRequest* request) {
   RTC_DCHECK_EQ(this, request->manager());
-  send_packet_(data, size, request);
+  send_packet_(data, request);
 }
 
-StunRequest::StunRequest(StunRequestManager& manager)
-    : manager_(manager),
-      msg_(new StunMessage(STUN_INVALID_MESSAGE_TYPE)),
-      tstamp_(0),
+StunRequest::StunRequest(const Environment& env, StunRequestManager& manager)
+    : env_(env),
+      manager_(manager),
+      msg_(std::make_unique<StunMessage>(STUN_INVALID_MESSAGE_TYPE)),
+      tstamp_(Timestamp::Zero()),
       count_(0),
       timeout_(false) {
   RTC_DCHECK_RUN_ON(network_thread());
 }
 
-StunRequest::StunRequest(StunRequestManager& manager,
+StunRequest::StunRequest(const Environment& env,
+                         StunRequestManager& manager,
                          std::unique_ptr<StunMessage> message)
-    : manager_(manager),
+    : env_(env),
+      manager_(manager),
       msg_(std::move(message)),
-      tstamp_(0),
+      tstamp_(Timestamp::Zero()),
       count_(0),
       timeout_(false) {
   RTC_DCHECK_RUN_ON(network_thread());
@@ -228,7 +273,7 @@ StunRequest::StunRequest(StunRequestManager& manager,
 StunRequest::~StunRequest() {}
 
 int StunRequest::type() {
-  RTC_DCHECK(msg_ != NULL);
+  RTC_DCHECK(msg_ != nullptr);
   return msg_->type();
 }
 
@@ -236,9 +281,9 @@ const StunMessage* StunRequest::msg() const {
   return msg_.get();
 }
 
-int StunRequest::Elapsed() const {
+TimeDelta StunRequest::Elapsed() const {
   RTC_DCHECK_RUN_ON(network_thread());
-  return static_cast<int>(rtc::TimeMillis() - tstamp_);
+  return env_.clock().CurrentTime() - tstamp_;
 }
 
 void StunRequest::SendInternal() {
@@ -249,22 +294,22 @@ void StunRequest::SendInternal() {
     return;
   }
 
-  tstamp_ = rtc::TimeMillis();
+  tstamp_ = env_.clock().CurrentTime();
 
-  rtc::ByteBufferWriter buf;
+  ByteBufferWriter buf;
   msg_->Write(&buf);
-  manager_.SendPacket(buf.Data(), buf.Length(), this);
+  manager_.SendPacket(buf.DataView(), this);
 
   OnSent();
-  SendDelayed(webrtc::TimeDelta::Millis(resend_delay()));
+  SendDelayed(TimeDelta::Millis(resend_delay()));
 }
 
-void StunRequest::SendDelayed(webrtc::TimeDelta delay) {
+void StunRequest::SendDelayed(TimeDelta delay) {
   network_thread()->PostDelayedTask(
       SafeTask(task_safety_.flag(), [this]() { SendInternal(); }), delay);
 }
 
-void StunRequest::Send(webrtc::TimeDelta delay) {
+void StunRequest::Send(TimeDelta delay) {
   RTC_DCHECK_RUN_ON(network_thread());
   RTC_DCHECK_GE(delay.ms(), 0);
 
@@ -276,7 +321,7 @@ void StunRequest::Send(webrtc::TimeDelta delay) {
 
 void StunRequest::ResetTasksForTest() {
   RTC_DCHECK_RUN_ON(network_thread());
-  task_safety_.reset(webrtc::PendingTaskSafetyFlag::CreateDetachedInactive());
+  task_safety_.reset(PendingTaskSafetyFlag::CreateDetachedInactive());
   count_ = 0;
   RTC_DCHECK(!timeout_);
 }
@@ -307,4 +352,4 @@ void StunRequest::set_timed_out() {
   timeout_ = true;
 }
 
-}  // namespace cricket
+}  // namespace webrtc

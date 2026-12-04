@@ -10,9 +10,22 @@
 
 #include "logging/rtc_event_log/rtc_event_log_impl.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <string>
 #include <utility>
-#include <vector>
 
+#include "absl/strings/string_view.h"
+#include "api/rtc_event_log/rtc_event.h"
+#include "api/rtc_event_log_output.h"
+#include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
+#include "logging/rtc_event_log/encoder/rtc_event_log_encoder.h"
+#include "rtc_base/checks.h"
+#include "test/create_test_environment.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 #include "test/time_controller/simulated_time_controller.h"
@@ -20,12 +33,12 @@
 namespace webrtc {
 namespace {
 
+using ::testing::_;
 using ::testing::InSequence;
 using ::testing::Mock;
 using ::testing::Property;
 using ::testing::Ref;
 using ::testing::Return;
-using ::testing::StrEq;
 
 class MockEventEncoder : public RtcEventLogEncoder {
  public:
@@ -54,15 +67,26 @@ class FakeOutput : public RtcEventLogOutput {
  public:
   explicit FakeOutput(std::string& written_data)
       : written_data_(written_data) {}
-  bool IsActive() const { return true; }
+  bool IsActive() const override { return is_active_; }
   bool Write(absl::string_view data) override {
-    written_data_.append(std::string(data));
-    return true;
+    RTC_DCHECK(is_active_);
+    if (fails_write_) {
+      is_active_ = false;
+      fails_write_ = false;
+      return false;
+    } else {
+      written_data_.append(std::string(data));
+      return true;
+    }
   }
   void Flush() override {}
 
+  void FailsNextWrite() { fails_write_ = true; }
+
  private:
   std::string& written_data_;
+  bool is_active_ = true;
+  bool fails_write_ = false;
 };
 
 class FakeEvent : public RtcEvent {
@@ -85,16 +109,16 @@ class RtcEventLogImplTest : public ::testing::Test {
   static constexpr Timestamp kStartTime = Timestamp::Seconds(1);
 
   GlobalSimulatedTimeController time_controller_{kStartTime};
+  std::string written_data_;  // This must be destroyed after the event_log_.
   std::unique_ptr<MockEventEncoder> encoder_ =
       std::make_unique<MockEventEncoder>();
   MockEventEncoder* encoder_ptr_ = encoder_.get();
   std::unique_ptr<FakeOutput> output_ =
       std::make_unique<FakeOutput>(written_data_);
   FakeOutput* output_ptr_ = output_.get();
-  RtcEventLogImpl event_log_{std::move(encoder_),
-                             time_controller_.GetTaskQueueFactory(),
-                             kMaxEventsInHistory, kMaxEventsInConfigHistory};
-  std::string written_data_;
+  RtcEventLogImpl event_log_{CreateTestEnvironment({.time = &time_controller_}),
+                             std::move(encoder_), kMaxEventsInHistory,
+                             kMaxEventsInConfigHistory};
 };
 
 TEST_F(RtcEventLogImplTest, WritesHeaderAndEventsAndTrailer) {
@@ -218,9 +242,39 @@ TEST_F(RtcEventLogImplTest, RewritesAllConfigEventsOnlyOnRestart) {
   Mock::VerifyAndClearExpectations(encoder_ptr_);
 }
 
-TEST_F(RtcEventLogImplTest, SchedulesWriteAfterOutputDurationPassed) {
+TEST_F(RtcEventLogImplTest, SetsEventTimestampOnLog) {
+  // Silence expected, but unimportant calls for this test.
+  EXPECT_CALL(*encoder_ptr_, EncodeLogStart);
+  EXPECT_CALL(*encoder_ptr_, EncodeLogEnd);
+  // Setup the main expectation of this test.
+  // Right value for the `expected_log_time` would be set later during the test.
+  std::optional<Timestamp> expected_log_time;
+  EXPECT_CALL(*encoder_ptr_, OnEncode).WillOnce([&](const RtcEvent& event) {
+    // This should be called after expected_log_time is set.
+    EXPECT_TRUE(expected_log_time.has_value());
+    EXPECT_EQ(event.timestamp(), expected_log_time);
+    return "";
+  });
+
   event_log_.StartLogging(std::make_unique<FakeOutput>(written_data_),
                           kOutputPeriod.ms());
+  auto event = std::make_unique<FakeEvent>();
+  // Change time to have different time of construction of the event, and
+  // time of logging the event. In production code they are normally about the
+  // same.
+  time_controller_.AdvanceTime(TimeDelta::Millis(100));
+
+  expected_log_time = time_controller_.GetClock()->CurrentTime();
+  event_log_.Log(std::move(event));
+
+  // Cleanup: stop the `event_log_` to wait until all events are written.
+  bool stopped = false;
+  event_log_.StopLogging([&] { stopped = true; });
+  EXPECT_TRUE(time_controller_.Wait([&] { return stopped; }));
+}
+
+TEST_F(RtcEventLogImplTest, SchedulesWriteAfterOutputDurationPassed) {
+  event_log_.StartLogging(std::move(output_), kOutputPeriod.ms());
   event_log_.Log(std::make_unique<FakeConfigEvent>());
   event_log_.Log(std::make_unique<FakeEvent>());
   EXPECT_CALL(*encoder_ptr_,
@@ -232,10 +286,9 @@ TEST_F(RtcEventLogImplTest, SchedulesWriteAfterOutputDurationPassed) {
 }
 
 TEST_F(RtcEventLogImplTest, DoNotDropEventsIfHistoryFullAfterStarted) {
-  const size_t kNumberOfEvents = 10 * kMaxEventsInHistory;
+  constexpr size_t kNumberOfEvents = 10 * kMaxEventsInHistory;
 
-  event_log_.StartLogging(std::make_unique<FakeOutput>(written_data_),
-                          kOutputPeriod.ms());
+  event_log_.StartLogging(std::move(output_), kOutputPeriod.ms());
   event_log_.Log(std::make_unique<FakeConfigEvent>());
   for (size_t i = 0; i < kNumberOfEvents; i++) {
     event_log_.Log(std::make_unique<FakeEvent>());
@@ -246,6 +299,39 @@ TEST_F(RtcEventLogImplTest, DoNotDropEventsIfHistoryFullAfterStarted) {
               OnEncode(Property(&RtcEvent::IsConfigEvent, false)))
       .Times(kNumberOfEvents);
   time_controller_.AdvanceTime(kOutputPeriod);
+  Mock::VerifyAndClearExpectations(encoder_ptr_);
+}
+
+TEST_F(RtcEventLogImplTest, StopOutputOnWriteFailure) {
+  constexpr size_t kNumberOfEvents = 10;
+  constexpr size_t kFailsWriteOnEventsCount = 5;
+
+  size_t number_of_encoded_events = 0;
+  EXPECT_CALL(*encoder_ptr_, OnEncode(_))
+      .WillRepeatedly([this, &number_of_encoded_events]() {
+        ++number_of_encoded_events;
+        if (number_of_encoded_events == kFailsWriteOnEventsCount) {
+          output_ptr_->FailsNextWrite();
+        }
+        return std::string();
+      });
+
+  event_log_.StartLogging(std::move(output_), kOutputPeriod.ms());
+
+  // Fails `RtcEventLogOutput` on the last event.
+  for (size_t i = 0; i < kFailsWriteOnEventsCount; i++) {
+    event_log_.Log(std::make_unique<FakeEvent>());
+  }
+  time_controller_.AdvanceTime(kOutputPeriod);
+  // Expect that the remainder events are not encoded.
+  for (size_t i = kFailsWriteOnEventsCount; i < kNumberOfEvents; i++) {
+    event_log_.Log(std::make_unique<FakeEvent>());
+  }
+  time_controller_.AdvanceTime(kOutputPeriod);
+  event_log_.StopLogging();
+
+  EXPECT_EQ(number_of_encoded_events, kFailsWriteOnEventsCount);
+
   Mock::VerifyAndClearExpectations(encoder_ptr_);
 }
 

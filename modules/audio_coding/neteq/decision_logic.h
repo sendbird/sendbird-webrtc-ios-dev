@@ -11,25 +11,33 @@
 #ifndef MODULES_AUDIO_CODING_NETEQ_DECISION_LOGIC_H_
 #define MODULES_AUDIO_CODING_NETEQ_DECISION_LOGIC_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 
+#include "api/environment/environment.h"
+#include "api/neteq/delay_manager_interface.h"
 #include "api/neteq/neteq.h"
 #include "api/neteq/neteq_controller.h"
 #include "api/neteq/tick_timer.h"
 #include "modules/audio_coding/neteq/buffer_level_filter.h"
-#include "modules/audio_coding/neteq/delay_manager.h"
+#include "modules/audio_coding/neteq/delay_constraints.h"
 #include "modules/audio_coding/neteq/packet_arrival_history.h"
-#include "rtc_base/experiments/field_trial_parser.h"
 
 namespace webrtc {
 
 // This is the class for the decision tree implementation.
 class DecisionLogic : public NetEqController {
  public:
-  DecisionLogic(NetEqController::Config config);
-  DecisionLogic(NetEqController::Config config,
-                std::unique_ptr<DelayManager> delay_manager,
-                std::unique_ptr<BufferLevelFilter> buffer_level_filter);
+  DecisionLogic(const Environment& env,
+                NetEqController::Config config,
+                std::unique_ptr<DelayManagerInterface> delay_manager);
+  DecisionLogic(
+      NetEqController::Config config,
+      std::unique_ptr<DelayManagerInterface> delay_manager,
+      std::unique_ptr<BufferLevelFilter> buffer_level_filter,
+      std::unique_ptr<PacketArrivalHistory> packet_arrival_history = nullptr);
 
   ~DecisionLogic() override;
 
@@ -58,14 +66,7 @@ class DecisionLogic : public NetEqController {
   NetEq::Operation GetDecision(const NetEqController::NetEqStatus& status,
                                bool* reset_decoder) override;
 
-  // These methods test the `cng_state_` for different conditions.
-  bool CngRfc3389On() const override { return cng_state_ == kCngRfc3389On; }
-  bool CngOff() const override { return cng_state_ == kCngOff; }
-
-  // Resets the `cng_state_` to kCngOff.
-  void SetCngOff() override { cng_state_ = kCngOff; }
-
-  void ExpandDecision(NetEq::Operation operation) override {}
+  void ExpandDecision(NetEq::Operation /* operation */) override {}
 
   // Adds `value` to `sample_memory_`.
   void AddSampleMemory(int32_t value) override { sample_memory_ += value; }
@@ -74,23 +75,23 @@ class DecisionLogic : public NetEqController {
 
   int UnlimitedTargetLevelMs() const override;
 
-  absl::optional<int> PacketArrived(int fs_hz,
-                                    bool should_update_stats,
-                                    const PacketArrivedInfo& info) override;
+  std::optional<int> PacketArrived(int fs_hz,
+                                   bool should_update_stats,
+                                   const PacketArrivedInfo& info) override;
 
   void RegisterEmptyPacket() override {}
 
   bool SetMaximumDelay(int delay_ms) override {
-    return delay_manager_->SetMaximumDelay(delay_ms);
+    return delay_constraints_.SetMaximumDelay(delay_ms);
   }
   bool SetMinimumDelay(int delay_ms) override {
-    return delay_manager_->SetMinimumDelay(delay_ms);
+    return delay_constraints_.SetMinimumDelay(delay_ms);
   }
   bool SetBaseMinimumDelay(int delay_ms) override {
-    return delay_manager_->SetBaseMinimumDelay(delay_ms);
+    return delay_constraints_.SetBaseMinimumDelay(delay_ms);
   }
   int GetBaseMinimumDelay() const override {
-    return delay_manager_->GetBaseMinimumDelay();
+    return delay_constraints_.GetBaseMinimumDelay();
   }
   bool PeakFound() const override { return false; }
 
@@ -110,8 +111,6 @@ class DecisionLogic : public NetEqController {
  private:
   // The value 5 sets maximum time-stretch rate to about 100 ms/s.
   static const int kMinTimescaleInterval = 5;
-
-  enum CngState { kCngOff, kCngRfc3389On, kCngInternalOn };
 
   // Updates the `buffer_level_filter_` with the current buffer level
   // `buffer_size_samples`.
@@ -143,43 +142,23 @@ class DecisionLogic : public NetEqController {
   // Checks if the current (filtered) buffer level is under the target level.
   bool UnderTargetLevel() const;
 
-  // Checks if the timestamp leap is so long into the future that a reset due
-  // to exceeding `reinit_after_expand_ms` will be done.
-  bool ReinitAfterExpands(NetEqController::NetEqStatus status) const;
+  // Checks if an ongoing concealment should be continued due to low buffer
+  // level, even though the next packet is available.
+  bool PostponeDecode(NetEqController::NetEqStatus status) const;
 
   // Checks if we still have not done enough expands to cover the distance from
   // the last decoded packet to the next available packet.
   bool PacketTooEarly(NetEqController::NetEqStatus status) const;
-  bool MaxWaitForPacket(NetEqController::NetEqStatus status) const;
-  bool ShouldContinueExpand(NetEqController::NetEqStatus status) const;
-  int GetNextPacketDelayMs(NetEqController::NetEqStatus status) const;
+
   int GetPlayoutDelayMs(NetEqController::NetEqStatus status) const;
 
-  int LowThreshold() const;
-  int HighThreshold() const;
-  int LowThresholdCng() const;
-  int HighThresholdCng() const;
-
-  // Runtime configurable options through field trial
-  // WebRTC-Audio-NetEqDecisionLogicConfig.
-  struct Config {
-    Config();
-
-    bool enable_stable_playout_delay = false;
-    int reinit_after_expand_ms = 1000;
-    int deceleration_target_level_offset_ms = 85;
-    int packet_history_size_ms = 2000;
-    absl::optional<int> cng_timeout_ms;
-  };
-  Config config_;
-  std::unique_ptr<DelayManager> delay_manager_;
+  std::unique_ptr<DelayManagerInterface> delay_manager_;
+  DelayConstraints delay_constraints_;
   std::unique_ptr<BufferLevelFilter> buffer_level_filter_;
-  PacketArrivalHistory packet_arrival_history_;
+  std::unique_ptr<PacketArrivalHistory> packet_arrival_history_;
   const TickTimer* tick_timer_;
   int sample_rate_khz_;
   size_t output_size_samples_;
-  CngState cng_state_ = kCngOff;  // Remember if comfort noise is interrupted by
-                                  // other event (e.g., DTMF).
   size_t noise_fast_forward_ = 0;
   size_t packet_length_samples_ = 0;
   int sample_memory_ = 0;
@@ -188,7 +167,6 @@ class DecisionLogic : public NetEqController {
   std::unique_ptr<TickTimer::Countdown> timescale_countdown_;
   int time_stretched_cn_samples_ = 0;
   bool buffer_flush_ = false;
-  int last_playout_delay_ms_ = 0;
 };
 
 }  // namespace webrtc

@@ -14,55 +14,37 @@
       },
     },
   },
-  'baremetal-pool': {
-    'swarming': {
-      'dimensions': {
-        'pool': 'WebRTC-baremetal',
-      },
-    },
-  },
-  'baremetal-try-pool': {
-    'swarming': {
-      'dimensions': {
-        'pool': 'WebRTC-baremetal-try',
-      },
-    },
-  },
-  'cores-12': {
-    'swarming': {
-      'dimensions': {
-        'cores': '12',
-      }
-    }
-  },
   # Hack to use the test-launcher-summary-output flag + emulator folders for gtest-output
   # but it's currently the only way to get the file out of the emulator.
   'fuchsia-gtest-output': {
-    '$mixin_append': {
-      'args': [
-        '--test-launcher-summary-output=${ISOLATED_OUTDIR}/gtest_output.json',
-        '--test-arg=--gtest_output=json:/custom_artifacts/gtest_output.json',
-        '--test-arg=--undefok=test_launcher_summary_output'
+    'args': [
+      '--test-launcher-summary-output=${ISOLATED_OUTDIR}/gtest_output.json',
+      '--test-arg=--gtest_output=json:/custom_artifacts/gtest_output.json',
+      '--test-arg=--undefok=test_launcher_summary_output'
+    ],
+  },
+  'ios_runtime_cache_17_5': {
+    'swarming': {
+      'named_caches': [
+        {
+          'name': 'runtime_ios_17_5',
+          'path': 'Runtime-ios-17.5',
+        },
       ],
     },
   },
-  'ios-device-15.7': {
+  'ios_runtime_cache_18_2': {
     'swarming': {
-      'dimensions': {
-        'os': 'iOS-15.7',
-        'pool': 'chrome.tests',
-      },
+      'named_caches': [
+        {
+          'name': 'runtime_ios_18_2',
+          'path': 'Runtime-ios-18.2',
+        },
+      ],
     },
   },
-  'ios-device-perf': {
-    'swarming': {
-      'idempotent': False,
-      'dimensions': {
-        'os': 'iOS-12.4.1',
-        'pool': 'WebRTC',
-        'id': 'build15-a7',
-      },
-    },
+  'isolate_profile_data': {
+    'isolate_profile_data': True
   },
   'limited-capacity': {
     # Sometimes there are multiple tests that can be run only on one machine.
@@ -79,37 +61,35 @@
       }
     }
   },
-  'mac11': {
+  'mac_12_arm64': {
     'swarming': {
       'dimensions': {
-        'os': 'Mac-11'
+        'cpu': 'arm64',
+        'os': 'Mac-12'
       }
     }
   },
-  'perf-fuchsia-perf-tests': {
-    'merge': {
-      'script': '//tools_webrtc/perf/process_perf_results.py',
-      'args': ['--test-suite', 'fuchsia_perf_tests'],
-    },
-    '$mixin_append': {
-      'args': [
-        '--nologs',
-        '--isolated-script-test-perf-output=${ISOLATED_OUTDIR}/perftest-output.json',
-      ],
-    },
+  'mac_26_arm64': {
+    'swarming': {
+      'dimensions': {
+        'cpu': 'arm64',
+        'os': 'Mac-26'
+      }
+    }
   },
-  'perf-low-bandwidth-audio-perf-test': {
-    'merge': {
-      'script': '//tools_webrtc/perf/process_perf_results.py',
-      'args': ['--test-suite', 'low_bandwidth_audio_perf_test'],
-    },
+  'panther_on_14': {
+    'swarming': {
+      'dimensions': {
+        'device_type': 'panther',
+        'device_os': 'AP2A.240705.004',  # Android 14
+        'os': 'Android'
+      }
+    }
   },
   'perf-output': {
-    '$mixin_append': {
-      'args': [
-        '--isolated-script-test-perf-output=${ISOLATED_OUTDIR}/perftest-output.pb',
-      ],
-    },
+    'args': [
+      '--isolated-script-test-perf-output=${ISOLATED_OUTDIR}/perftest-output.pb',
+    ],
   },
   'perf-pool': {
     'swarming': {
@@ -137,17 +117,19 @@
       'script': '//tools_webrtc/perf/process_perf_results.py',
       'args': ['--test-suite', 'webrtc_perf_tests'],
     },
-    '$mixin_append': {
-      'args': ['--nologs']
-    }
+    'args': ['--nologs']
+  },
+  'perf-video-codec-perf-tests': {
+    'merge': {
+      'script': '//tools_webrtc/perf/process_perf_results.py',
+      'args': ['--test-suite', 'video_codec_perf_tests'],
+    },
   },
   'quick-perf-tests': {
-    '$mixin_append': {
-      'args': [
-        '--force_fieldtrials=WebRTC-QuickPerfTest/Enabled/',
-        '--nologs',
-      ],
-    }
+    'args': [
+      '--webrtc_quick_perf_test',
+      '--nologs',
+    ],
   },
   'redfin': {
     'swarming': {
@@ -158,11 +140,9 @@
     }
   },
   'resultdb-gtest-json-format': {
-    '$mixin_append': {
-      'args': [
-        '--gtest_output=json:${ISOLATED_OUTDIR}/gtest_output.json',
-      ],
-    },
+    'args': [
+      '--gtest_output=json:${ISOLATED_OUTDIR}/gtest_output.json',
+    ],
     'resultdb': {
       'result_format': 'gtest_json',
       'result_file': '${ISOLATED_OUTDIR}/gtest_output.json',
@@ -188,10 +168,9 @@
       'shards': 6,
     },
   },
-  'timeout-2h': {
+  'shards-8': {
     'swarming': {
-      'hard_timeout': 7200,
-      'io_timeout': 7200,
+      'shards': 8,
     },
   },
   'timeout-3h': {
@@ -200,22 +179,28 @@
       'io_timeout': 10800,
     },
   },
-  'webrtc-xctest': {
-    '$mixin_append': {
-      'args': [
-        '--xctest',
-      ],
-    },
+  'win11': {
+    'swarming': {
+      'dimensions': {
+        'os': 'Windows-11-22000'
+      }
+    }
   },
-  'xcode_13_main': {
-    '$mixin_append': {
-      'args': ['--xcode-build-version', '13c100']
-    },
+  'webrtc-xctest': {
+    'args': [
+      '--xctest',
+    ],
+  },
+  'xcode_26_main': {
+    'args': ['--xcode-build-version', '17f42'],
     'swarming': {
       'named_caches': [{
-        'name': 'xcode_ios_13c100',
+        'name': 'xcode_ios_17f42',
         'path': 'Xcode.app'
       }]
     }
   },
+  'xcodebuild_sim_runner': {
+    'args': ['--xcodebuild-sim-runner']
+  }
 }

@@ -11,15 +11,20 @@
 #include "test/pc/e2e/analyzer/video/default_video_quality_analyzer_frames_comparator.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/types/optional.h"
-#include "api/array_view.h"
+#include "api/numerics/samples_stats_counter.h"
 #include "api/scoped_refptr.h"
-#include "api/video/i420_buffer.h"
+#include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
+#include "api/video/video_frame.h"
+#include "api/video/video_frame_buffer.h"
 #include "api/video/video_frame_type.h"
 #include "common_video/libyuv/include/webrtc_libyuv.h"
 #include "rtc_base/checks.h"
@@ -33,25 +38,27 @@
 namespace webrtc {
 namespace {
 
-using ::webrtc::webrtc_pc_e2e::SampleMetadataKey;
+using webrtc_pc_e2e::SampleMetadataKey;
 
 constexpr TimeDelta kFreezeThreshold = TimeDelta::Millis(150);
 constexpr int kMaxActiveComparisons = 10;
+constexpr int kMillisInSecond = 1000;
 
 SamplesStatsCounter::StatsSample StatsSample(
     double value,
     Timestamp sampling_time,
     std::map<std::string, std::string> metadata) {
-  return SamplesStatsCounter::StatsSample{value, sampling_time,
-                                          std::move(metadata)};
+  return {
+      .value = value, .time = sampling_time, .metadata = std::move(metadata)};
 }
 
 SamplesStatsCounter::StatsSample StatsSample(
     TimeDelta duration,
     Timestamp sampling_time,
     std::map<std::string, std::string> metadata) {
-  return SamplesStatsCounter::StatsSample{duration.ms<double>(), sampling_time,
-                                          std::move(metadata)};
+  return {.value = duration.ms<double>(),
+          .time = sampling_time,
+          .metadata = std::move(metadata)};
 }
 
 FrameComparison ValidateFrameComparison(FrameComparison comparison) {
@@ -186,7 +193,7 @@ FrameComparison ValidateFrameComparison(FrameComparison comparison) {
 
 void DefaultVideoQualityAnalyzerFramesComparator::Start(int max_threads_count) {
   for (int i = 0; i < max_threads_count; i++) {
-    thread_pool_.push_back(rtc::PlatformThread::SpawnJoinable(
+    thread_pool_.push_back(PlatformThread::SpawnJoinable(
         [this] { ProcessComparisons(); },
         "DefaultVideoQualityAnalyzerFramesComparator-" + std::to_string(i)));
   }
@@ -235,12 +242,34 @@ void DefaultVideoQualityAnalyzerFramesComparator::Stop(
           Now(), /*metadata=*/{}));
     }
 
-    // Freeze Time:
-    // If there were no freezes on a video stream, add only one sample with
-    // value 0 (0ms freezes time).
     for (auto& [key, stream_stats] : stream_stats_) {
+      // Freeze Time:
+      // If there were no freezes on a video stream, add only one sample with
+      // value 0 (0ms freezes time).
       if (stream_stats.freeze_time_ms.IsEmpty()) {
-        stream_stats.freeze_time_ms.AddSample(0);
+        stream_stats.freeze_time_ms.AddSample({.value = 0, .time = Now()});
+      }
+
+      // Harmonic framerate (fps):
+      // sum of interframe delays / squared sum of interframe delays.
+      // The metric aims to reflect overall experience related to smoothness of
+      // video playback and includes both freezes and pauses.
+      double sum_squared_interframe_delays_secs = 0;
+      double sum_interframe_delays_ms = 0;
+      for (const SamplesStatsCounter::StatsSample& sample :
+           stream_stats.time_between_rendered_frames_ms.GetTimedSamples()) {
+        double interframe_delay_ms = sample.value;
+        const double interframe_delays_secs =
+            interframe_delay_ms / static_cast<double>(kMillisInSecond);
+        sum_squared_interframe_delays_secs +=
+            interframe_delays_secs * interframe_delays_secs;
+
+        sum_interframe_delays_ms += interframe_delay_ms;
+      }
+      if (sum_squared_interframe_delays_secs > 0.0) {
+        stream_stats.harmonic_framerate_fps =
+            sum_interframe_delays_ms / static_cast<double>(kMillisInSecond) /
+            sum_squared_interframe_delays_secs;
       }
     }
   }
@@ -279,7 +308,7 @@ void DefaultVideoQualityAnalyzerFramesComparator::EnsureStatsForStream(
 }
 
 void DefaultVideoQualityAnalyzerFramesComparator::RegisterParticipantInCall(
-    rtc::ArrayView<std::pair<InternalStatsKey, Timestamp>> stream_started_time,
+    std::span<std::pair<InternalStatsKey, Timestamp>> stream_started_time,
     Timestamp start_time) {
   MutexLock lock(&mutex_);
   RTC_CHECK_EQ(state_, State::kActive)
@@ -294,8 +323,8 @@ void DefaultVideoQualityAnalyzerFramesComparator::RegisterParticipantInCall(
 
 void DefaultVideoQualityAnalyzerFramesComparator::AddComparison(
     InternalStatsKey stats_key,
-    absl::optional<VideoFrame> captured,
-    absl::optional<VideoFrame> rendered,
+    std::optional<VideoFrame> captured,
+    std::optional<VideoFrame> rendered,
     FrameComparisonType type,
     FrameStats frame_stats) {
   MutexLock lock(&mutex_);
@@ -308,8 +337,8 @@ void DefaultVideoQualityAnalyzerFramesComparator::AddComparison(
 void DefaultVideoQualityAnalyzerFramesComparator::AddComparison(
     InternalStatsKey stats_key,
     int skipped_between_rendered,
-    absl::optional<VideoFrame> captured,
-    absl::optional<VideoFrame> rendered,
+    std::optional<VideoFrame> captured,
+    std::optional<VideoFrame> rendered,
     FrameComparisonType type,
     FrameStats frame_stats) {
   MutexLock lock(&mutex_);
@@ -326,8 +355,8 @@ void DefaultVideoQualityAnalyzerFramesComparator::AddComparison(
 
 void DefaultVideoQualityAnalyzerFramesComparator::AddComparisonInternal(
     InternalStatsKey stats_key,
-    absl::optional<VideoFrame> captured,
-    absl::optional<VideoFrame> rendered,
+    std::optional<VideoFrame> captured,
+    std::optional<VideoFrame> rendered,
     FrameComparisonType type,
     FrameStats frame_stats) {
   cpu_measurer_.StartExcludingCpuThreadTime();
@@ -337,9 +366,9 @@ void DefaultVideoQualityAnalyzerFramesComparator::AddComparisonInternal(
   // frames itself to make future computations lighter.
   if (comparisons_.size() >= kMaxActiveComparisons) {
     comparisons_.emplace_back(ValidateFrameComparison(
-        FrameComparison(std::move(stats_key), /*captured=*/absl::nullopt,
-                        /*rendered=*/absl::nullopt, type,
-                        std::move(frame_stats), OverloadReason::kCpu)));
+        FrameComparison(std::move(stats_key), /*captured=*/std::nullopt,
+                        /*rendered=*/std::nullopt, type, std::move(frame_stats),
+                        OverloadReason::kCpu)));
   } else {
     OverloadReason overload_reason = OverloadReason::kNone;
     if (!captured && type == FrameComparisonType::kRegular) {
@@ -356,7 +385,7 @@ void DefaultVideoQualityAnalyzerFramesComparator::AddComparisonInternal(
 void DefaultVideoQualityAnalyzerFramesComparator::ProcessComparisons() {
   while (true) {
     // Try to pick next comparison to perform from the queue.
-    absl::optional<FrameComparison> comparison = absl::nullopt;
+    std::optional<FrameComparison> comparison = std::nullopt;
     bool more_new_comparisons_expected;
     {
       MutexLock lock(&mutex_);
@@ -395,9 +424,9 @@ void DefaultVideoQualityAnalyzerFramesComparator::ProcessComparison(
   double ssim = -1.0;
   if ((options_.compute_psnr || options_.compute_ssim) &&
       comparison.captured.has_value() && comparison.rendered.has_value()) {
-    rtc::scoped_refptr<I420BufferInterface> reference_buffer =
+    scoped_refptr<I420BufferInterface> reference_buffer =
         comparison.captured->video_frame_buffer()->ToI420();
-    rtc::scoped_refptr<I420BufferInterface> test_buffer =
+    scoped_refptr<I420BufferInterface> test_buffer =
         comparison.rendered->video_frame_buffer()->ToI420();
     if (options_.adjust_cropping_before_comparing_frames) {
       test_buffer = ScaleVideoFrameBuffer(
@@ -441,6 +470,11 @@ void DefaultVideoQualityAnalyzerFramesComparator::ProcessComparison(
         StatsSample(ssim, frame_stats.received_time, metadata));
   }
   stats->capture_frame_rate.AddEvent(frame_stats.captured_time);
+  if (frame_stats.time_between_captured_frames.has_value()) {
+    stats->time_between_captured_frames_ms.AddSample(
+        StatsSample(*frame_stats.time_between_captured_frames,
+                    frame_stats.captured_time, metadata));
+  }
 
   // Compute dropped phase for dropped frame
   if (comparison.type == FrameComparisonType::kDroppedFrame) {
@@ -464,6 +498,11 @@ void DefaultVideoQualityAnalyzerFramesComparator::ProcessComparison(
         StatsSample(frame_stats.encoded_time - frame_stats.pre_encode_time,
                     frame_stats.encoded_time, metadata));
     stats->encode_frame_rate.AddEvent(frame_stats.encoded_time);
+    if (frame_stats.time_between_encoded_frames.has_value()) {
+      stats->time_between_encoded_frames_ms.AddSample(
+          StatsSample(*frame_stats.time_between_encoded_frames,
+                      frame_stats.encoded_time, metadata));
+    }
     stats->total_encoded_images_payload +=
         frame_stats.encoded_image_size.bytes();
     stats->target_encode_bitrate.AddSample(StatsSample(
@@ -519,26 +558,36 @@ void DefaultVideoQualityAnalyzerFramesComparator::ProcessComparison(
           StatsSample(*comparison.frame_stats.decoded_frame_width *
                           *comparison.frame_stats.decoded_frame_height,
                       frame_stats.decode_end_time, metadata));
+      // TODO(webrtc:357636606): Add a check that the rendered QP is among the
+      // encoded spatial layer's QP. Can only do that if there are 1 and only 1
+      // QP value per spatial layer.
+      if (frame_stats.decoded_frame_qp.has_value()) {
+        stats->rendered_frame_qp.AddSample(
+            StatsSample(static_cast<double>(*frame_stats.decoded_frame_qp),
+                        frame_stats.decode_end_time, metadata));
+      }
     }
 
-    if (frame_stats.prev_frame_rendered_time.IsFinite() &&
+    if (frame_stats.prev_frame_rendered_time.has_value() &&
         frame_stats.rendered_time.IsFinite()) {
-      TimeDelta time_between_rendered_frames =
-          frame_stats.rendered_time - frame_stats.prev_frame_rendered_time;
-      stats->time_between_rendered_frames_ms.AddSample(StatsSample(
-          time_between_rendered_frames, frame_stats.rendered_time, metadata));
+      RTC_DCHECK(frame_stats.time_between_rendered_frames.has_value());
+      stats->time_between_rendered_frames_ms.AddSample(
+          StatsSample(*frame_stats.time_between_rendered_frames,
+                      frame_stats.rendered_time, metadata));
       TimeDelta average_time_between_rendered_frames = TimeDelta::Millis(
           stats->time_between_rendered_frames_ms.GetAverage());
-      if (time_between_rendered_frames >
+      if (*frame_stats.time_between_rendered_frames >
           std::max(kFreezeThreshold + average_time_between_rendered_frames,
                    3 * average_time_between_rendered_frames)) {
-        stats->freeze_time_ms.AddSample(StatsSample(
-            time_between_rendered_frames, frame_stats.rendered_time, metadata));
+        stats->freeze_time_ms.AddSample(
+            StatsSample(*frame_stats.time_between_rendered_frames,
+                        frame_stats.rendered_time, metadata));
         auto freeze_end_it =
             stream_last_freeze_end_time_.find(comparison.stats_key);
         RTC_DCHECK(freeze_end_it != stream_last_freeze_end_time_.end());
+        // TODO(bugs.webrtc.org/14995): rethink this metric for paused stream.
         stats->time_between_freezes_ms.AddSample(StatsSample(
-            frame_stats.prev_frame_rendered_time - freeze_end_it->second,
+            *frame_stats.prev_frame_rendered_time - freeze_end_it->second,
             frame_stats.rendered_time, metadata));
         freeze_end_it->second = frame_stats.rendered_time;
       }

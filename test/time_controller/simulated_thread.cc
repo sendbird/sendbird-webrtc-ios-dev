@@ -10,7 +10,24 @@
 #include "test/time_controller/simulated_thread.h"
 
 #include <algorithm>
+#include <memory>
 #include <utility>
+
+#include "absl/base/nullability.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/strings/string_view.h"
+#include "api/function_view.h"
+#include "api/location.h"
+#include "api/task_queue/task_queue_base.h"
+#include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
+#include "rtc_base/checks.h"
+#include "rtc_base/socket.h"
+#include "rtc_base/socket_server.h"
+#include "rtc_base/synchronization/mutex.h"
+#include "rtc_base/thread.h"
+#include "rtc_base/time_utils.h"
+#include "test/time_controller/simulated_time_controller_impl.h"
 
 namespace webrtc {
 namespace {
@@ -18,9 +35,9 @@ namespace {
 // A socket server that does nothing. It's different from NullSocketServer in
 // that it does allow sleep/wakeup. This avoids usage of an Event instance which
 // otherwise would cause issues with the simulated Yeild behavior.
-class DummySocketServer : public rtc::SocketServer {
+class DummySocketServer : public SocketServer {
  public:
-  rtc::Socket* CreateSocket(int family, int type) override {
+  Socket* CreateSocket(int family, int type) override {
     RTC_DCHECK_NOTREACHED();
     return nullptr;
   }
@@ -35,12 +52,24 @@ class DummySocketServer : public rtc::SocketServer {
 
 SimulatedThread::SimulatedThread(
     sim_time_impl::SimulatedTimeControllerImpl* handler,
+    absl::string_view name)
+    : SimulatedThread(handler, name, std::make_unique<DummySocketServer>()) {}
+
+SimulatedThread::SimulatedThread(
+    sim_time_impl::SimulatedTimeControllerImpl* handler,
     absl::string_view name,
-    std::unique_ptr<rtc::SocketServer> socket_server)
-    : rtc::Thread(socket_server ? std::move(socket_server)
-                                : std::make_unique<DummySocketServer>()),
+    std::unique_ptr<SocketServer> absl_nonnull socket_server)
+    : Thread(std::move(socket_server)),
       handler_(handler),
       name_(new char[name.size()]) {
+  std::copy_n(name.begin(), name.size(), name_);
+}
+
+SimulatedThread::SimulatedThread(
+    sim_time_impl::SimulatedTimeControllerImpl* handler,
+    absl::string_view name,
+    SocketServer* absl_nonnull socket_server)
+    : Thread(socket_server), handler_(handler), name_(new char[name.size()]) {
   std::copy_n(name.begin(), name.size(), name_);
 }
 
@@ -61,7 +90,8 @@ void SimulatedThread::RunReady(Timestamp at_time) {
   }
 }
 
-void SimulatedThread::BlockingCall(rtc::FunctionView<void()> functor) {
+void SimulatedThread::BlockingCallImpl(FunctionView<void()> functor,
+                                       const Location& /*location*/) {
   if (IsQuitting())
     return;
 
@@ -77,27 +107,22 @@ void SimulatedThread::BlockingCall(rtc::FunctionView<void()> functor) {
   }
 }
 
-void SimulatedThread::PostTask(absl::AnyInvocable<void() &&> task) {
-  rtc::Thread::PostTask(std::move(task));
+void SimulatedThread::PostTaskImpl(absl::AnyInvocable<void() &&> task,
+                                   const PostTaskTraits& traits,
+                                   const Location& location) {
+  Thread::PostTaskImpl(std::move(task), traits, location);
   MutexLock lock(&lock_);
   next_run_time_ = Timestamp::MinusInfinity();
 }
 
-void SimulatedThread::PostDelayedTask(absl::AnyInvocable<void() &&> task,
-                                      TimeDelta delay) {
-  rtc::Thread::PostDelayedTask(std::move(task), delay);
+void SimulatedThread::PostDelayedTaskImpl(absl::AnyInvocable<void() &&> task,
+                                          TimeDelta delay,
+                                          const PostDelayedTaskTraits& traits,
+                                          const Location& location) {
+  Thread::PostDelayedTaskImpl(std::move(task), delay, traits, location);
   MutexLock lock(&lock_);
   next_run_time_ =
-      std::min(next_run_time_, Timestamp::Millis(rtc::TimeMillis()) + delay);
-}
-
-void SimulatedThread::PostDelayedHighPrecisionTask(
-    absl::AnyInvocable<void() &&> task,
-    TimeDelta delay) {
-  rtc::Thread::PostDelayedHighPrecisionTask(std::move(task), delay);
-  MutexLock lock(&lock_);
-  next_run_time_ =
-      std::min(next_run_time_, Timestamp::Millis(rtc::TimeMillis()) + delay);
+      std::min(next_run_time_, Timestamp::Millis(TimeMillis()) + delay);
 }
 
 void SimulatedThread::Stop() {
@@ -106,7 +131,12 @@ void SimulatedThread::Stop() {
 
 SimulatedMainThread::SimulatedMainThread(
     sim_time_impl::SimulatedTimeControllerImpl* handler)
-    : SimulatedThread(handler, "main", nullptr), current_setter_(this) {}
+    : SimulatedThread(handler, "main"), current_setter_(this) {}
+
+SimulatedMainThread::SimulatedMainThread(
+    sim_time_impl::SimulatedTimeControllerImpl* handler,
+    SocketServer* socket_server)
+    : SimulatedThread(handler, "main", socket_server), current_setter_(this) {}
 
 SimulatedMainThread::~SimulatedMainThread() {
   // Removes pending tasks in case they keep shared pointer references to

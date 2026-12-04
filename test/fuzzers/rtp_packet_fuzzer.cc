@@ -9,14 +9,26 @@
  */
 
 #include <bitset>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
-#include "absl/types/optional.h"
-#include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
+#include "api/rtp_headers.h"
+#include "api/transport/rtp/corruption_detection_message.h"
+#include "api/video/color_space.h"
+#include "api/video/video_content_type.h"
+#include "api/video/video_layers_allocation.h"
+#include "api/video/video_timing.h"
+#include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+#include "modules/rtp_rtcp/source/corruption_detection_extension.h"
+#include "modules/rtp_rtcp/source/rtp_generic_frame_descriptor.h"
 #include "modules/rtp_rtcp/source/rtp_generic_frame_descriptor_extension.h"
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
 #include "modules/rtp_rtcp/source/rtp_video_layers_allocation_extension.h"
+#include "test/fuzzers/fuzz_data_helper.h"
 
 namespace webrtc {
 // We decide which header extensions to register by reading four bytes
@@ -26,14 +38,12 @@ static_assert(kRtpExtensionNumberOfExtensions <= 32,
               "Insufficient bits read to configure all header extensions. Add "
               "an extra byte and update the switches.");
 
-void FuzzOneInput(const uint8_t* data, size_t size) {
-  if (size <= 4)
+void FuzzOneInput(FuzzDataHelper fuzz_data) {
+  if (fuzz_data.size() <= 4)
     return;
 
   // Don't use the configuration byte as part of the packet.
-  std::bitset<32> extensionMask(*reinterpret_cast<const uint32_t*>(data));
-  data += 4;
-  size -= 4;
+  std::bitset<32> extensionMask(fuzz_data.Read<uint32_t>());
 
   RtpPacketReceived::ExtensionManager extensions(/*extmap_allow_mixed=*/true);
   // Start at local_id = 1 since 0 is an invalid extension id.
@@ -45,12 +55,13 @@ void FuzzOneInput(const uint8_t* data, size_t size) {
       // Extensions are registered with an ID, which you signal to the
       // peer so they know what to expect. This code only cares about
       // parsing so the value of the ID isn't relevant.
-      extensions.RegisterByType(local_id++, extension_type);
+      extensions.RegisterByType(RtpHeaderExtensionId(local_id++),
+                                extension_type);
     }
   }
 
   RtpPacketReceived packet(&extensions);
-  packet.Parse(data, size);
+  packet.Parse(fuzz_data.ReadRemaining());
 
   // Call packet accessors because they have extra checks.
   packet.Marker();
@@ -68,15 +79,16 @@ void FuzzOneInput(const uint8_t* data, size_t size) {
       case kRtpExtensionNone:
       case kRtpExtensionNumberOfExtensions:
         break;
-      case kRtpExtensionTransmissionTimeOffset:
+      case kRtpExtensionTransmissionTimeOffset: {
         int32_t offset;
         packet.GetExtension<TransmissionOffset>(&offset);
         break;
-      case kRtpExtensionAudioLevel:
-        bool voice_activity;
-        uint8_t audio_level;
-        packet.GetExtension<AudioLevel>(&voice_activity, &audio_level);
+      }
+      case kRtpExtensionAudioLevel: {
+        AudioLevel audio_level;
+        packet.GetExtension<AudioLevelExtension>(&audio_level);
         break;
+      }
       case kRtpExtensionCsrcAudioLevel: {
         std::vector<uint8_t> audio_levels;
         packet.GetExtension<CsrcAudioLevel>(&audio_levels);
@@ -91,17 +103,19 @@ void FuzzOneInput(const uint8_t* data, size_t size) {
         packet.GetExtension<AbsoluteCaptureTimeExtension>(&extension);
         break;
       }
-      case kRtpExtensionVideoRotation:
+      case kRtpExtensionVideoRotation: {
         uint8_t rotation;
         packet.GetExtension<VideoOrientation>(&rotation);
         break;
-      case kRtpExtensionTransportSequenceNumber:
+      }
+      case kRtpExtensionTransportSequenceNumber: {
         uint16_t seqnum;
         packet.GetExtension<TransportSequenceNumber>(&seqnum);
         break;
+      }
       case kRtpExtensionTransportSequenceNumber02: {
         uint16_t seqnum;
-        absl::optional<FeedbackRequest> feedback_request;
+        std::optional<FeedbackRequest> feedback_request;
         packet.GetExtension<TransportSequenceNumberV2>(&seqnum,
                                                        &feedback_request);
         break;
@@ -111,10 +125,11 @@ void FuzzOneInput(const uint8_t* data, size_t size) {
         packet.GetExtension<PlayoutDelayLimits>(&playout);
         break;
       }
-      case kRtpExtensionVideoContentType:
+      case kRtpExtensionVideoContentType: {
         VideoContentType content_type;
         packet.GetExtension<VideoContentTypeExtension>(&content_type);
         break;
+      }
       case kRtpExtensionVideoTiming: {
         VideoSendTiming timing;
         packet.GetExtension<VideoTimingExtension>(&timing);
@@ -146,7 +161,7 @@ void FuzzOneInput(const uint8_t* data, size_t size) {
         break;
       }
       case kRtpExtensionInbandComfortNoise: {
-        absl::optional<uint8_t> noise_level;
+        std::optional<uint8_t> noise_level;
         packet.GetExtension<InbandComfortNoiseExtension>(&noise_level);
         break;
       }
@@ -164,6 +179,11 @@ void FuzzOneInput(const uint8_t* data, size_t size) {
         // This extension requires state to read and so complicated that
         // deserves own fuzzer.
         break;
+      case kRtpExtensionCorruptionDetection: {
+        CorruptionDetectionMessage message;
+        packet.GetExtension<CorruptionDetectionExtension>(&message);
+        break;
+      }
     }
   }
 

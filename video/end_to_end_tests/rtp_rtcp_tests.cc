@@ -8,20 +8,47 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <list>
+#include <map>
 #include <memory>
+#include <optional>
+#include <span>
+#include <vector>
 
+#include "api/call/transport.h"
+#include "api/environment/environment.h"
+#include "api/field_trials_view.h"
+#include "api/make_ref_counted.h"
+#include "api/rtp_headers.h"
 #include "api/test/simulated_network.h"
+#include "api/test/video/function_video_encoder_factory.h"
+#include "api/video/video_codec_type.h"
+#include "api/video_codecs/sdp_video_format.h"
 #include "call/fake_network_pipe.h"
-#include "call/simulated_network.h"
+#include "call/flexfec_receive_stream.h"
+#include "call/video_receive_stream.h"
+#include "call/video_send_stream.h"
 #include "modules/include/module_common_types_public.h"
+#include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+#include "modules/rtp_rtcp/source/rtcp_packet/rapid_resync_request.h"
 #include "modules/rtp_rtcp/source/rtp_packet.h"
 #include "modules/video_coding/codecs/vp8/include/vp8.h"
+#include "rtc_base/buffer.h"
+#include "rtc_base/checks.h"
 #include "rtc_base/numerics/sequence_number_unwrapper.h"
 #include "rtc_base/synchronization/mutex.h"
 #include "rtc_base/task_queue_for_test.h"
+#include "rtc_base/thread_annotations.h"
 #include "test/call_test.h"
+#include "test/encoder_settings.h"
 #include "test/gtest.h"
 #include "test/rtcp_packet_parser.h"
+#include "test/rtp_rtcp_observer.h"
+#include "test/video_test_constants.h"
+#include "video/config/video_encoder_config.h"
 
 namespace webrtc {
 namespace {
@@ -41,13 +68,13 @@ void RtpRtcpEndToEndTest::RespectsRtcpMode(RtcpMode rtcp_mode) {
   class RtcpModeObserver : public test::EndToEndTest {
    public:
     explicit RtcpModeObserver(RtcpMode rtcp_mode)
-        : EndToEndTest(kDefaultTimeout),
+        : EndToEndTest(test::VideoTestConstants::kDefaultTimeout),
           rtcp_mode_(rtcp_mode),
           sent_rtp_(0),
           sent_rtcp_(0) {}
 
    private:
-    Action OnSendRtp(const uint8_t* packet, size_t length) override {
+    Action OnSendRtp(std::span<const uint8_t> packet) override {
       MutexLock lock(&mutex_);
       if (++sent_rtp_ % 3 == 0)
         return DROP_PACKET;
@@ -55,11 +82,11 @@ void RtpRtcpEndToEndTest::RespectsRtcpMode(RtcpMode rtcp_mode) {
       return SEND_PACKET;
     }
 
-    Action OnReceiveRtcp(const uint8_t* packet, size_t length) override {
+    Action OnReceiveRtcp(std::span<const uint8_t> packet) override {
       MutexLock lock(&mutex_);
       ++sent_rtcp_;
       test::RtcpPacketParser parser;
-      EXPECT_TRUE(parser.Parse(packet, length));
+      EXPECT_TRUE(parser.Parse(packet));
 
       EXPECT_EQ(0, parser.sender_report()->num_packets());
 
@@ -94,8 +121,10 @@ void RtpRtcpEndToEndTest::RespectsRtcpMode(RtcpMode rtcp_mode) {
         VideoSendStream::Config* send_config,
         std::vector<VideoReceiveStreamInterface::Config>* receive_configs,
         VideoEncoderConfig* encoder_config) override {
-      send_config->rtp.nack.rtp_history_ms = kNackRtpHistoryMs;
-      (*receive_configs)[0].rtp.nack.rtp_history_ms = kNackRtpHistoryMs;
+      send_config->rtp.nack.rtp_history_ms =
+          test::VideoTestConstants::kNackRtpHistoryMs;
+      (*receive_configs)[0].rtp.nack.rtp_history_ms =
+          test::VideoTestConstants::kNackRtpHistoryMs;
       (*receive_configs)[0].rtp.rtcp_mode = rtcp_mode_;
     }
 
@@ -139,6 +168,7 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
 
    private:
     std::vector<VideoStream> CreateEncoderStreams(
+        const FieldTrialsView& /*field_trials*/,
         int frame_width,
         int frame_height,
         const VideoEncoderConfig& encoder_config) override {
@@ -168,12 +198,13 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
   class RtpSequenceObserver : public test::RtpRtcpObserver {
    public:
     explicit RtpSequenceObserver(bool use_rtx)
-        : test::RtpRtcpObserver(kDefaultTimeout),
-          ssrcs_to_observe_(kNumSimulcastStreams) {
-      for (size_t i = 0; i < kNumSimulcastStreams; ++i) {
-        ssrc_is_rtx_[kVideoSendSsrcs[i]] = false;
+        : test::RtpRtcpObserver(test::VideoTestConstants::kDefaultTimeout),
+          ssrcs_to_observe_(test::VideoTestConstants::kNumSimulcastStreams) {
+      for (size_t i = 0; i < test::VideoTestConstants::kNumSimulcastStreams;
+           ++i) {
+        ssrc_is_rtx_[test::VideoTestConstants::kVideoSendSsrcs[i]] = false;
         if (use_rtx)
-          ssrc_is_rtx_[kSendRtxSsrcs[i]] = true;
+          ssrc_is_rtx_[test::VideoTestConstants::kSendRtxSsrcs[i]] = true;
       }
     }
 
@@ -188,7 +219,8 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
                               uint32_t timestamp,
                               bool only_padding)
         RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-      static const int32_t kMaxTimestampGap = kDefaultTimeout.ms() * 90;
+      static const int32_t kMaxTimestampGap =
+          test::VideoTestConstants::kDefaultTimeout.ms() * 90;
       auto timestamp_it = last_observed_timestamp_.find(ssrc);
       if (timestamp_it == last_observed_timestamp_.end()) {
         EXPECT_FALSE(only_padding);
@@ -206,9 +238,9 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
       }
     }
 
-    Action OnSendRtp(const uint8_t* packet, size_t length) override {
+    Action OnSendRtp(std::span<const uint8_t> packet) override {
       RtpPacket rtp_packet;
-      EXPECT_TRUE(rtp_packet.Parse(packet, length));
+      EXPECT_TRUE(rtp_packet.Parse(packet));
       const uint32_t ssrc = rtp_packet.Ssrc();
       const int64_t sequence_number =
           seq_numbers_unwrapper_.Unwrap(rtp_packet.SequenceNumber());
@@ -256,9 +288,9 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
       return SEND_PACKET;
     }
 
-    Action OnSendRtcp(const uint8_t* packet, size_t length) override {
+    Action OnSendRtcp(std::span<const uint8_t> packet) override {
       test::RtcpPacketParser rtcp_parser;
-      rtcp_parser.Parse(packet, length);
+      rtcp_parser.Parse(packet);
       if (rtcp_parser.sender_report()->num_packets() > 0) {
         uint32_t ssrc = rtcp_parser.sender_report()->sender_ssrc();
         uint32_t rtcp_timestamp = rtcp_parser.sender_report()->rtp_timestamp();
@@ -285,17 +317,20 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
     CreateCalls();
     CreateSendTransport(BuiltInNetworkBehaviorConfig(), &observer);
     CreateReceiveTransport(BuiltInNetworkBehaviorConfig(), &observer);
-    CreateSendConfig(kNumSimulcastStreams, 0, 0);
+    CreateSendConfig(test::VideoTestConstants::kNumSimulcastStreams, 0, 0);
 
     if (use_rtx) {
-      for (size_t i = 0; i < kNumSimulcastStreams; ++i) {
-        GetVideoSendConfig()->rtp.rtx.ssrcs.push_back(kSendRtxSsrcs[i]);
+      for (size_t i = 0; i < test::VideoTestConstants::kNumSimulcastStreams;
+           ++i) {
+        GetVideoSendConfig()->rtp.rtx.ssrcs.push_back(
+            test::VideoTestConstants::kSendRtxSsrcs[i]);
       }
-      GetVideoSendConfig()->rtp.rtx.payload_type = kSendRtxPayloadType;
+      GetVideoSendConfig()->rtp.rtx.payload_type =
+          test::VideoTestConstants::kSendRtxPayloadType;
     }
 
     GetVideoEncoderConfig()->video_stream_factory =
-        rtc::make_ref_counted<VideoStreamFactory>();
+        make_ref_counted<VideoStreamFactory>();
     // Use the same total bitrates when sending a single stream to avoid
     // lowering the bitrate estimate and requiring a subsequent rampup.
     one_stream = GetVideoEncoderConfig()->Copy();
@@ -326,11 +361,12 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
         // Using this request speeds up this test because then there is no need
         // to wait for a second for periodic Sender Report.
         rtcp::RapidResyncRequest force_send_sr_back_request;
-        rtc::Buffer packet = force_send_sr_back_request.Build();
-        static_cast<webrtc::Transport*>(receive_transport_.get())
-            ->SendRtcp(packet.data(), packet.size());
+        Buffer packet = force_send_sr_back_request.Build();
+        static_cast<Transport*>(receive_transport_.get())
+            ->SendRtcp(packet, /*packet_options=*/{});
       }
       CreateFrameGeneratorCapturer(30, 1280, 720);
+      StartVideoSources();
     });
 
     observer.ResetExpectedSsrcs(1);
@@ -341,7 +377,7 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
       GetVideoSendStream()->ReconfigureVideoEncoder(
           GetVideoEncoderConfig()->Copy());
     });
-    observer.ResetExpectedSsrcs(kNumSimulcastStreams);
+    observer.ResetExpectedSsrcs(test::VideoTestConstants::kNumSimulcastStreams);
     EXPECT_TRUE(observer.Wait())
         << "Timed out waiting for all SSRCs to send packets.";
 
@@ -357,7 +393,7 @@ void RtpRtcpEndToEndTest::TestRtpStatePreservation(
       GetVideoSendStream()->ReconfigureVideoEncoder(
           GetVideoEncoderConfig()->Copy());
     });
-    observer.ResetExpectedSsrcs(kNumSimulcastStreams);
+    observer.ResetExpectedSsrcs(test::VideoTestConstants::kNumSimulcastStreams);
     EXPECT_TRUE(observer.Wait())
         << "Timed out waiting for all SSRCs to send packets.";
   }
@@ -387,7 +423,7 @@ TEST_F(RtpRtcpEndToEndTest, DISABLED_TestFlexfecRtpStatePreservation) {
   class RtpSequenceObserver : public test::RtpRtcpObserver {
    public:
     RtpSequenceObserver()
-        : test::RtpRtcpObserver(kDefaultTimeout),
+        : test::RtpRtcpObserver(test::VideoTestConstants::kDefaultTimeout),
           num_flexfec_packets_sent_(0) {}
 
     void ResetPacketCount() {
@@ -396,19 +432,21 @@ TEST_F(RtpRtcpEndToEndTest, DISABLED_TestFlexfecRtpStatePreservation) {
     }
 
    private:
-    Action OnSendRtp(const uint8_t* packet, size_t length) override {
+    Action OnSendRtp(std::span<const uint8_t> packet) override {
       MutexLock lock(&mutex_);
 
       RtpPacket rtp_packet;
-      EXPECT_TRUE(rtp_packet.Parse(packet, length));
+      EXPECT_TRUE(rtp_packet.Parse(packet));
       const uint16_t sequence_number = rtp_packet.SequenceNumber();
       const uint32_t timestamp = rtp_packet.Timestamp();
       const uint32_t ssrc = rtp_packet.Ssrc();
 
-      if (ssrc == kVideoSendSsrcs[0] || ssrc == kSendRtxSsrcs[0]) {
+      if (ssrc == test::VideoTestConstants::kVideoSendSsrcs[0] ||
+          ssrc == test::VideoTestConstants::kSendRtxSsrcs[0]) {
         return SEND_PACKET;
       }
-      EXPECT_EQ(kFlexfecSendSsrc, ssrc) << "Unknown SSRC sent.";
+      EXPECT_EQ(test::VideoTestConstants::kFlexfecSendSsrc, ssrc)
+          << "Unknown SSRC sent.";
 
       ++num_flexfec_packets_sent_;
 
@@ -444,9 +482,9 @@ TEST_F(RtpRtcpEndToEndTest, DISABLED_TestFlexfecRtpStatePreservation) {
       return SEND_PACKET;
     }
 
-    absl::optional<uint16_t> last_observed_sequence_number_
+    std::optional<uint16_t> last_observed_sequence_number_
         RTC_GUARDED_BY(mutex_);
-    absl::optional<uint32_t> last_observed_timestamp_ RTC_GUARDED_BY(mutex_);
+    std::optional<uint32_t> last_observed_timestamp_ RTC_GUARDED_BY(mutex_);
     size_t num_flexfec_packets_sent_ RTC_GUARDED_BY(mutex_);
     Mutex mutex_;
   } observer;
@@ -456,7 +494,9 @@ TEST_F(RtpRtcpEndToEndTest, DISABLED_TestFlexfecRtpStatePreservation) {
   static constexpr int kFrameRate = 15;
 
   test::FunctionVideoEncoderFactory encoder_factory(
-      []() { return VP8Encoder::Create(); });
+      [](const Environment& env, const SdpVideoFormat& format) {
+        return CreateVp8Encoder(env);
+      });
 
   SendTask(task_queue(), [&]() {
     CreateCalls();
@@ -476,18 +516,24 @@ TEST_F(RtpRtcpEndToEndTest, DISABLED_TestFlexfecRtpStatePreservation) {
 
     GetVideoSendConfig()->encoder_settings.encoder_factory = &encoder_factory;
     GetVideoSendConfig()->rtp.payload_name = "VP8";
-    GetVideoSendConfig()->rtp.payload_type = kVideoSendPayloadType;
-    GetVideoSendConfig()->rtp.nack.rtp_history_ms = kNackRtpHistoryMs;
-    GetVideoSendConfig()->rtp.rtx.ssrcs.push_back(kSendRtxSsrcs[0]);
-    GetVideoSendConfig()->rtp.rtx.payload_type = kSendRtxPayloadType;
+    GetVideoSendConfig()->rtp.payload_type =
+        test::VideoTestConstants::kVideoSendPayloadType;
+    GetVideoSendConfig()->rtp.nack.rtp_history_ms =
+        test::VideoTestConstants::kNackRtpHistoryMs;
+    GetVideoSendConfig()->rtp.rtx.ssrcs.push_back(
+        test::VideoTestConstants::kSendRtxSsrcs[0]);
+    GetVideoSendConfig()->rtp.rtx.payload_type =
+        test::VideoTestConstants::kSendRtxPayloadType;
     GetVideoEncoderConfig()->codec_type = kVideoCodecVP8;
 
     CreateMatchingReceiveConfigs();
-    video_receive_configs_[0].rtp.nack.rtp_history_ms = kNackRtpHistoryMs;
-    video_receive_configs_[0].rtp.rtx_ssrc = kSendRtxSsrcs[0];
-    video_receive_configs_[0]
-        .rtp.rtx_associated_payload_types[kSendRtxPayloadType] =
-        kVideoSendPayloadType;
+    video_receive_configs_[0].rtp.nack.rtp_history_ms =
+        test::VideoTestConstants::kNackRtpHistoryMs;
+    video_receive_configs_[0].rtp.rtx_ssrc =
+        test::VideoTestConstants::kSendRtxSsrcs[0];
+    video_receive_configs_[0].rtp.rtx_associated_payload_types
+        [test::VideoTestConstants::kSendRtxPayloadType] =
+        test::VideoTestConstants::kVideoSendPayloadType;
 
     // The matching FlexFEC receive config is not created by
     // CreateMatchingReceiveConfigs since this is not a test::BaseTest.
@@ -496,19 +542,19 @@ TEST_F(RtpRtcpEndToEndTest, DISABLED_TestFlexfecRtpStatePreservation) {
         receive_transport_.get());
     flexfec_receive_config.payload_type =
         GetVideoSendConfig()->rtp.flexfec.payload_type;
-    flexfec_receive_config.rtp.remote_ssrc =
-        GetVideoSendConfig()->rtp.flexfec.ssrc;
+    flexfec_receive_config.remote_ssrc = GetVideoSendConfig()->rtp.flexfec.ssrc;
     flexfec_receive_config.protected_media_ssrcs =
         GetVideoSendConfig()->rtp.flexfec.protected_media_ssrcs;
-    flexfec_receive_config.rtp.local_ssrc = kReceiverLocalVideoSsrc;
     flexfec_receive_configs_.push_back(flexfec_receive_config);
 
     CreateFlexfecStreams();
     CreateVideoStreams();
 
     // RTCP might be disabled if the network is "down".
-    sender_call_->SignalChannelNetworkState(MediaType::VIDEO, kNetworkUp);
-    receiver_call_->SignalChannelNetworkState(MediaType::VIDEO, kNetworkUp);
+    network_thread()->BlockingCall([this]() {
+      sender_call_->SignalChannelNetworkState(MediaType::VIDEO, kNetworkUp);
+      receiver_call_->SignalChannelNetworkState(MediaType::VIDEO, kNetworkUp);
+    });
 
     CreateFrameGeneratorCapturer(kFrameRate, kFrameMaxWidth, kFrameMaxHeight);
 

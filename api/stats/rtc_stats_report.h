@@ -24,9 +24,6 @@
 #include "api/scoped_refptr.h"
 #include "api/stats/rtc_stats.h"
 #include "api/units/timestamp.h"
-// TODO(tommi): Remove this include after fixing iwyu issue in chromium.
-// See: third_party/blink/renderer/platform/peerconnection/rtc_stats.cc
-#include "rtc_base/ref_counted_object.h"
 #include "rtc_base/system/rtc_export.h"
 
 namespace webrtc {
@@ -34,7 +31,7 @@ namespace webrtc {
 // A collection of stats.
 // This is accessible as a map from `RTCStats::id` to `RTCStats`.
 class RTC_EXPORT RTCStatsReport final
-    : public rtc::RefCountedNonVirtual<RTCStatsReport> {
+    : public RefCountedNonVirtual<RTCStatsReport> {
  public:
   typedef std::map<std::string, std::unique_ptr<const RTCStats>> StatsMap;
 
@@ -52,32 +49,21 @@ class RTC_EXPORT RTCStatsReport final
 
    private:
     friend class RTCStatsReport;
-    ConstIterator(const rtc::scoped_refptr<const RTCStatsReport>& report,
+    ConstIterator(const scoped_refptr<const RTCStatsReport>& report,
                   StatsMap::const_iterator it);
 
     // Reference report to make sure it is kept alive.
-    rtc::scoped_refptr<const RTCStatsReport> report_;
+    scoped_refptr<const RTCStatsReport> report_;
     StatsMap::const_iterator it_;
   };
 
-  // TODO(bugs.webrtc.org/13756): deprecate this in favor of Timestamp.
-  // TODO(hbos): Remove "= 0" once downstream has been updated to call with a
-  // parameter.
-  ABSL_DEPRECATED("Call Create with Timestamp instead")
-  static rtc::scoped_refptr<RTCStatsReport> Create(int64_t timestamp_us = 0);
-  static rtc::scoped_refptr<RTCStatsReport> Create(Timestamp timestamp);
+  static scoped_refptr<RTCStatsReport> Create(Timestamp timestamp);
 
-  // TODO(bugs.webrtc.org/13756): deprecate this in favor of Timestamp.
-  ABSL_DEPRECATED("Use constructor with Timestamp instead")
-  explicit RTCStatsReport(int64_t timestamp_us);
   explicit RTCStatsReport(Timestamp timestamp);
 
   RTCStatsReport(const RTCStatsReport& other) = delete;
-  rtc::scoped_refptr<RTCStatsReport> Copy() const;
+  scoped_refptr<RTCStatsReport> Copy() const;
 
-  // TODO(bugs.webrtc.org/13756): deprecate this in favor of Timestamp.
-  ABSL_DEPRECATED("Call timestamp() instead")
-  int64_t timestamp_us() const { return timestamp_.us_or(-1); }
   Timestamp timestamp() const { return timestamp_; }
   void AddStats(std::unique_ptr<const RTCStats> stats);
   // On success, returns a non-owning pointer to `stats`. If the stats ID is not
@@ -112,7 +98,7 @@ class RTC_EXPORT RTCStatsReport final
   // if there is no object with `id`.
   std::unique_ptr<const RTCStats> Take(const std::string& id);
   // Takes ownership of all the stats in `other`, leaving it empty.
-  void TakeMembersFrom(rtc::scoped_refptr<RTCStatsReport> other);
+  void TakeMembersFrom(scoped_refptr<RTCStatsReport> other);
 
   // Stats iterators. Stats are ordered lexicographically on `RTCStats::id`.
   ConstIterator begin() const;
@@ -135,7 +121,7 @@ class RTC_EXPORT RTCStatsReport final
   std::string ToJson() const;
 
  protected:
-  friend class rtc::RefCountedNonVirtual<RTCStatsReport>;
+  friend class RefCountedNonVirtual<RTCStatsReport>;
   ~RTCStatsReport() = default;
 
  private:

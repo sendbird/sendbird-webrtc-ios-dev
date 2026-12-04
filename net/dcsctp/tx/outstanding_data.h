@@ -10,23 +10,35 @@
 #ifndef NET_DCSCTP_TX_OUTSTANDING_DATA_H_
 #define NET_DCSCTP_TX_OUTSTANDING_DATA_H_
 
-#include <map>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <optional>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
-#include "absl/types/optional.h"
+#include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
+#include "net/dcsctp/common/internal_types.h"
 #include "net/dcsctp/common/sequence_numbers.h"
 #include "net/dcsctp/packet/chunk/forward_tsn_chunk.h"
 #include "net/dcsctp/packet/chunk/iforward_tsn_chunk.h"
 #include "net/dcsctp/packet/chunk/sack_chunk.h"
 #include "net/dcsctp/packet/data.h"
+#include "net/dcsctp/public/dcsctp_handover_state.h"
 #include "net/dcsctp/public/types.h"
+#include "rtc_base/containers/flat_set.h"
 
 namespace dcsctp {
 
 // This class keeps track of outstanding data chunks (sent, not yet acked) and
 // handles acking, nacking, rescheduling and abandoning.
+//
+// Items are added to this queue as they are sent and will be removed when the
+// peer acks them using the cumulative TSN ack.
 class OutstandingData {
  public:
   // State for DATA chunks (message fragments) in the queue - used in tests.
@@ -72,38 +84,45 @@ class OutstandingData {
 
   OutstandingData(
       size_t data_chunk_header_size,
-      UnwrappedTSN next_tsn,
       UnwrappedTSN last_cumulative_tsn_ack,
-      std::function<bool(IsUnordered, StreamID, MID)> discard_from_send_queue)
+      std::function<bool(StreamID, OutgoingMessageId)> discard_from_send_queue)
       : data_chunk_header_size_(data_chunk_header_size),
-        next_tsn_(next_tsn),
         last_cumulative_tsn_ack_(last_cumulative_tsn_ack),
         discard_from_send_queue_(std::move(discard_from_send_queue)) {}
 
-  AckInfo HandleSack(
-      UnwrappedTSN cumulative_tsn_ack,
-      rtc::ArrayView<const SackChunk::GapAckBlock> gap_ack_blocks,
-      bool is_in_fast_recovery);
+  AckInfo HandleSack(webrtc::Timestamp now,
+                     UnwrappedTSN cumulative_tsn_ack,
+                     std::span<const SackChunk::GapAckBlock> gap_ack_blocks,
+                     bool is_in_fast_recovery);
 
   // Returns as many of the chunks that are eligible for fast retransmissions
-  // and that would fit in a single packet of `max_size`. The eligible chunks
-  // that didn't fit will be marked for (normal) retransmission and will not be
-  // returned if this method is called again.
+  // and that would fit in a single packet of `max_size`. Any chunks encountered
+  // that have expired at `now` are abandoned instead of being returned. The
+  // eligible chunks that didn't fit will be marked for (normal) retransmission
+  // and will not be returned if this method is called again.
   std::vector<std::pair<TSN, Data>> GetChunksToBeFastRetransmitted(
+      webrtc::Timestamp now,
       size_t max_size);
 
-  // Given `max_size` of space left in a packet, which chunks can be added to
-  // it?
-  std::vector<std::pair<TSN, Data>> GetChunksToBeRetransmitted(size_t max_size);
+  // Given `max_size` of space left in a packet, returns the chunks that can be
+  // added to it. Any chunks encountered that have expired at `now` are
+  // abandoned (along with all other fragments of the same message).
+  std::vector<std::pair<TSN, Data>> GetChunksToBeRetransmitted(
+      webrtc::Timestamp now,
+      size_t max_size);
 
-  size_t outstanding_bytes() const { return outstanding_bytes_; }
+  // How many inflight bytes there are, as sent on the wire as packets.
+  size_t unacked_packet_bytes() const { return unacked_packet_bytes_; }
 
-  // Returns the number of DATA chunks that are in-flight.
-  size_t outstanding_items() const { return outstanding_items_; }
+  // How many inflight bytes there are, counting only the payload.
+  size_t unacked_payload_bytes() const { return unacked_payload_bytes_; }
+
+  // Returns the number of DATA chunks that are in-flight (not acked or nacked).
+  size_t unacked_items() const { return unacked_items_; }
 
   // Given the current time `now_ms`, expire and abandon outstanding (sent at
   // least once) chunks that have a limited lifetime.
-  void ExpireOutstandingChunks(TimeMs now);
+  void ExpireOutstandingChunks(webrtc::Timestamp now);
 
   bool empty() const { return outstanding_data_.empty(); }
 
@@ -119,22 +138,25 @@ class OutstandingData {
     return last_cumulative_tsn_ack_;
   }
 
-  UnwrappedTSN next_tsn() const { return next_tsn_; }
+  UnwrappedTSN next_tsn() const {
+    return highest_outstanding_tsn().next_value();
+  }
 
   UnwrappedTSN highest_outstanding_tsn() const;
 
   // Schedules `data` to be sent, with the provided partial reliability
   // parameters. Returns the TSN if the item was actually added and scheduled to
-  // be sent, and absl::nullopt if it shouldn't be sent.
-  absl::optional<UnwrappedTSN> Insert(
+  // be sent, and std::nullopt if it shouldn't be sent.
+  std::optional<UnwrappedTSN> Insert(
+      OutgoingMessageId message_id,
       const Data& data,
-      TimeMs time_sent,
+      webrtc::Timestamp time_sent,
       MaxRetransmits max_retransmissions = MaxRetransmits::NoLimit(),
-      TimeMs expires_at = TimeMs::InfiniteFuture(),
+      webrtc::Timestamp expires_at = webrtc::Timestamp::PlusInfinity(),
       LifecycleId lifecycle_id = LifecycleId::NotSet());
 
   // Nacks all outstanding data.
-  void NackAll();
+  void NackAll(webrtc::Timestamp now);
 
   // Creates a FORWARD-TSN chunk.
   ForwardTsnChunk CreateForwardTsn() const;
@@ -144,8 +166,8 @@ class OutstandingData {
 
   // Given the current time and a TSN, it returns the measured RTT between when
   // the chunk was sent and now. It takes into acccount Karn's algorithm, so if
-  // the chunk has ever been retransmitted, it will return absl::nullopt.
-  absl::optional<DurationMs> MeasureRTT(TimeMs now, UnwrappedTSN tsn) const;
+  // the chunk has ever been retransmitted, it will return `PlusInfinity()`.
+  webrtc::TimeDelta MeasureRTT(webrtc::Timestamp now, UnwrappedTSN tsn) const;
 
   // Returns the internal state of all queued chunks. This is only used in
   // unit-tests.
@@ -156,8 +178,17 @@ class OutstandingData {
   bool ShouldSendForwardTsn() const;
 
   // Sets the next TSN to be used. This is used in handover.
-  void ResetSequenceNumbers(UnwrappedTSN next_tsn,
-                            UnwrappedTSN last_cumulative_tsn);
+  void ResetSequenceNumbers(UnwrappedTSN last_cumulative_tsn);
+
+  // Called when an outgoing stream reset is sent, marking the last assigned TSN
+  // as a breakpoint that a FORWARD-TSN shouldn't cross.
+  void BeginResetStreams();
+
+  void AddHandoverState(webrtc::Timestamp now,
+                        DcSctpSocketHandoverState& state) const;
+  void RestoreFromState(webrtc::Timestamp now,
+                        UnwrappedTSN last_cumulative_tsn_ack,
+                        const DcSctpSocketHandoverState& state);
 
  private:
   // A fragmented message's DATA chunk while in the retransmission queue, and
@@ -170,21 +201,33 @@ class OutstandingData {
       kAbandon,
     };
 
-    Item(Data data,
-         TimeMs time_sent,
+    Item(UnwrappedTSN tsn,
+         OutgoingMessageId message_id,
+         Data data,
+         webrtc::Timestamp time_sent,
          MaxRetransmits max_retransmissions,
-         TimeMs expires_at,
-         LifecycleId lifecycle_id)
-        : time_sent_(time_sent),
+         webrtc::Timestamp expires_at,
+         LifecycleId lifecycle_id,
+         uint16_t num_retransmissions = 0)
+        : message_id_(message_id),
+          time_sent_(time_sent),
           max_retransmissions_(max_retransmissions),
+          num_retransmissions_(num_retransmissions),
           expires_at_(expires_at),
           lifecycle_id_(lifecycle_id),
+          retransmission_boundary_tsn_(tsn.next_value()),
           data_(std::move(data)) {}
 
     Item(const Item&) = delete;
     Item& operator=(const Item&) = delete;
 
-    TimeMs time_sent() const { return time_sent_; }
+    OutgoingMessageId message_id() const { return message_id_; }
+
+    webrtc::Timestamp time_sent() const { return time_sent_; }
+    webrtc::Timestamp expires_at() const { return expires_at_; }
+
+    MaxRetransmits max_retransmissions() const { return max_retransmissions_; }
+    uint16_t num_retransmissions() const { return num_retransmissions_; }
 
     const Data& data() const { return data_; }
 
@@ -193,18 +236,48 @@ class OutstandingData {
 
     // Nacks an item. If it has been nacked enough times, or if `retransmit_now`
     // is set, it might be marked for retransmission. If the item has reached
-    // its max retransmission value, it will instead be abandoned. The action
-    // performed is indicated as return value.
-    NackAction Nack(bool retransmit_now);
+    // its max retransmission value or has expired, it will instead be
+    // abandoned. The action performed is indicated as return value.
+    NackAction Nack(webrtc::Timestamp now, bool retransmit_now);
 
     // Prepares the item to be retransmitted. Sets it as outstanding and
-    // clears all nack counters.
-    void MarkAsRetransmitted();
+    // clears all nack counters. `next_tsn` is the TSN that will be assigned to
+    // the next chunk sent after this retransmission.
+    void MarkAsRetransmitted(UnwrappedTSN next_tsn);
 
-    // Marks this item as abandoned.
+    void MarkAsToBeRetransmitted() {
+      lifecycle_ = Lifecycle::kToBeRetransmitted;
+      ack_state_ = AckState::kNacked;
+    }
+
+    void MarkAsNacked() { ack_state_ = AckState::kNacked; }
+
+    // Indicates if a SACK, whose highest newly acknowledged TSN is
+    // `highest_tsn_newly_acked`, is a valid miss indication for this chunk.
+    //
+    // A SACK can only be used as evidence that a retransmitted chunk was lost
+    // if the SACK was generated by the peer after the retransmission could
+    // have been received, which is when it newly acknowledges a chunk that was
+    // sent after the retransmission.
+    //
+    // This is only applied to retransmitted chunks, as the HTNA algorithm
+    // already guarantees it for the original transmission - except when in
+    // fast recovery and the cumulative TSN ack advances, where all missing
+    // chunks are to be counted (RFC 4960 section 7.2.4).
+    bool IsMissIndication(UnwrappedTSN highest_tsn_newly_acked) const {
+      return !has_been_retransmitted() ||
+             highest_tsn_newly_acked >= retransmission_boundary_tsn_;
+    }
+
     void Abandon();
 
-    bool is_outstanding() const { return ack_state_ == AckState::kUnacked; }
+    bool is_outstanding() const {
+      return ack_state_ != AckState::kAcked && lifecycle_ == Lifecycle::kActive;
+    }
+    bool is_unacked() const {
+      return ack_state_ == AckState::kUnacked &&
+             lifecycle_ == Lifecycle::kActive;
+    }
     bool is_acked() const { return ack_state_ == AckState::kAcked; }
     bool is_nacked() const { return ack_state_ == AckState::kNacked; }
     bool is_abandoned() const { return lifecycle_ == Lifecycle::kAbandoned; }
@@ -218,7 +291,7 @@ class OutstandingData {
 
     // Given the current time, and the current state of this DATA chunk, it will
     // indicate if it has expired (SCTP Partial Reliability Extension).
-    bool has_expired(TimeMs now) const;
+    bool has_expired(webrtc::Timestamp now) const;
 
     LifecycleId lifecycle_id() const { return lifecycle_id_; }
 
@@ -244,8 +317,10 @@ class OutstandingData {
     // NOTE: This data structure has been optimized for size, by ordering fields
     // to avoid unnecessary padding.
 
+    const OutgoingMessageId message_id_;
+
     // When the packet was sent, and placed in this queue.
-    const TimeMs time_sent_;
+    const webrtc::Timestamp time_sent_;
     // If the message was sent with a maximum number of retransmissions, this is
     // set to that number. The value zero (0) means that it will never be
     // retransmitted.
@@ -265,10 +340,16 @@ class OutstandingData {
 
     // At this exact millisecond, the item is considered expired. If the message
     // is not to be expired, this is set to the infinite future.
-    const TimeMs expires_at_;
+    const webrtc::Timestamp expires_at_;
 
     // An optional lifecycle id, which may only be set for the last fragment.
     const LifecycleId lifecycle_id_;
+
+    // The value of `next_tsn()` at the time of the most recent transmission of
+    // this chunk, i.e. chunks with a TSN at or above this value were sent after
+    // it. Initially the chunk's own TSN + 1; updated on every retransmission.
+    // See `IsMissIndication`.
+    UnwrappedTSN retransmission_boundary_tsn_;
 
     // The actual data to send/retransmit.
     const Data data_;
@@ -276,6 +357,9 @@ class OutstandingData {
 
   // Returns how large a chunk will be, serialized, carrying the data
   size_t GetSerializedChunkSize(const Data& data) const;
+
+  Item& GetItem(UnwrappedTSN tsn);
+  const Item& GetItem(UnwrappedTSN tsn) const;
 
   // Given a `cumulative_tsn_ack` from an incoming SACK, will remove those items
   // in the retransmission queue up until this value and will update `ack_info`
@@ -285,7 +369,7 @@ class OutstandingData {
   // Will mark the chunks covered by the `gap_ack_blocks` from an incoming SACK
   // as "acked" and update `ack_info` by adding new TSNs to `added_tsns`.
   void AckGapBlocks(UnwrappedTSN cumulative_tsn_ack,
-                    rtc::ArrayView<const SackChunk::GapAckBlock> gap_ack_blocks,
+                    std::span<const SackChunk::GapAckBlock> gap_ack_blocks,
                     AckInfo& ack_info);
 
   // Mark chunks reported as "missing", as "nacked" or "to be retransmitted"
@@ -293,14 +377,16 @@ class OutstandingData {
   // `ack_info.highest_tsn_acked` (highest TSN newly acknowledged) are
   // nacked/retransmitted. The method will set `ack_info.has_packet_loss`.
   void NackBetweenAckBlocks(
+      webrtc::Timestamp now,
       UnwrappedTSN cumulative_tsn_ack,
-      rtc::ArrayView<const SackChunk::GapAckBlock> gap_ack_blocks,
+      std::span<const SackChunk::GapAckBlock> gap_ack_blocks,
       bool is_in_fast_recovery,
+      bool cumulative_tsn_acked_advanced,
       OutstandingData::AckInfo& ack_info);
 
   // Process the acknowledgement of the chunk referenced by `iter` and updates
   // state in `ack_info` and the object's state.
-  void AckChunk(AckInfo& ack_info, std::map<UnwrappedTSN, Item>::iterator iter);
+  void AckChunk(AckInfo& ack_info, UnwrappedTSN tsn, Item& item);
 
   // Helper method to process an incoming nack of an item and perform the
   // correct operations given the action indicated when nacking an item (e.g.
@@ -308,10 +394,15 @@ class OutstandingData {
   // performed, meaning that packet loss was detected and acted upon. If
   // `do_fast_retransmit` is set and if the item has been nacked sufficiently
   // many times so that it should be retransmitted, this will schedule it to be
-  // "fast retransmitted". This is only done just before going into fast
-  // recovery.
-  bool NackItem(UnwrappedTSN tsn,
-                Item& item,
+  // "fast retransmitted", i.e. retransmitted without regard to cwnd. This is
+  // done for losses detected by SACKs, but not for those detected by T3-rtx
+  // expiry.
+  //
+  // Note that since nacking an item may result in it becoming abandoned, which
+  // in turn could alter `outstanding_data_`, any iterators are invalidated
+  // after having called this method.
+  bool NackItem(webrtc::Timestamp now,
+                UnwrappedTSN tsn,
                 bool retransmit_now,
                 bool do_fast_retransmit);
 
@@ -320,7 +411,11 @@ class OutstandingData {
   // that are still in the SendQueue and outstanding chunks.
   void AbandonAllFor(const OutstandingData::Item& item);
 
+  // Extracts chunks from `chunks` that can fit within `max_size` bytes. Any
+  // chunk encountered that has expired at `now` is abandoned along with all
+  // other fragments of its message.
   std::vector<std::pair<TSN, Data>> ExtractChunksThatCanFit(
+      webrtc::Timestamp now,
       std::set<UnwrappedTSN>& chunks,
       size_t max_size);
 
@@ -328,23 +423,30 @@ class OutstandingData {
 
   // The size of the data chunk (DATA/I-DATA) header that is used.
   const size_t data_chunk_header_size_;
-  // Next TSN to used.
-  UnwrappedTSN next_tsn_;
   // The last cumulative TSN ack number.
   UnwrappedTSN last_cumulative_tsn_ack_;
   // Callback when to discard items from the send queue.
-  std::function<bool(IsUnordered, StreamID, MID)> discard_from_send_queue_;
+  std::function<bool(StreamID, OutgoingMessageId)> discard_from_send_queue_;
 
-  std::map<UnwrappedTSN, Item> outstanding_data_;
-  // The number of bytes that are in-flight (sent but not yet acked or nacked).
-  size_t outstanding_bytes_ = 0;
+  // Outstanding items. If non-empty, the first element has
+  // `TSN=last_cumulative_tsn_ack_ + 1` and the following items are in strict
+  // increasing TSN order. The last item has `TSN=highest_outstanding_tsn()`.
+  std::deque<Item> outstanding_data_;
+  // The number of bytes that are in-flight, counting only the payload.
+  size_t unacked_payload_bytes_ = 0;
+  // The number of bytes that are in-flight, as sent on the wire (as packets).
+  size_t unacked_packet_bytes_ = 0;
   // The number of DATA chunks that are in-flight (sent but not yet acked or
   // nacked).
-  size_t outstanding_items_ = 0;
+  size_t unacked_items_ = 0;
   // Data chunks that are eligible for fast retransmission.
   std::set<UnwrappedTSN> to_be_fast_retransmitted_;
   // Data chunks that are to be retransmitted.
   std::set<UnwrappedTSN> to_be_retransmitted_;
+  // Wben a stream reset has begun, the "next TSN to assign" is added to this
+  // set, and removed when the cum-ack TSN reaches it. This is used to limit a
+  // FORWARD-TSN to reset streams past a "stream reset last assigned TSN".
+  webrtc::flat_set<UnwrappedTSN> stream_reset_breakpoint_tsns_;
 };
 }  // namespace dcsctp
 #endif  // NET_DCSCTP_TX_OUTSTANDING_DATA_H_

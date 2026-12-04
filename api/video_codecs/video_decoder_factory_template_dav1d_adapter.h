@@ -14,18 +14,21 @@
 #include <memory>
 #include <vector>
 
+#include "api/environment/environment.h"
 #include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_decoder.h"
 #include "modules/video_coding/codecs/av1/dav1d_decoder.h"
 
 namespace webrtc {
 struct Dav1dDecoderTemplateAdapter {
   static std::vector<SdpVideoFormat> SupportedFormats() {
-    return {SdpVideoFormat("AV1")};
+    return {SdpVideoFormat::AV1Profile0(), SdpVideoFormat::AV1Profile1()};
   }
 
   static std::unique_ptr<VideoDecoder> CreateDecoder(
-      const SdpVideoFormat& format) {
-    return CreateDav1dDecoder();
+      const Environment& env,
+      const SdpVideoFormat& /* format */) {
+    return CreateDav1dDecoder(env);
   }
 };
 

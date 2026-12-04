@@ -27,20 +27,6 @@ if (!build_with_chromium) {
   }
 
   if (rtc_include_tests) {
-    group("e2e_unittests") {
-      testonly = true
-
-      deps = [
-        ":peer_connection_e2e_smoke_test",
-        ":peer_connection_quality_test_metric_names_test",
-        ":peer_connection_quality_test_test",
-        ":stats_based_network_quality_metrics_reporter_test",
-        ":stats_poller_test",
-      ]
-    }
-  }
-
-  if (rtc_include_tests) {
     rtc_library("echo_emulation") {
       testonly = true
       sources = [
@@ -48,8 +34,13 @@ if (!build_with_chromium) {
         "echo/echo_emulation.h",
       ]
       deps = [
+        "../../../api:sequence_checker",
         "../../../api/test/pclf:media_configuration",
-        "../../../modules/audio_device:audio_device_impl",
+        "../../../modules/audio_device:test_audio_device_module",
+        "../../../rtc_base:buffer",
+        "../../../rtc_base:checks",
+        "../../../rtc_base:logging",
+        "../../../rtc_base:macromagic",
         "../../../rtc_base:swap_queue",
       ]
     }
@@ -62,26 +53,37 @@ if (!build_with_chromium) {
       ]
       deps = [
         ":stats_provider",
+        "../../../api:data_channel_interface",
         "../../../api:frame_generator_api",
         "../../../api:function_view",
-        "../../../api:libjingle_peerconnection_api",
+        "../../../api:jsep",
+        "../../../api:make_ref_counted",
+        "../../../api:media_stream_interface",
+        "../../../api:peer_connection_interface",
+        "../../../api:rtc_error",
+        "../../../api:rtc_stats_api",
+        "../../../api:rtp_parameters",
+        "../../../api:rtp_sender_interface",
+        "../../../api:rtp_transceiver_interface",
         "../../../api:scoped_refptr",
         "../../../api:sequence_checker",
+        "../../../api:set_local_description_observer_interface",
+        "../../../api:set_remote_description_observer_interface",
+        "../../../api/audio:audio_processing",
         "../../../api/task_queue:pending_task_safety_flag",
         "../../../api/test/pclf:media_configuration",
         "../../../api/test/pclf:media_quality_test_params",
         "../../../api/test/pclf:peer_configurer",
-        "../../../modules/audio_processing:api",
+        "../../../pc:pc_test_utils",
         "../../../pc:peerconnection_wrapper",
+        "../../../rtc_base:checks",
         "../../../rtc_base:logging",
+        "../../../rtc_base:macromagic",
         "../../../rtc_base:refcount",
+        "../../../rtc_base:threading",
         "../../../rtc_base/synchronization:mutex",
-      ]
-      absl_deps = [
         "//third_party/abseil-cpp/absl/memory",
-        "//third_party/abseil-cpp/absl/strings",
-        "//third_party/abseil-cpp/absl/types:optional",
-        "//third_party/abseil-cpp/absl/types:variant",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
     }
 
@@ -95,29 +97,43 @@ if (!build_with_chromium) {
         ":echo_emulation",
         ":test_peer",
         "../..:copy_to_file_audio_capturer",
-        "../../../api:create_time_controller",
+        "../..:create_test_environment",
+        "../../../api:create_modular_peer_connection_factory",
+        "../../../api:enable_media_with_defaults",
+        "../../../api:peer_connection_interface",
+        "../../../api:scoped_refptr",
         "../../../api:time_controller",
+        "../../../api/audio:audio_device",
+        "../../../api/environment",
         "../../../api/rtc_event_log:rtc_event_log_factory",
-        "../../../api/task_queue:default_task_queue_factory",
         "../../../api/test/pclf:media_configuration",
         "../../../api/test/pclf:media_quality_test_params",
         "../../../api/test/pclf:peer_configurer",
-        "../../../api/transport:field_trial_based_config",
         "../../../api/video_codecs:builtin_video_decoder_factory",
         "../../../api/video_codecs:builtin_video_encoder_factory",
-        "../../../media:rtc_audio_video",
-        "../../../media:rtc_media_engine_defaults",
-        "../../../modules/audio_device:audio_device_impl",
-        "../../../modules/audio_processing/aec_dump",
-        "../../../p2p:rtc_p2p",
-        "../../../rtc_base:rtc_task_queue",
+        "../../../api/video_codecs:video_codecs_api",
+        "../../../modules/audio_device:test_audio_device_module",
+        "../../../pc:pc_test_utils",
+        "../../../rtc_base:checks",
         "../../../rtc_base:threading",
+        "../../../rtc_base/system:file_wrapper",
         "analyzer/video:quality_analyzing_video_encoder",
         "analyzer/video:video_quality_analyzer_injection_helper",
-      ]
-      absl_deps = [
         "//third_party/abseil-cpp/absl/memory",
-        "//third_party/abseil-cpp/absl/strings",
+        "//third_party/abseil-cpp/absl/strings:string_view",
+      ]
+    }
+
+    rtc_library("test_video_capturer_video_track_source") {
+      testonly = true
+      sources = [ "media/test_video_capturer_video_track_source.h" ]
+      deps = [
+        "../..:test_video_capturer",
+        "../../../api:media_stream_interface",
+        "../../../api:sequence_checker",
+        "../../../api/test/video:test_video_track_source",
+        "../../../api/video:video_frame",
+        "../../../rtc_base:macromagic",
       ]
     }
 
@@ -126,24 +142,36 @@ if (!build_with_chromium) {
       sources = [
         "media/media_helper.cc",
         "media/media_helper.h",
-        "media/test_video_capturer_video_track_source.h",
       ]
       deps = [
         ":test_peer",
+        ":test_video_capturer_video_track_source",
         "../..:fileutils",
+        "../..:frame_generator_capturer",
         "../..:platform_video_capturer",
-        "../..:video_test_common",
+        "../..:test_video_capturer",
         "../../../api:create_frame_generator",
         "../../../api:frame_generator_api",
+        "../../../api:make_ref_counted",
         "../../../api:media_stream_interface",
+        "../../../api:rtc_error",
+        "../../../api:rtp_parameters",
+        "../../../api:rtp_sender_interface",
+        "../../../api:scoped_refptr",
+        "../../../api:sequence_checker",
+        "../../../api/task_queue",
         "../../../api/test/pclf:media_configuration",
+        "../../../api/test/pclf:media_quality_test_params",
         "../../../api/test/pclf:peer_configurer",
+        "../../../api/test/video:test_video_track_source",
         "../../../api/video:video_frame",
         "../../../pc:session_description",
         "../../../pc:video_track_source",
+        "../../../rtc_base:checks",
+        "../../../rtc_base:logging",
+        "../../../system_wrappers",
         "analyzer/video:video_quality_analyzer_injection_helper",
       ]
-      absl_deps = [ "//third_party/abseil-cpp/absl/types:variant" ]
     }
 
     rtc_library("peer_params_preprocessor") {
@@ -155,15 +183,19 @@ if (!build_with_chromium) {
       ]
       deps = [
         "../..:fileutils",
-        "../../../api:peer_network_dependencies",
+        "../../../api:rtp_parameters",
         "../../../api/test/pclf:media_configuration",
         "../../../api/test/pclf:media_quality_test_params",
         "../../../api/test/pclf:peer_configurer",
+        "../../../api/video_codecs:scalability_mode",
+        "../../../media:media_constants",
         "../../../modules/video_coding/svc:scalability_mode_util",
         "../../../modules/video_coding/svc:scalability_structures",
+        "../../../modules/video_coding/svc:scalable_video_controller",
+        "../../../rtc_base:checks",
         "../../../rtc_base:macromagic",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
-      absl_deps = [ "//third_party/abseil-cpp/absl/strings" ]
     }
 
     rtc_library("test_activities_executor") {
@@ -179,14 +211,12 @@ if (!build_with_chromium) {
         "../../../rtc_base:checks",
         "../../../rtc_base:criticalsection",
         "../../../rtc_base:logging",
+        "../../../rtc_base:macromagic",
         "../../../rtc_base:task_queue_for_test",
         "../../../rtc_base/synchronization:mutex",
         "../../../rtc_base/task_utils:repeating_task",
         "../../../system_wrappers",
-      ]
-      absl_deps = [
         "//third_party/abseil-cpp/absl/memory",
-        "//third_party/abseil-cpp/absl/types:optional",
       ]
     }
 
@@ -206,18 +236,25 @@ if (!build_with_chromium) {
         ":peer_params_preprocessor",
         ":sdp_changer",
         ":stats_poller",
+        ":stats_provider",
         ":test_activities_executor",
         ":test_peer",
         ":test_peer_factory",
-        "../..:field_trial",
-        "../..:fileutils",
-        "../..:perf_test",
+        ":test_video_capturer_video_track_source",
+        "../..:test_flags",
+        "../..:test_support",
         "../../../api:audio_quality_analyzer_api",
-        "../../../api:libjingle_peerconnection_api",
+        "../../../api:jsep",
         "../../../api:media_stream_interface",
+        "../../../api:peer_connection_interface",
         "../../../api:peer_connection_quality_test_fixture_api",
+        "../../../api:rtc_error",
         "../../../api:rtc_event_log_output_file",
+        "../../../api:rtp_parameters",
+        "../../../api:rtp_transceiver_direction",
+        "../../../api:rtp_transceiver_interface",
         "../../../api:scoped_refptr",
+        "../../../api:stats_observer_interface",
         "../../../api:time_controller",
         "../../../api:video_quality_analyzer_api",
         "../../../api/rtc_event_log",
@@ -229,139 +266,130 @@ if (!build_with_chromium) {
         "../../../api/test/pclf:peer_configurer",
         "../../../api/units:time_delta",
         "../../../api/units:timestamp",
+        "../../../api/video:video_frame",
+        "../../../media:media_constants",
         "../../../pc:pc_test_utils",
-        "../../../pc:sdp_utils",
-        "../../../rtc_base:gunit_helpers",
+        "../../../rtc_base:checks",
+        "../../../rtc_base:cpu_info",
+        "../../../rtc_base:logging",
         "../../../rtc_base:macromagic",
-        "../../../rtc_base:safe_conversions",
-        "../../../rtc_base:stringutils",
         "../../../rtc_base:task_queue_for_test",
         "../../../rtc_base:threading",
         "../../../rtc_base/synchronization:mutex",
-        "../../../system_wrappers",
-        "../../../system_wrappers:field_trial",
+        "../../../rtc_base/task_utils:repeating_task",
         "analyzer/video:default_video_quality_analyzer",
         "analyzer/video:single_process_encoded_image_data_injector",
-        "analyzer/video:video_frame_tracking_id_injector",
         "analyzer/video:video_quality_analyzer_injection_helper",
         "analyzer/video:video_quality_metrics_reporter",
+        "//third_party/abseil-cpp/absl/flags:flag",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
-      absl_deps = [ "//third_party/abseil-cpp/absl/strings" ]
     }
 
-    peer_connection_e2e_smoke_test_resources = [
-      "../../../resources/pc_quality_smoke_test_alice_source.wav",
-      "../../../resources/pc_quality_smoke_test_bob_source.wav",
-    ]
-    if (is_ios) {
-      bundle_data("peer_connection_e2e_smoke_test_resources_bundle_data") {
-        testonly = true
-        sources = peer_connection_e2e_smoke_test_resources
-        outputs = [ "{{bundle_resources_dir}}/{{source_file_part}}" ]
-      }
-    }
-
-    rtc_library("peer_connection_e2e_smoke_test") {
-      testonly = true
-
+    rtc_cc_test("peer_connection_e2e_smoke_test") {
       sources = [ "peer_connection_e2e_smoke_test.cc" ]
       deps = [
         ":default_audio_quality_analyzer",
         ":network_quality_metrics_reporter",
         ":stats_based_network_quality_metrics_reporter",
-        "../../../api:callfactory_api",
+        "../../..//test/network:simulated_network",
         "../../../api:create_network_emulation_manager",
         "../../../api:create_peer_connection_quality_test_frame_generator",
         "../../../api:create_peerconnection_quality_test_fixture",
-        "../../../api:libjingle_peerconnection_api",
+        "../../../api:function_view",
         "../../../api:media_stream_interface",
         "../../../api:network_emulation_manager_api",
         "../../../api:peer_connection_quality_test_fixture_api",
+        "../../../api:rtp_parameters",
         "../../../api:scoped_refptr",
         "../../../api:simulated_network_api",
         "../../../api/audio_codecs:builtin_audio_decoder_factory",
         "../../../api/audio_codecs:builtin_audio_encoder_factory",
         "../../../api/test/metrics:global_metrics_logger_and_exporter",
+        "../../../api/test/network_emulation",
         "../../../api/test/pclf:media_configuration",
         "../../../api/test/pclf:media_quality_test_params",
         "../../../api/test/pclf:peer_configurer",
+        "../../../api/transport:bitrate_settings",
+        "../../../api/units:time_delta",
         "../../../api/video_codecs:builtin_video_decoder_factory",
         "../../../api/video_codecs:builtin_video_encoder_factory",
-        "../../../call:simulated_network",
+        "../../../media:media_constants",
         "../../../media:rtc_audio_video",
         "../../../modules/audio_device:audio_device_impl",
-        "../../../p2p:rtc_p2p",
         "../../../pc:pc_test_utils",
         "../../../pc:peerconnection_wrapper",
-        "../../../rtc_base:gunit_helpers",
         "../../../rtc_base:logging",
         "../../../rtc_base:rtc_event",
-        "../../../system_wrappers:field_trial",
-        "../../../test:field_trial",
         "../../../test:fileutils",
         "../../../test:test_support",
         "analyzer/video:default_video_quality_analyzer",
         "analyzer/video:default_video_quality_analyzer_shared",
       ]
-      data = peer_connection_e2e_smoke_test_resources
+      data_deps = [ "../../../test:test_support_unittests_resources" ]
       if (is_mac || is_ios) {
         deps += [ "../../../modules/video_coding:objc_codec_factory_helper" ]
       }
       if (is_ios) {
-        deps += [ ":peer_connection_e2e_smoke_test_resources_bundle_data" ]
+        deps += [ "../../../test:test_support_unittests_bundle_data" ]
       }
     }
 
-    rtc_library("peer_connection_quality_test_metric_names_test") {
-      testonly = true
+    rtc_cc_test("peer_connection_quality_test_metric_names_test") {
       sources = [ "peer_connection_quality_test_metric_names_test.cc" ]
       deps = [
         ":metric_metadata_keys",
         ":network_quality_metrics_reporter",
         ":peerconnection_quality_test",
         ":stats_based_network_quality_metrics_reporter",
+        "../..:test_flags",
         "../..:test_support",
         "../../../api:create_network_emulation_manager",
         "../../../api:create_peer_connection_quality_test_frame_generator",
         "../../../api:network_emulation_manager_api",
         "../../../api:peer_connection_quality_test_fixture_api",
+        "../../../api/test/metrics:metric",
+        "../../../api/test/metrics:metrics_exporter",
         "../../../api/test/metrics:metrics_logger",
         "../../../api/test/metrics:stdout_metrics_exporter",
+        "../../../api/test/network_emulation",
         "../../../api/test/pclf:media_configuration",
         "../../../api/test/pclf:media_quality_test_params",
         "../../../api/test/pclf:peer_configurer",
         "../../../api/units:time_delta",
+        "../../../media:media_constants",
+        "//third_party/abseil-cpp/absl/flags:flag",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
     }
 
-    rtc_library("stats_based_network_quality_metrics_reporter_test") {
-      testonly = true
+    rtc_cc_test("stats_based_network_quality_metrics_reporter_test") {
       sources = [ "stats_based_network_quality_metrics_reporter_test.cc" ]
       deps = [
         ":metric_metadata_keys",
         ":peerconnection_quality_test",
         ":stats_based_network_quality_metrics_reporter",
         "../..:test_support",
-        "../../../api:array_view",
         "../../../api:create_network_emulation_manager",
         "../../../api:create_peer_connection_quality_test_frame_generator",
         "../../../api:network_emulation_manager_api",
         "../../../api:peer_connection_quality_test_fixture_api",
+        "../../../api:simulated_network_api",
+        "../../../api/test/metrics:metric",
         "../../../api/test/metrics:metrics_logger",
         "../../../api/test/metrics:stdout_metrics_exporter",
+        "../../../api/test/network_emulation",
         "../../../api/test/pclf:media_configuration",
         "../../../api/test/pclf:media_quality_test_params",
         "../../../api/test/pclf:peer_configurer",
+        "../../../api/units:data_rate",
         "../../../api/units:time_delta",
-      ]
-      absl_deps = [
-        "//third_party/abseil-cpp/absl/strings",
-        "//third_party/abseil-cpp/absl/types:optional",
+        "../../../media:media_constants",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
     }
 
-    rtc_library("peer_connection_quality_test_test") {
-      testonly = true
+    rtc_cc_test("peer_connection_quality_test_test") {
       sources = [ "peer_connection_quality_test_test.cc" ]
       deps = [
         ":peerconnection_quality_test",
@@ -371,12 +399,17 @@ if (!build_with_chromium) {
         "../../../api:create_network_emulation_manager",
         "../../../api:network_emulation_manager_api",
         "../../../api:peer_connection_quality_test_fixture_api",
+        "../../../api:rtc_stats_api",
+        "../../../api:scoped_refptr",
+        "../../../api:track_id_stream_info_map",
         "../../../api/test/metrics:global_metrics_logger_and_exporter",
+        "../../../api/test/network_emulation",
         "../../../api/test/pclf:media_configuration",
         "../../../api/test/pclf:media_quality_test_params",
         "../../../api/test/pclf:peer_configurer",
         "../../../api/units:time_delta",
         "../../../rtc_base:timeutils",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
     }
 
@@ -395,22 +428,29 @@ if (!build_with_chromium) {
       deps = [
         ":stats_provider",
         ":test_peer",
-        "../../../api:libjingle_peerconnection_api",
+        "../../../api:make_ref_counted",
         "../../../api:rtc_stats_api",
+        "../../../api:scoped_refptr",
         "../../../api:stats_observer_interface",
+        "../../../api/task_queue",
+        "../../../api/units:time_delta",
         "../../../rtc_base:logging",
         "../../../rtc_base:macromagic",
         "../../../rtc_base/synchronization:mutex",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
     }
 
-    rtc_library("stats_poller_test") {
-      testonly = true
+    rtc_cc_test("stats_poller_test") {
       sources = [ "stats_poller_test.cc" ]
       deps = [
         ":stats_poller",
+        ":stats_provider",
         "../..:test_support",
         "../../../api:rtc_stats_api",
+        "../../../api:scoped_refptr",
+        "../../../api:stats_observer_interface",
+        "//third_party/abseil-cpp/absl/strings:string_view",
       ]
     }
   }
@@ -423,11 +463,9 @@ if (!build_with_chromium) {
     deps = [
       "../../../api:sequence_checker",
       "../../../api:track_id_stream_info_map",
+      "../../../rtc_base:checks",
       "../../../rtc_base:macromagic",
-    ]
-    absl_deps = [
-      "//third_party/abseil-cpp/absl/strings",
-      "//third_party/abseil-cpp/absl/types:optional",
+      "//third_party/abseil-cpp/absl/strings:string_view",
     ]
   }
 
@@ -441,8 +479,10 @@ if (!build_with_chromium) {
     deps = [
       ":metric_metadata_keys",
       "../..:perf_test",
+      "../..:test_flags",
       "../../../api:audio_quality_analyzer_api",
       "../../../api:rtc_stats_api",
+      "../../../api:scoped_refptr",
       "../../../api:stats_observer_interface",
       "../../../api:track_id_stream_info_map",
       "../../../api/numerics",
@@ -453,10 +493,12 @@ if (!build_with_chromium) {
       "../../../rtc_base:checks",
       "../../../rtc_base:criticalsection",
       "../../../rtc_base:logging",
+      "../../../rtc_base:macromagic",
       "../../../rtc_base:rtc_numerics",
       "../../../rtc_base/synchronization:mutex",
+      "//third_party/abseil-cpp/absl/flags:flag",
+      "//third_party/abseil-cpp/absl/strings:string_view",
     ]
-    absl_deps = [ "//third_party/abseil-cpp/absl/strings" ]
   }
 
   rtc_library("network_quality_metrics_reporter") {
@@ -470,17 +512,20 @@ if (!build_with_chromium) {
       "../../../api:network_emulation_manager_api",
       "../../../api:peer_connection_quality_test_fixture_api",
       "../../../api:rtc_stats_api",
+      "../../../api:scoped_refptr",
       "../../../api:track_id_stream_info_map",
       "../../../api/test/metrics:metric",
       "../../../api/test/metrics:metrics_logger",
+      "../../../api/test/network_emulation",
       "../../../api/units:data_size",
+      "../../../api/units:time_delta",
       "../../../rtc_base:checks",
       "../../../rtc_base:criticalsection",
+      "../../../rtc_base:macromagic",
       "../../../rtc_base:rtc_event",
       "../../../rtc_base/synchronization:mutex",
-      "../../../system_wrappers:field_trial",
+      "//third_party/abseil-cpp/absl/strings:string_view",
     ]
-    absl_deps = [ "//third_party/abseil-cpp/absl/strings" ]
   }
 
   rtc_library("stats_based_network_quality_metrics_reporter") {
@@ -492,28 +537,33 @@ if (!build_with_chromium) {
     deps = [
       ":metric_metadata_keys",
       "../..:perf_test",
-      "../../../api:array_view",
+      "../..:test_flags",
       "../../../api:network_emulation_manager_api",
       "../../../api:peer_connection_quality_test_fixture_api",
       "../../../api:rtc_stats_api",
       "../../../api:scoped_refptr",
       "../../../api:sequence_checker",
+      "../../../api:track_id_stream_info_map",
       "../../../api/numerics",
       "../../../api/test/metrics:metric",
       "../../../api/test/metrics:metrics_logger",
       "../../../api/test/network_emulation",
       "../../../api/units:data_rate",
       "../../../api/units:data_size",
+      "../../../api/units:time_delta",
       "../../../api/units:timestamp",
       "../../../rtc_base:checks",
       "../../../rtc_base:ip_address",
+      "../../../rtc_base:logging",
+      "../../../rtc_base:macromagic",
       "../../../rtc_base:rtc_event",
       "../../../rtc_base:stringutils",
       "../../../rtc_base/synchronization:mutex",
       "../../../rtc_base/system:no_unique_address",
-      "../../../system_wrappers:field_trial",
+      "../../../system_wrappers",
+      "//third_party/abseil-cpp/absl/flags:flag",
+      "//third_party/abseil-cpp/absl/strings:string_view",
     ]
-    absl_deps = [ "//third_party/abseil-cpp/absl/strings" ]
   }
 
   rtc_library("cross_media_metrics_reporter") {
@@ -525,9 +575,11 @@ if (!build_with_chromium) {
     deps = [
       ":metric_metadata_keys",
       "../..:perf_test",
+      "../..:test_flags",
       "../../../api:network_emulation_manager_api",
       "../../../api:peer_connection_quality_test_fixture_api",
       "../../../api:rtc_stats_api",
+      "../../../api:scoped_refptr",
       "../../../api:track_id_stream_info_map",
       "../../../api/numerics",
       "../../../api/test/metrics:metric",
@@ -535,14 +587,13 @@ if (!build_with_chromium) {
       "../../../api/units:timestamp",
       "../../../rtc_base:checks",
       "../../../rtc_base:criticalsection",
+      "../../../rtc_base:macromagic",
       "../../../rtc_base:rtc_event",
       "../../../rtc_base:rtc_numerics",
       "../../../rtc_base/synchronization:mutex",
-      "../../../system_wrappers:field_trial",
-    ]
-    absl_deps = [
-      "//third_party/abseil-cpp/absl/strings",
-      "//third_party/abseil-cpp/absl/types:optional",
+      "../../../system_wrappers",
+      "//third_party/abseil-cpp/absl/flags:flag",
+      "//third_party/abseil-cpp/absl/strings:string_view",
     ]
   }
 
@@ -553,23 +604,25 @@ if (!build_with_chromium) {
       "sdp/sdp_changer.h",
     ]
     deps = [
-      "../../../api:array_view",
-      "../../../api:libjingle_peerconnection_api",
+      "../../../api:jsep",
+      "../../../api:rtp_header_extension_id",
       "../../../api:rtp_parameters",
+      "../../../api:rtp_transceiver_direction",
       "../../../api/test/pclf:media_configuration",
       "../../../media:media_constants",
       "../../../media:rid_description",
-      "../../../media:rtc_media_base",
-      "../../../p2p:rtc_p2p",
+      "../../../media:stream_params",
+      "../../../p2p:p2p_constants",
+      "../../../p2p:transport_description",
+      "../../../p2p:transport_info",
       "../../../pc:sdp_utils",
       "../../../pc:session_description",
       "../../../pc:simulcast_description",
+      "../../../rtc_base:checks",
       "../../../rtc_base:stringutils",
-    ]
-    absl_deps = [
+      "../../../rtc_base:unique_id_generator",
       "//third_party/abseil-cpp/absl/memory",
-      "//third_party/abseil-cpp/absl/strings:strings",
-      "//third_party/abseil-cpp/absl/types:optional",
+      "//third_party/abseil-cpp/absl/strings:string_view",
     ]
   }
 }

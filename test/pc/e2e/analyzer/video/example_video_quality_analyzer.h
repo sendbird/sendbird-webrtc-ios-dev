@@ -11,16 +11,18 @@
 #ifndef TEST_PC_E2E_ANALYZER_VIDEO_EXAMPLE_VIDEO_QUALITY_ANALYZER_H_
 #define TEST_PC_E2E_ANALYZER_VIDEO_EXAMPLE_VIDEO_QUALITY_ANALYZER_H_
 
-#include <atomic>
+#include <cstdint>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 
-#include "api/array_view.h"
+#include "absl/strings/string_view.h"
 #include "api/test/video_quality_analyzer_interface.h"
 #include "api/video/encoded_image.h"
 #include "api/video/video_frame.h"
 #include "rtc_base/synchronization/mutex.h"
+#include "rtc_base/thread_annotations.h"
 
 namespace webrtc {
 
@@ -34,7 +36,7 @@ class ExampleVideoQualityAnalyzer : public VideoQualityAnalyzerInterface {
   ~ExampleVideoQualityAnalyzer() override;
 
   void Start(std::string test_case_name,
-             rtc::ArrayView<const std::string> peer_names,
+             std::span<const std::string> peer_names,
              int max_threads_count) override;
   uint16_t OnFrameCaptured(absl::string_view peer_name,
                            const std::string& stream_label,
@@ -46,8 +48,7 @@ class ExampleVideoQualityAnalyzer : public VideoQualityAnalyzerInterface {
                       const EncodedImage& encoded_image,
                       const EncoderStats& stats,
                       bool discarded) override;
-  void OnFrameDropped(absl::string_view peer_name,
-                      EncodedImageCallback::DropReason reason) override;
+  void OnFrameDropped(absl::string_view peer_name) override;
   void OnFramePreDecode(absl::string_view peer_name,
                         uint16_t frame_id,
                         const EncodedImage& encoded_image) override;
@@ -65,6 +66,7 @@ class ExampleVideoQualityAnalyzer : public VideoQualityAnalyzerInterface {
                       const DecoderStats& stats) override;
   void Stop() override;
   std::string GetStreamLabel(uint16_t frame_id) override;
+  std::string GetSenderPeerName(uint16_t frame_id) const override;
 
   uint64_t frames_captured() const;
   uint64_t frames_pre_encoded() const;
@@ -86,6 +88,8 @@ class ExampleVideoQualityAnalyzer : public VideoQualityAnalyzerInterface {
   // process frame id overlap.
   std::set<uint16_t> frames_in_flight_ RTC_GUARDED_BY(lock_);
   std::map<uint16_t, std::string> frames_to_stream_label_ RTC_GUARDED_BY(lock_);
+  std::map<std::string, std::string> stream_label_to_peer_name_
+      RTC_GUARDED_BY(lock_);
   uint16_t next_frame_id_ RTC_GUARDED_BY(lock_) = 1;
   uint64_t frames_captured_ RTC_GUARDED_BY(lock_) = 0;
   uint64_t frames_pre_encoded_ RTC_GUARDED_BY(lock_) = 0;

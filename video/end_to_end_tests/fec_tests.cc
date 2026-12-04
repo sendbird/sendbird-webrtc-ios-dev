@@ -8,35 +8,53 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <set>
+#include <span>
+#include <vector>
 
-#include "api/task_queue/task_queue_base.h"
+#include "api/environment/environment.h"
+#include "api/rtp_header_extension_id.h"
+#include "api/rtp_parameters.h"
 #include "api/test/simulated_network.h"
 #include "api/test/video/function_video_encoder_factory.h"
-#include "call/fake_network_pipe.h"
-#include "call/simulated_network.h"
+#include "api/transport/bitrate_settings.h"
+#include "api/video/video_codec_type.h"
+#include "api/video/video_frame.h"
+#include "api/video/video_rotation.h"
+#include "api/video/video_sink_interface.h"
+#include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_encoder.h"
+#include "call/video_receive_stream.h"
+#include "call/video_send_stream.h"
 #include "media/engine/internal_decoder_factory.h"
 #include "modules/include/module_common_types_public.h"
+#include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
 #include "modules/rtp_rtcp/source/byte_io.h"
 #include "modules/rtp_rtcp/source/rtp_packet.h"
 #include "modules/video_coding/codecs/vp8/include/vp8.h"
+#include "rtc_base/random.h"
 #include "rtc_base/synchronization/mutex.h"
+#include "rtc_base/thread_annotations.h"
 #include "test/call_test.h"
-#include "test/field_trial.h"
+#include "test/encoder_settings.h"
+#include "test/frame_generator_capturer.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 #include "test/rtcp_packet_parser.h"
+#include "test/rtp_rtcp_observer.h"
+#include "test/video_test_constants.h"
+#include "video/config/video_encoder_config.h"
 
 using ::testing::Contains;
 using ::testing::Not;
 
 namespace webrtc {
 namespace {
-enum : int {  // The first valid value is 1.
-  kTransportSequenceNumberExtensionId = 1,
-  kVideoRotationExtensionId,
-};
-}  // namespace
+constexpr RtpHeaderExtensionId kTransportSequenceNumberExtensionId(1);
+constexpr RtpHeaderExtensionId kVideoRotationExtensionId(2);
 
 class FecEndToEndTest : public test::CallTest {
  public:
@@ -50,45 +68,55 @@ class FecEndToEndTest : public test::CallTest {
 
 TEST_F(FecEndToEndTest, ReceivesUlpfec) {
   class UlpfecRenderObserver : public test::EndToEndTest,
-                               public rtc::VideoSinkInterface<VideoFrame> {
+                               public VideoSinkInterface<VideoFrame> {
    public:
     UlpfecRenderObserver()
-        : EndToEndTest(kDefaultTimeout),
-          encoder_factory_([]() { return VP8Encoder::Create(); }),
+        : EndToEndTest(test::VideoTestConstants::kDefaultTimeout),
+          encoder_factory_(
+              [](const Environment& env, const SdpVideoFormat& format) {
+                return CreateVp8Encoder(env);
+              }),
           random_(0xcafef00d1),
           num_packets_sent_(0) {}
 
    private:
-    Action OnSendRtp(const uint8_t* packet, size_t length) override {
+    Action OnSendRtp(std::span<const uint8_t> packet) override {
       MutexLock lock(&mutex_);
       RtpPacket rtp_packet;
-      EXPECT_TRUE(rtp_packet.Parse(packet, length));
+      EXPECT_TRUE(rtp_packet.Parse(packet));
 
-      EXPECT_TRUE(rtp_packet.PayloadType() == kVideoSendPayloadType ||
-                  rtp_packet.PayloadType() == kRedPayloadType)
+      EXPECT_TRUE(rtp_packet.PayloadType() ==
+                      test::VideoTestConstants::kVideoSendPayloadType ||
+                  rtp_packet.PayloadType() ==
+                      test::VideoTestConstants::kRedPayloadType)
           << "Unknown payload type received.";
-      EXPECT_EQ(kVideoSendSsrcs[0], rtp_packet.Ssrc())
+      EXPECT_EQ(test::VideoTestConstants::kVideoSendSsrcs[0], rtp_packet.Ssrc())
           << "Unknown SSRC received.";
 
       // Parse RED header.
       int encapsulated_payload_type = -1;
-      if (rtp_packet.PayloadType() == kRedPayloadType) {
+      if (rtp_packet.PayloadType() ==
+          test::VideoTestConstants::kRedPayloadType) {
         encapsulated_payload_type = rtp_packet.payload()[0];
 
-        EXPECT_TRUE(encapsulated_payload_type == kVideoSendPayloadType ||
-                    encapsulated_payload_type == kUlpfecPayloadType)
+        EXPECT_TRUE(encapsulated_payload_type ==
+                        test::VideoTestConstants::kVideoSendPayloadType ||
+                    encapsulated_payload_type ==
+                        test::VideoTestConstants::kUlpfecPayloadType)
             << "Unknown encapsulated payload type received.";
       }
 
       // To minimize test flakiness, always let ULPFEC packets through.
-      if (encapsulated_payload_type == kUlpfecPayloadType) {
+      if (encapsulated_payload_type ==
+          test::VideoTestConstants::kUlpfecPayloadType) {
         return SEND_PACKET;
       }
 
       // Simulate 5% video packet loss after rampup period. Record the
       // corresponding timestamps that were dropped.
       if (num_packets_sent_++ > 100 && random_.Rand(1, 100) <= 5) {
-        if (encapsulated_payload_type == kVideoSendPayloadType) {
+        if (encapsulated_payload_type ==
+            test::VideoTestConstants::kVideoSendPayloadType) {
           dropped_sequence_numbers_.insert(rtp_packet.SequenceNumber());
           dropped_timestamps_.insert(rtp_packet.Timestamp());
         }
@@ -102,7 +130,7 @@ TEST_F(FecEndToEndTest, ReceivesUlpfec) {
       MutexLock lock(&mutex_);
       // Rendering frame with timestamp of packet that was dropped -> FEC
       // protection worked.
-      auto it = dropped_timestamps_.find(video_frame.timestamp());
+      auto it = dropped_timestamps_.find(video_frame.rtp_timestamp());
       if (it != dropped_timestamps_.end()) {
         observation_complete_.Set();
       }
@@ -116,7 +144,8 @@ TEST_F(FecEndToEndTest, ReceivesUlpfec) {
       // in the packetization headers.
       send_config->encoder_settings.encoder_factory = &encoder_factory_;
       send_config->rtp.payload_name = "VP8";
-      send_config->rtp.payload_type = kVideoSendPayloadType;
+      send_config->rtp.payload_type =
+          test::VideoTestConstants::kVideoSendPayloadType;
       encoder_config->codec_type = kVideoCodecVP8;
       VideoReceiveStreamInterface::Decoder decoder =
           test::CreateMatchingDecoder(*send_config);
@@ -125,10 +154,14 @@ TEST_F(FecEndToEndTest, ReceivesUlpfec) {
       (*receive_configs)[0].decoders.push_back(decoder);
 
       // Enable ULPFEC over RED.
-      send_config->rtp.ulpfec.red_payload_type = kRedPayloadType;
-      send_config->rtp.ulpfec.ulpfec_payload_type = kUlpfecPayloadType;
-      (*receive_configs)[0].rtp.red_payload_type = kRedPayloadType;
-      (*receive_configs)[0].rtp.ulpfec_payload_type = kUlpfecPayloadType;
+      send_config->rtp.ulpfec.red_payload_type =
+          test::VideoTestConstants::kRedPayloadType;
+      send_config->rtp.ulpfec.ulpfec_payload_type =
+          test::VideoTestConstants::kUlpfecPayloadType;
+      (*receive_configs)[0].rtp.red_payload_type =
+          test::VideoTestConstants::kRedPayloadType;
+      (*receive_configs)[0].rtp.ulpfec_payload_type =
+          test::VideoTestConstants::kUlpfecPayloadType;
 
       (*receive_configs)[0].renderer = this;
     }
@@ -153,13 +186,10 @@ TEST_F(FecEndToEndTest, ReceivesUlpfec) {
 }
 
 class FlexfecRenderObserver : public test::EndToEndTest,
-                              public rtc::VideoSinkInterface<VideoFrame> {
+                              public VideoSinkInterface<VideoFrame> {
  public:
-  static constexpr uint32_t kVideoLocalSsrc = 123;
-  static constexpr uint32_t kFlexfecLocalSsrc = 456;
-
-  explicit FlexfecRenderObserver(bool enable_nack, bool expect_flexfec_rtcp)
-      : test::EndToEndTest(test::CallTest::kLongTimeout),
+  FlexfecRenderObserver(bool enable_nack, bool expect_flexfec_rtcp)
+      : test::EndToEndTest(test::VideoTestConstants::kLongTimeout),
         enable_nack_(enable_nack),
         expect_flexfec_rtcp_(expect_flexfec_rtcp),
         received_flexfec_rtcp_(false),
@@ -169,33 +199,38 @@ class FlexfecRenderObserver : public test::EndToEndTest,
   size_t GetNumFlexfecStreams() const override { return 1; }
 
  private:
-  Action OnSendRtp(const uint8_t* packet, size_t length) override {
+  Action OnSendRtp(std::span<const uint8_t> packet) override {
     MutexLock lock(&mutex_);
     RtpPacket rtp_packet;
-    EXPECT_TRUE(rtp_packet.Parse(packet, length));
+    EXPECT_TRUE(rtp_packet.Parse(packet));
 
     EXPECT_TRUE(
-        rtp_packet.PayloadType() == test::CallTest::kFakeVideoSendPayloadType ||
-        rtp_packet.PayloadType() == test::CallTest::kFlexfecPayloadType ||
-        (enable_nack_ &&
-         rtp_packet.PayloadType() == test::CallTest::kSendRtxPayloadType))
+        rtp_packet.PayloadType() ==
+            test::VideoTestConstants::kFakeVideoSendPayloadType ||
+        rtp_packet.PayloadType() ==
+            test::VideoTestConstants::kFlexfecPayloadType ||
+        (enable_nack_ && rtp_packet.PayloadType() ==
+                             test::VideoTestConstants::kSendRtxPayloadType))
         << "Unknown payload type received.";
     EXPECT_TRUE(
-        rtp_packet.Ssrc() == test::CallTest::kVideoSendSsrcs[0] ||
-        rtp_packet.Ssrc() == test::CallTest::kFlexfecSendSsrc ||
-        (enable_nack_ && rtp_packet.Ssrc() == test::CallTest::kSendRtxSsrcs[0]))
+        rtp_packet.Ssrc() == test::VideoTestConstants::kVideoSendSsrcs[0] ||
+        rtp_packet.Ssrc() == test::VideoTestConstants::kFlexfecSendSsrc ||
+        (enable_nack_ &&
+         rtp_packet.Ssrc() == test::VideoTestConstants::kSendRtxSsrcs[0]))
         << "Unknown SSRC received.";
 
     // To reduce test flakiness, always let FlexFEC packets through.
-    if (rtp_packet.PayloadType() == test::CallTest::kFlexfecPayloadType) {
-      EXPECT_EQ(test::CallTest::kFlexfecSendSsrc, rtp_packet.Ssrc());
+    if (rtp_packet.PayloadType() ==
+        test::VideoTestConstants::kFlexfecPayloadType) {
+      EXPECT_EQ(test::VideoTestConstants::kFlexfecSendSsrc, rtp_packet.Ssrc());
 
       return SEND_PACKET;
     }
 
     // To reduce test flakiness, always let RTX packets through.
-    if (rtp_packet.PayloadType() == test::CallTest::kSendRtxPayloadType) {
-      EXPECT_EQ(test::CallTest::kSendRtxSsrcs[0], rtp_packet.Ssrc());
+    if (rtp_packet.PayloadType() ==
+        test::VideoTestConstants::kSendRtxPayloadType) {
+      EXPECT_EQ(test::VideoTestConstants::kSendRtxSsrcs[0], rtp_packet.Ssrc());
 
       if (rtp_packet.payload_size() == 0) {
         // Pure padding packet.
@@ -223,9 +258,10 @@ class FlexfecRenderObserver : public test::EndToEndTest,
     // Simulate 5% video packet loss after rampup period. Record the
     // corresponding timestamps that were dropped.
     if (num_packets_sent_++ > 100 && random_.Rand(1, 100) <= 5) {
-      EXPECT_EQ(test::CallTest::kFakeVideoSendPayloadType,
+      EXPECT_EQ(test::VideoTestConstants::kFakeVideoSendPayloadType,
                 rtp_packet.PayloadType());
-      EXPECT_EQ(test::CallTest::kVideoSendSsrcs[0], rtp_packet.Ssrc());
+      EXPECT_EQ(test::VideoTestConstants::kVideoSendSsrcs[0],
+                rtp_packet.Ssrc());
 
       dropped_sequence_numbers_.insert(rtp_packet.SequenceNumber());
       dropped_timestamps_.insert(rtp_packet.Timestamp());
@@ -236,21 +272,18 @@ class FlexfecRenderObserver : public test::EndToEndTest,
     return SEND_PACKET;
   }
 
-  Action OnReceiveRtcp(const uint8_t* data, size_t length) override {
+  Action OnReceiveRtcp(std::span<const uint8_t> data) override {
     test::RtcpPacketParser parser;
 
-    parser.Parse(data, length);
-    if (parser.sender_ssrc() == kFlexfecLocalSsrc) {
-      EXPECT_EQ(1, parser.receiver_report()->num_packets());
-      const std::vector<rtcp::ReportBlock>& report_blocks =
-          parser.receiver_report()->report_blocks();
-      if (!report_blocks.empty()) {
-        EXPECT_EQ(1U, report_blocks.size());
-        EXPECT_EQ(test::CallTest::kFlexfecSendSsrc,
-                  report_blocks[0].source_ssrc());
-        MutexLock lock(&mutex_);
-        received_flexfec_rtcp_ = true;
-      }
+    parser.Parse(data);
+    // RTCP for flexfec is distinguished from RTCP for video by looking
+    // at the report_blocks()[0].source_ssrc.
+    if (parser.receiver_report()->num_packets() == 1 &&
+        parser.receiver_report()->report_blocks().size() == 1 &&
+        parser.receiver_report()->report_blocks()[0].source_ssrc() ==
+            test::VideoTestConstants::kFlexfecSendSsrc) {
+      MutexLock lock(&mutex_);
+      received_flexfec_rtcp_ = true;
     }
 
     return SEND_PACKET;
@@ -270,7 +303,7 @@ class FlexfecRenderObserver : public test::EndToEndTest,
     MutexLock lock(&mutex_);
     // Rendering frame with timestamp of packet that was dropped -> FEC
     // protection worked.
-    auto it = dropped_timestamps_.find(video_frame.timestamp());
+    auto it = dropped_timestamps_.find(video_frame.rtp_timestamp());
     if (it != dropped_timestamps_.end()) {
       if (!expect_flexfec_rtcp_ || received_flexfec_rtcp_) {
         observation_complete_.Set();
@@ -282,32 +315,29 @@ class FlexfecRenderObserver : public test::EndToEndTest,
       VideoSendStream::Config* send_config,
       std::vector<VideoReceiveStreamInterface::Config>* receive_configs,
       VideoEncoderConfig* encoder_config) override {
-    (*receive_configs)[0].rtp.local_ssrc = kVideoLocalSsrc;
     (*receive_configs)[0].renderer = this;
 
     if (enable_nack_) {
-      send_config->rtp.nack.rtp_history_ms = test::CallTest::kNackRtpHistoryMs;
-      send_config->rtp.rtx.ssrcs.push_back(test::CallTest::kSendRtxSsrcs[0]);
-      send_config->rtp.rtx.payload_type = test::CallTest::kSendRtxPayloadType;
+      send_config->rtp.nack.rtp_history_ms =
+          test::VideoTestConstants::kNackRtpHistoryMs;
+      send_config->rtp.rtx.ssrcs.push_back(
+          test::VideoTestConstants::kSendRtxSsrcs[0]);
+      send_config->rtp.rtx.payload_type =
+          test::VideoTestConstants::kSendRtxPayloadType;
 
       (*receive_configs)[0].rtp.nack.rtp_history_ms =
-          test::CallTest::kNackRtpHistoryMs;
-      (*receive_configs)[0].rtp.rtx_ssrc = test::CallTest::kSendRtxSsrcs[0];
-      (*receive_configs)[0]
-          .rtp
-          .rtx_associated_payload_types[test::CallTest::kSendRtxPayloadType] =
-          test::CallTest::kVideoSendPayloadType;
+          test::VideoTestConstants::kNackRtpHistoryMs;
+      (*receive_configs)[0].rtp.rtx_ssrc =
+          test::VideoTestConstants::kSendRtxSsrcs[0];
+      (*receive_configs)[0].rtp.rtx_associated_payload_types
+          [test::VideoTestConstants::kSendRtxPayloadType] =
+          test::VideoTestConstants::kVideoSendPayloadType;
     }
   }
 
   void OnFrameGeneratorCapturerCreated(
       test::FrameGeneratorCapturer* frame_generator_capturer) override {
     frame_generator_capturer->SetFakeRotation(kVideoRotation_90);
-  }
-
-  void ModifyFlexfecConfigs(
-      std::vector<FlexfecReceiveStream::Config>* receive_configs) override {
-    (*receive_configs)[0].rtp.local_ssrc = kFlexfecLocalSsrc;
   }
 
   void PerformTest() override {
@@ -342,29 +372,39 @@ TEST_F(FecEndToEndTest, RecoversWithFlexfecAndSendsCorrespondingRtcp) {
 }
 
 TEST_F(FecEndToEndTest, ReceivedUlpfecPacketsNotNacked) {
+  static constexpr int kWarmupPackets = 30;
+
   class UlpfecNackObserver : public test::EndToEndTest {
    public:
     UlpfecNackObserver()
-        : EndToEndTest(kDefaultTimeout),
-          state_(kFirstPacket),
+        : EndToEndTest(test::VideoTestConstants::kDefaultTimeout),
+          state_(kWarmup),
+          num_packets_sent_(0),
           ulpfec_sequence_number_(0),
           has_last_sequence_number_(false),
           last_sequence_number_(0),
-          encoder_factory_([]() { return VP8Encoder::Create(); }) {}
+          encoder_factory_(
+              [](const Environment& env, const SdpVideoFormat& format) {
+                return CreateVp8Encoder(env);
+              }) {}
 
    private:
-    Action OnSendRtp(const uint8_t* packet, size_t length) override {
+    Action OnSendRtp(std::span<const uint8_t> packet) override {
       MutexLock lock_(&mutex_);
       RtpPacket rtp_packet;
-      EXPECT_TRUE(rtp_packet.Parse(packet, length));
+      EXPECT_TRUE(rtp_packet.Parse(packet));
 
       int encapsulated_payload_type = -1;
-      if (rtp_packet.PayloadType() == kRedPayloadType) {
+      if (rtp_packet.PayloadType() ==
+          test::VideoTestConstants::kRedPayloadType) {
         encapsulated_payload_type = rtp_packet.payload()[0];
-        if (encapsulated_payload_type != kFakeVideoSendPayloadType)
-          EXPECT_EQ(kUlpfecPayloadType, encapsulated_payload_type);
+        if (encapsulated_payload_type !=
+            test::VideoTestConstants::kFakeVideoSendPayloadType)
+          EXPECT_EQ(test::VideoTestConstants::kUlpfecPayloadType,
+                    encapsulated_payload_type);
       } else {
-        EXPECT_EQ(kFakeVideoSendPayloadType, rtp_packet.PayloadType());
+        EXPECT_EQ(test::VideoTestConstants::kFakeVideoSendPayloadType,
+                  rtp_packet.PayloadType());
       }
 
       if (has_last_sequence_number_ &&
@@ -376,10 +416,17 @@ TEST_F(FecEndToEndTest, ReceivedUlpfecPacketsNotNacked) {
       last_sequence_number_ = rtp_packet.SequenceNumber();
       has_last_sequence_number_ = true;
 
-      bool ulpfec_packet = encapsulated_payload_type == kUlpfecPayloadType;
+      bool ulpfec_packet = encapsulated_payload_type ==
+                           test::VideoTestConstants::kUlpfecPayloadType;
       switch (state_) {
-        case kFirstPacket:
-          state_ = kDropEveryOtherPacketUntilUlpfec;
+        case kWarmup:
+          // Allow an initial burst of packets through without loss so that
+          // RTCP SR/RR can complete at least one round-trip and establish
+          // measured RTT > kLowRttNackMs (20 ms), and so that transport
+          // thread bridges and encoder state stabilize before simulating loss.
+          if (++num_packets_sent_ >= kWarmupPackets) {
+            state_ = kDropEveryOtherPacketUntilUlpfec;
+          }
           break;
         case kDropEveryOtherPacketUntilUlpfec:
           if (ulpfec_packet) {
@@ -416,11 +463,11 @@ TEST_F(FecEndToEndTest, ReceivedUlpfecPacketsNotNacked) {
       return SEND_PACKET;
     }
 
-    Action OnReceiveRtcp(const uint8_t* packet, size_t length) override {
+    Action OnReceiveRtcp(std::span<const uint8_t> packet) override {
       MutexLock lock_(&mutex_);
       if (state_ == kVerifyUlpfecPacketNotInNackList) {
         test::RtcpPacketParser rtcp_parser;
-        rtcp_parser.Parse(packet, length);
+        rtcp_parser.Parse(packet);
         const std::vector<uint16_t>& nacks = rtcp_parser.nack()->packet_ids();
         EXPECT_THAT(nacks, Not(Contains(ulpfec_sequence_number_)))
             << "Got nack for ULPFEC packet";
@@ -441,11 +488,16 @@ TEST_F(FecEndToEndTest, ReceivedUlpfecPacketsNotNacked) {
       return config;
     }
 
-    // TODO(holmer): Investigate why we don't send FEC packets when the bitrate
-    // is 10 kbps.
+    // In hybrid NACK/FEC mode, VCMNackFecMethod::BitRateTooLowForFec() disables
+    // FEC when estimated bytes per frame falls below kMaxBytesPerFrameForFecLow
+    // (400 bytes for resolution <= 352x288, or 96 kbps at 30 fps) when RTT is
+    // below 200 ms. When packet loss occurs, BWE drops towards min_bitrate_bps.
+    // If min_bitrate_bps is below 96 kbps, FEC will be permanently shut off,
+    // causing the test to wait forever for FEC packets. Ensure min_bitrate_bps
+    // is above this threshold.
     void ModifySenderBitrateConfig(
         BitrateConstraints* bitrate_config) override {
-      const int kMinBitrateBps = 30000;
+      const int kMinBitrateBps = 100000;
       bitrate_config->min_bitrate_bps = kMinBitrateBps;
     }
 
@@ -454,18 +506,25 @@ TEST_F(FecEndToEndTest, ReceivedUlpfecPacketsNotNacked) {
         std::vector<VideoReceiveStreamInterface::Config>* receive_configs,
         VideoEncoderConfig* encoder_config) override {
       // Configure hybrid NACK/FEC.
-      send_config->rtp.nack.rtp_history_ms = kNackRtpHistoryMs;
-      send_config->rtp.ulpfec.red_payload_type = kRedPayloadType;
-      send_config->rtp.ulpfec.ulpfec_payload_type = kUlpfecPayloadType;
+      send_config->rtp.nack.rtp_history_ms =
+          test::VideoTestConstants::kNackRtpHistoryMs;
+      send_config->rtp.ulpfec.red_payload_type =
+          test::VideoTestConstants::kRedPayloadType;
+      send_config->rtp.ulpfec.ulpfec_payload_type =
+          test::VideoTestConstants::kUlpfecPayloadType;
       // Set codec to VP8, otherwise NACK/FEC hybrid will be disabled.
       send_config->encoder_settings.encoder_factory = &encoder_factory_;
       send_config->rtp.payload_name = "VP8";
-      send_config->rtp.payload_type = kFakeVideoSendPayloadType;
+      send_config->rtp.payload_type =
+          test::VideoTestConstants::kFakeVideoSendPayloadType;
       encoder_config->codec_type = kVideoCodecVP8;
 
-      (*receive_configs)[0].rtp.nack.rtp_history_ms = kNackRtpHistoryMs;
-      (*receive_configs)[0].rtp.red_payload_type = kRedPayloadType;
-      (*receive_configs)[0].rtp.ulpfec_payload_type = kUlpfecPayloadType;
+      (*receive_configs)[0].rtp.nack.rtp_history_ms =
+          test::VideoTestConstants::kNackRtpHistoryMs;
+      (*receive_configs)[0].rtp.red_payload_type =
+          test::VideoTestConstants::kRedPayloadType;
+      (*receive_configs)[0].rtp.ulpfec_payload_type =
+          test::VideoTestConstants::kUlpfecPayloadType;
 
       (*receive_configs)[0].decoders.resize(1);
       (*receive_configs)[0].decoders[0].payload_type =
@@ -480,23 +539,25 @@ TEST_F(FecEndToEndTest, ReceivedUlpfecPacketsNotNacked) {
           << "Timed out while waiting for FEC packets to be received.";
     }
 
+    Mutex mutex_;
     enum {
-      kFirstPacket,
+      kWarmup,
       kDropEveryOtherPacketUntilUlpfec,
       kDropAllMediaPacketsUntilUlpfec,
       kDropOneMediaPacket,
       kPassOneMediaPacket,
       kVerifyUlpfecPacketNotInNackList,
-    } state_;
+    } state_ RTC_GUARDED_BY(mutex_);
 
-    Mutex mutex_;
-    uint16_t ulpfec_sequence_number_ RTC_GUARDED_BY(&mutex_);
-    bool has_last_sequence_number_;
-    uint16_t last_sequence_number_;
+    int num_packets_sent_ RTC_GUARDED_BY(mutex_);
+    uint16_t ulpfec_sequence_number_ RTC_GUARDED_BY(mutex_);
+    bool has_last_sequence_number_ RTC_GUARDED_BY(mutex_);
+    uint16_t last_sequence_number_ RTC_GUARDED_BY(mutex_);
     test::FunctionVideoEncoderFactory encoder_factory_;
     InternalDecoderFactory decoder_factory_;
   } test;
 
   RunBaseTest(&test);
 }
+}  // namespace
 }  // namespace webrtc

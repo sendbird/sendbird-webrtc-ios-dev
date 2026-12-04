@@ -15,24 +15,24 @@
 #include <stdint.h>
 
 #include <array>
-#include <atomic>
 #include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 
-#include "absl/types/optional.h"
 #include "api/field_trials_view.h"
-#include "api/function_view.h"
-#include "api/transport/field_trial_based_config.h"
+#include "api/rtp_packet_sender.h"
 #include "api/transport/network_types.h"
+#include "api/units/data_rate.h"
+#include "api/units/data_size.h"
+#include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
 #include "modules/pacing/bitrate_prober.h"
-#include "modules/pacing/interval_budget.h"
 #include "modules/pacing/prioritized_packet_queue.h"
-#include "modules/pacing/rtp_packet_pacer.h"
-#include "modules/rtp_rtcp/include/rtp_packet_sender.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
 #include "modules/rtp_rtcp/source/rtp_packet_to_send.h"
-#include "rtc_base/experiments/field_trial_parser.h"
-#include "rtc_base/thread_annotations.h"
+#include "rtc_base/experiments/retransmit_flushed_packets_settings.h"
+#include "system_wrappers/include/clock.h"
 
 namespace webrtc {
 
@@ -52,22 +52,20 @@ class PacingController {
     virtual std::vector<std::unique_ptr<RtpPacketToSend>> FetchFec() = 0;
     virtual std::vector<std::unique_ptr<RtpPacketToSend>> GeneratePadding(
         DataSize size) = 0;
+    // TODO(bugs.webrtc.org/1439830): Make pure virtual once subclasses adapt.
+    virtual void OnBatchComplete() {}
 
     // TODO(bugs.webrtc.org/11340): Make pure virtual once downstream projects
     // have been updated.
     virtual void OnAbortedRetransmissions(
-        uint32_t ssrc,
-        rtc::ArrayView<const uint16_t> sequence_numbers) {}
-    virtual absl::optional<uint32_t> GetRtxSsrcForMedia(uint32_t ssrc) const {
-      return absl::nullopt;
+        uint32_t /* ssrc */,
+        std::span<const uint16_t> /* sequence_numbers */) {}
+    virtual std::optional<uint32_t> GetRtxSsrcForMedia(
+        uint32_t /* ssrc */) const {
+      return std::nullopt;
     }
   };
 
-  // Expected max pacer delay. If ExpectedQueueTime() is higher than
-  // this value, the packet producers should wait (eg drop frames rather than
-  // encoding them). Bitrate sent may temporarily exceed target set by
-  // UpdateBitrate() so that this limit will be upheld.
-  static const TimeDelta kMaxExpectedQueueLength;
   // If no media or paused, wake up at least every `kPausedProcessIntervalMs` in
   // order to send a keep-alive packet so we don't get stuck in a bad state due
   // to lack of feedback.
@@ -84,10 +82,46 @@ class PacingController {
   // set to 1ms as this is intended to allow times be rounded down to the
   // nearest millisecond.
   static const TimeDelta kMaxEarlyProbeProcessing;
+  // Max total size of packets expected to be sent in a burst in order to not
+  // risk loosing packets due to too small send socket buffers. It upper limits
+  // the send burst interval.
+  // Ex: max send burst interval = 63Kb / 10Mbit/s = 50ms.
+  static constexpr DataSize kMaxBurstSize = DataSize::Bytes(63 * 1000);
+
+  // Configuration default values.
+  static constexpr TimeDelta kMaxExpectedQueueLength = TimeDelta::Millis(2000);
+
+  struct Configuration {
+    // If the pacer queue grows longer than the configured max queue limit,
+    // pacer sends at the minimum rate needed to keep the max queue limit and
+    // ignore the current bandwidth estimate.
+    bool drain_large_queues = true;
+    // Expected max pacer delay. If ExpectedQueueTime() is higher than
+    // this value, the packet producers should wait (eg drop frames rather than
+    // encoding them). Bitrate sent may temporarily exceed target set by
+    // SetPacingRates() so that this limit will be upheld if
+    // `drain_large_queues` is set.
+    TimeDelta queue_time_limit = kMaxExpectedQueueLength;
+    // Audio retransmission is prioritized before video retransmission packets.
+    bool prioritize_audio_retransmission = false;
+    // Configure separate timeouts per priority. After a timeout, a packet of
+    // that sort will not be paced and instead dropped.
+    // Note: to set TTL on audio retransmission,
+    // `prioritize_audio_retransmission` must be true.
+    PacketQueueTTL packet_queue_ttl;
+    // The pacer is allowed to send enqueued packets in bursts and can build up
+    // a packet "debt" that correspond to approximately the send rate during the
+    // burst interval.
+    TimeDelta send_burst_interval = PacerConfig::kDefaultTimeInterval;
+    std::optional<PacerConfig> initial_pacer_config;
+  };
+
+  static Configuration DefaultConfiguration() { return Configuration{}; }
 
   PacingController(Clock* clock,
                    PacketSender* packet_sender,
-                   const FieldTrialsView& field_trials);
+                   const FieldTrialsView& field_trials,
+                   Configuration configuration = DefaultConfiguration());
 
   ~PacingController();
 
@@ -96,7 +130,7 @@ class PacingController {
   void EnqueuePacket(std::unique_ptr<RtpPacketToSend> packet);
 
   void CreateProbeClusters(
-      rtc::ArrayView<const ProbeClusterConfig> probe_cluster_configs);
+      std::span<const ProbeClusterConfig> probe_cluster_configs);
 
   void Pause();   // Temporarily pause all sending.
   void Resume();  // Resume sending packets.
@@ -105,7 +139,10 @@ class PacingController {
   void SetCongested(bool congested);
 
   // Sets the pacing rates. Must be called once before packets can be sent.
+  [[deprecated("Use SetPacerConfig")]]
   void SetPacingRates(DataRate pacing_rate, DataRate padding_rate);
+  void SetPacerConfig(PacerConfig pacer_config);
+
   DataRate pacing_rate() const { return adjusted_media_rate_; }
 
   // Currently audio traffic is not accounted by pacer and passed through.
@@ -119,7 +156,11 @@ class PacingController {
   // The pacer is allowed to send enqued packets in bursts and can build up a
   // packet "debt" that correspond to approximately the send rate during
   // 'burst_interval'.
+  [[deprecated("Use SetPacerConfig")]]
   void SetSendBurstInterval(TimeDelta burst_interval);
+
+  // A probe may be sent without first waing for a media packet.
+  void SetAllowProbeWithoutMediaPacket(bool allow);
 
   // Returns the time when the oldest packet was queued.
   Timestamp OldestPacketEnqueueTime() const;
@@ -137,7 +178,7 @@ class PacingController {
   DataSize CurrentBufferLevel() const;
 
   // Returns the time when the first packet was sent.
-  absl::optional<Timestamp> FirstSentPacketTime() const;
+  std::optional<Timestamp> FirstSentPacketTime() const;
 
   // Returns the number of milliseconds it will take to send the current
   // packets in the queue, given the current size and bitrate, ignoring prio.
@@ -198,14 +239,12 @@ class PacingController {
 
   Clock* const clock_;
   PacketSender* const packet_sender_;
-  const FieldTrialsView& field_trials_;
 
   const bool drain_large_queues_;
   const bool send_padding_if_silent_;
   const bool pace_audio_;
   const bool ignore_transport_overhead_;
   const bool fast_retransmissions_;
-
   DataSize transport_overhead_per_packet_;
   TimeDelta send_burst_interval_;
 
@@ -232,7 +271,7 @@ class PacingController {
 
   Timestamp last_process_time_;
   Timestamp last_send_time_;
-  absl::optional<Timestamp> first_sent_packet_time_;
+  std::optional<Timestamp> first_sent_packet_time_;
   bool seen_first_packet_;
 
   PrioritizedPacketQueue packet_queue_;
@@ -244,6 +283,10 @@ class PacingController {
   bool include_overhead_;
 
   int circuit_breaker_threshold_;
+
+  // TODO(bugs.webrtc.org/564720400): Either remove or make permanent once
+  // experiment is concluded.
+  const RetransmitFlushedPacketsSettings retransmit_flushed_packets_settings_;
 };
 }  // namespace webrtc
 

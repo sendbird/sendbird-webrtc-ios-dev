@@ -10,16 +10,21 @@
 
 #include "video/decode_synchronizer.h"
 
-#include <iterator>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
-#include <vector>
 
+#include "api/metronome/metronome.h"
 #include "api/sequence_checker.h"
+#include "api/task_queue/pending_task_safety_flag.h"
+#include "api/task_queue/task_queue_base.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/trace_event.h"
+#include "system_wrappers/include/clock.h"
 #include "video/frame_decode_scheduler.h"
 #include "video/frame_decode_timing.h"
 
@@ -57,15 +62,16 @@ DecodeSynchronizer::SynchronizedFrameDecodeScheduler::
   RTC_DCHECK(stopped_);
 }
 
-absl::optional<uint32_t>
+std::optional<uint32_t>
 DecodeSynchronizer::SynchronizedFrameDecodeScheduler::ScheduledRtpTimestamp() {
   return next_frame_.has_value()
-             ? absl::make_optional(next_frame_->rtp_timestamp())
-             : absl::nullopt;
+             ? std::make_optional(next_frame_->rtp_timestamp())
+             : std::nullopt;
 }
 
 DecodeSynchronizer::ScheduledFrame
 DecodeSynchronizer::SynchronizedFrameDecodeScheduler::ReleaseNextFrame() {
+  RTC_DCHECK(!stopped_);
   RTC_DCHECK(next_frame_);
   auto res = std::move(*next_frame_);
   next_frame_.reset();
@@ -82,6 +88,7 @@ void DecodeSynchronizer::SynchronizedFrameDecodeScheduler::ScheduleFrame(
     uint32_t rtp,
     FrameDecodeTiming::FrameSchedule schedule,
     FrameReleaseCallback cb) {
+  RTC_DCHECK(!stopped_);
   RTC_DCHECK(!next_frame_) << "Can not schedule two frames at once.";
   next_frame_ = ScheduledFrame(rtp, std::move(schedule), std::move(cb));
   sync_->OnFrameScheduled(this);
@@ -92,9 +99,16 @@ void DecodeSynchronizer::SynchronizedFrameDecodeScheduler::CancelOutstanding() {
 }
 
 void DecodeSynchronizer::SynchronizedFrameDecodeScheduler::Stop() {
+  if (stopped_) {
+    return;
+  }
   CancelOutstanding();
   stopped_ = true;
   sync_->RemoveFrameScheduler(this);
+}
+
+bool DecodeSynchronizer::SynchronizedFrameDecodeScheduler::stopped() const {
+  return stopped_;
 }
 
 DecodeSynchronizer::DecodeSynchronizer(Clock* clock,
@@ -107,11 +121,12 @@ DecodeSynchronizer::DecodeSynchronizer(Clock* clock,
 
 DecodeSynchronizer::~DecodeSynchronizer() {
   RTC_DCHECK_RUN_ON(worker_queue_);
-  RTC_DCHECK(schedulers_.empty());
+  RTC_CHECK(schedulers_.empty());
 }
 
 std::unique_ptr<FrameDecodeScheduler>
 DecodeSynchronizer::CreateSynchronizedFrameScheduler() {
+  TRACE_EVENT0("webrtc", __func__);
   RTC_DCHECK_RUN_ON(worker_queue_);
   auto scheduler = std::make_unique<SynchronizedFrameDecodeScheduler>(this);
   auto [it, inserted] = schedulers_.emplace(scheduler.get());
@@ -152,6 +167,7 @@ void DecodeSynchronizer::OnFrameScheduled(
 
 void DecodeSynchronizer::RemoveFrameScheduler(
     SynchronizedFrameDecodeScheduler* scheduler) {
+  TRACE_EVENT0("webrtc", __func__);
   RTC_DCHECK_RUN_ON(worker_queue_);
   RTC_DCHECK(scheduler);
   auto it = schedulers_.find(scheduler);
@@ -167,12 +183,18 @@ void DecodeSynchronizer::RemoveFrameScheduler(
 
 void DecodeSynchronizer::ScheduleNextTick() {
   RTC_DCHECK_RUN_ON(worker_queue_);
+  if (tick_scheduled_) {
+    return;
+  }
+  tick_scheduled_ = true;
   metronome_->RequestCallOnNextTick(
       SafeTask(safety_.flag(), [this] { OnTick(); }));
 }
 
 void DecodeSynchronizer::OnTick() {
+  TRACE_EVENT0("webrtc", __func__);
   RTC_DCHECK_RUN_ON(worker_queue_);
+  tick_scheduled_ = false;
   expected_next_tick_ = clock_->CurrentTime() + metronome_->TickPeriod();
 
   for (auto* scheduler : schedulers_) {

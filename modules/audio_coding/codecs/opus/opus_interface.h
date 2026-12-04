@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "modules/audio_coding/codecs/opus/opus_inst.h"
+#include "modules/audio_coding/codecs/opus/opus_inst.h"  // IWYU pragma: export
 
 #ifdef __cplusplus
 extern "C" {
@@ -162,18 +162,23 @@ int16_t WebRtcOpus_SetMaxPlaybackRate(OpusEncInst* inst, int32_t frequency_hz);
 /****************************************************************************
  * WebRtcOpus_GetMaxPlaybackRate(...)
  *
- * Queries the maximum playback rate for encoding. If different single-stream
- * encoders have different maximum playback rates, this function fails.
+ * Queries the maximum band for encoding. If different single-stream
+ * encoders have different maximum bands, this function fails.
  *
  * Input:
  *      - inst               : Encoder context.
  * Output:
- *      - result_hz          : The maximum playback rate in Hz.
+ *      - result_bandwidth   : Band identifier, not a rate in Hz. One of:
+ *                             OPUS_BANDWIDTH_NARROWBAND
+ *                             OPUS_BANDWIDTH_MEDIUMBAND
+ *                             OPUS_BANDWIDTH_WIDEBAND
+ *                             OPUS_BANDWIDTH_SUPERWIDEBAND
+ *                             OPUS_BANDWIDTH_FULLBAND
  * Return value              :  0 - Success
  *                             -1 - Error
  */
 int16_t WebRtcOpus_GetMaxPlaybackRate(OpusEncInst* const inst,
-                                      int32_t* result_hz);
+                                      int32_t* result_bandwidth);
 
 /* TODO(minyue): Check whether an API to check the FEC and the packet loss rate
  * is needed. It might not be very useful since there are not many use cases and
@@ -244,6 +249,20 @@ int16_t WebRtcOpus_DisableDtx(OpusEncInst* inst);
  *                             -1 - Error.
  */
 int16_t WebRtcOpus_GetUseDtx(OpusEncInst* inst);
+
+/****************************************************************************
+ * WebRtcOpus_GetUseDtx()
+ *
+ * This function gets if the encoder is in DTX.
+ *
+ * Input:
+ *      - inst               : Encoder context
+ *
+ * Return value              :  0 - Encoder is not DTX.
+ *                              1 - Encoder is in DTX.
+ *                             -1 - Error.
+ */
+int16_t WebRtcOpus_GetInDtx(OpusEncInst* inst);
 
 /****************************************************************************
  * WebRtcOpus_EnableCbr()
@@ -319,20 +338,6 @@ int32_t WebRtcOpus_GetBandwidth(OpusEncInst* inst);
  *                             -1 - Error
  */
 int16_t WebRtcOpus_SetBandwidth(OpusEncInst* inst, int32_t bandwidth);
-
-/*
- * WebRtcOpus_GetInDtx(...)
- *
- * Gets the DTX state of the encoder.
- *
- * Input:
- *      - inst   : Encoder context
- *
- * Return value  : -1 - Error.
- *                 1  - Last encoded frame was comfort noise update during DTX.
- *                 0  - Last encoded frame was encoded with encoder not in DTX.
- */
-int32_t WebRtcOpus_GetInDtx(OpusEncInst* inst);
 
 /*
  * WebRtcOpus_SetForceChannels(...)
@@ -421,9 +426,7 @@ void WebRtcOpus_DecoderInit(OpusDecInst* inst);
  *
  * Output:
  *      - decoded            : The decoded vector
- *      - audio_type         : 1 normal, 2 CNG (for Opus it should
- *                             always return 1 since we're not using Opus's
- *                             built-in DTX/CNG scheme)
+ *      - audio_type         : 1 normal, 2 CNG
  *
  * Return value              : >0 - Samples per channel in decoded vector
  *                             -1 - Error
@@ -523,22 +526,6 @@ int WebRtcOpus_FecDurationEst(const uint8_t* payload,
  */
 int WebRtcOpus_PacketHasFec(const uint8_t* payload,
                             size_t payload_length_bytes);
-
-/****************************************************************************
- * WebRtcOpus_PacketHasVoiceActivity(...)
- *
- * This function returns the SILK VAD information encoded in the opus packet.
- * For CELT-only packets that do not have VAD information, it returns -1.
- * Input:
- *        - payload              : Encoded data pointer
- *        - payload_length_bytes : Bytes of encoded data
- *
- * Return value                  : 0 - no frame had the VAD flag set.
- *                                 1 - at least one frame had the VAD flag set.
- *                                -1 - VAD status could not be determined.
- */
-int WebRtcOpus_PacketHasVoiceActivity(const uint8_t* payload,
-                                      size_t payload_length_bytes);
 
 #ifdef __cplusplus
 }  // extern "C"

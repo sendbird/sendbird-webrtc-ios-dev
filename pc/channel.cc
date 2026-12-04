@@ -12,35 +12,52 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
-#include <type_traits>
 #include <utility>
+#include <vector>
 
+#include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
+#include "absl/cleanup/cleanup.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
+#include "api/crypto/crypto_options.h"
+#include "api/jsep.h"
+#include "api/media_types.h"
+#include "api/rtc_error.h"
+#include "api/rtp_headers.h"
 #include "api/rtp_parameters.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
-#include "api/units/timestamp.h"
+#include "api/task_queue/task_queue_base.h"
+#include "call/rtp_demuxer.h"
 #include "media/base/codec.h"
+#include "media/base/media_channel.h"
 #include "media/base/rid_description.h"
 #include "media/base/rtp_utils.h"
+#include "media/base/stream_params.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
-#include "p2p/base/dtls_transport_internal.h"
+#include "p2p/dtls/dtls_transport_internal.h"
+#include "pc/channel_interface.h"
 #include "pc/rtp_media_utils.h"
+#include "pc/rtp_transport_internal.h"
+#include "pc/session_description.h"
+#include "rtc_base/async_packet_socket.h"
 #include "rtc_base/checks.h"
+#include "rtc_base/containers/flat_set.h"
 #include "rtc_base/copy_on_write_buffer.h"
 #include "rtc_base/logging.h"
-#include "rtc_base/network_route.h"
-#include "rtc_base/strings/string_format.h"
+#include "rtc_base/network/sent_packet.h"
+#include "rtc_base/socket.h"
+#include "rtc_base/strings/string_builder.h"
+#include "rtc_base/thread.h"
 #include "rtc_base/trace_event.h"
+#include "rtc_base/unique_id_generator.h"
 
-namespace cricket {
+namespace webrtc {
 namespace {
-
-using ::rtc::StringFormat;
-using ::rtc::UniqueRandomIdGenerator;
-using ::webrtc::PendingTaskSafetyFlag;
-using ::webrtc::SdpType;
 
 // Finds a stream based on target's Primary SSRC or RIDs.
 // This struct is used in BaseChannel::UpdateLocalStreams_w.
@@ -75,67 +92,122 @@ struct StreamFinder {
   const StreamParams* target_;
 };
 
-}  // namespace
-
-template <class Codec>
-void RtpParametersFromMediaDescription(
-    const MediaContentDescriptionImpl<Codec>* desc,
+void MediaChannelParametersFromMediaDescription(
+    const MediaContentDescription* desc,
     const RtpHeaderExtensions& extensions,
     bool is_stream_active,
-    RtpParameters<Codec>* params) {
+    MediaChannelParameters* params) {
+  RTC_DCHECK(desc->type() == MediaType::AUDIO ||
+             desc->type() == MediaType::VIDEO);
   params->is_stream_active = is_stream_active;
   params->codecs = desc->codecs();
-  // TODO(bugs.webrtc.org/11513): See if we really need
-  // rtp_header_extensions_set() and remove it if we don't.
-  if (desc->rtp_header_extensions_set()) {
-    params->extensions = extensions;
-  }
+  params->extensions = extensions;
   params->rtcp.reduced_size = desc->rtcp_reduced_size();
   params->rtcp.remote_estimate = desc->remote_estimate();
+  params->rtcp_cc_ack_type = desc->preferred_rtcp_cc_ack_type();
 }
 
-template <class Codec>
 void RtpSendParametersFromMediaDescription(
-    const MediaContentDescriptionImpl<Codec>* desc,
-    webrtc::RtpExtension::Filter extensions_filter,
-    RtpSendParameters<Codec>* send_params) {
-  RtpHeaderExtensions extensions =
-      webrtc::RtpExtension::DeduplicateHeaderExtensions(
-          desc->rtp_header_extensions(), extensions_filter);
+    const MediaContentDescription* desc,
+    RtpExtension::Filter extensions_filter,
+    SenderParameters* send_params) {
+  RtpHeaderExtensions extensions = RtpExtension::DeduplicateHeaderExtensions(
+      desc->rtp_header_extensions(), extensions_filter);
   const bool is_stream_active =
-      webrtc::RtpTransceiverDirectionHasRecv(desc->direction());
-  RtpParametersFromMediaDescription(desc, extensions, is_stream_active,
-                                    send_params);
+      RtpTransceiverDirectionHasRecv(desc->direction());
+  MediaChannelParametersFromMediaDescription(desc, extensions, is_stream_active,
+                                             send_params);
   send_params->max_bandwidth_bps = desc->bandwidth();
   send_params->extmap_allow_mixed = desc->extmap_allow_mixed();
 }
 
+// Ensure that there is a matching packetization for each codec in
+// new_params. If old_params had a special packetization but the
+// response in new_params has no special packetization we amend
+// old_params by ignoring the packetization and fall back to standard
+// packetization instead.
+RTCError MaybeIgnorePacketization(const MediaChannelParameters& new_params,
+                                  MediaChannelParameters& old_params) {
+  flat_set<const Codec*> matched_codecs;
+  for (Codec& codec : old_params.codecs) {
+    if (absl::c_any_of(matched_codecs,
+                       [&](const Codec* c) { return codec.Matches(*c); })) {
+      continue;
+    }
+
+    std::vector<const Codec*> new_codecs =
+        FindAllMatchingCodecs(new_params.codecs, codec);
+    if (new_codecs.empty()) {
+      continue;
+    }
+
+    bool may_ignore_packetization = false;
+    bool has_matching_packetization = false;
+    for (const Codec* new_codec : new_codecs) {
+      if (!new_codec->packetization.has_value() &&
+          codec.packetization.has_value()) {
+        may_ignore_packetization = true;
+      } else if (new_codec->packetization == codec.packetization) {
+        has_matching_packetization = true;
+        break;
+      }
+    }
+
+    if (may_ignore_packetization) {
+      // Note: this writes into old_params
+      codec.packetization = std::nullopt;
+    } else if (!has_matching_packetization) {
+      return RTCError(RTCErrorType::INTERNAL_ERROR)
+             << "Failed to set local answer due to incompatible codec "
+             << "packetization for pt='" << codec.id << "' specified.";
+    }
+
+    if (has_matching_packetization) {
+      matched_codecs.insert(&codec);
+    }
+  }
+  return RTCError::OK();
+}
+
+}  // namespace
+
 BaseChannel::BaseChannel(
-    rtc::Thread* worker_thread,
-    rtc::Thread* network_thread,
-    rtc::Thread* signaling_thread,
-    std::unique_ptr<MediaChannel> send_media_channel_impl,
-    std::unique_ptr<MediaChannel> receive_media_channel_impl,
+    TaskQueueBase* absl_nonnull worker_thread,
+    Thread* absl_nonnull network_thread,
+    TaskQueueBase* absl_nonnull signaling_thread,
+    std::unique_ptr<MediaSendChannelInterface> send_media_channel_impl,
+    std::unique_ptr<MediaReceiveChannelInterface> receive_media_channel_impl,
     absl::string_view mid,
+    MediaType media_type,
     bool srtp_required,
-    webrtc::CryptoOptions crypto_options,
-    UniqueRandomIdGenerator* ssrc_generator)
-    : media_send_channel_impl_(std::move(send_media_channel_impl)),
-      media_receive_channel_impl_(std::move(receive_media_channel_impl)),
+    CryptoOptions crypto_options,
+    UniqueRandomIdGenerator* absl_nonnull ssrc_generator,
+    ChannelCallbacks callbacks)
+    : media_send_channel_(std::move(send_media_channel_impl)),
+      media_receive_channel_(std::move(receive_media_channel_impl)),
       worker_thread_(worker_thread),
       network_thread_(network_thread),
       signaling_thread_(signaling_thread),
-      alive_(PendingTaskSafetyFlag::Create()),
+      alive_(PendingTaskSafetyFlag::CreateAttachedToTaskQueue(true,
+                                                              worker_thread)),
+      on_first_packet_sent_(std::move(callbacks.on_first_packet_sent)),
+      on_packet_received_n_(std::move(callbacks.on_packet_received)),
       srtp_required_(srtp_required),
       extensions_filter_(
           crypto_options.srtp.enable_encrypted_rtp_header_extensions
-              ? webrtc::RtpExtension::kPreferEncryptedExtension
-              : webrtc::RtpExtension::kDiscardEncryptedExtension),
-      demuxer_criteria_(mid),
+              ? RtpExtension::kPreferEncryptedExtension
+              : RtpExtension::kDiscardEncryptedExtension),
+      mid_(std::string(mid)),
+      last_recv_params_(media_type == MediaType::VIDEO
+                            ? ReceiverParamsVariant(VideoReceiverParameters())
+                            : ReceiverParamsVariant(AudioReceiverParameters())),
+      last_send_params_(media_type == MediaType::VIDEO
+                            ? SenderParamsVariant(VideoSenderParameters())
+                            : SenderParamsVariant(AudioSenderParameter())),
+      media_type_(media_type),
       ssrc_generator_(ssrc_generator) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
-  RTC_DCHECK(media_send_channel_impl_);
-  RTC_DCHECK(media_receive_channel_impl_);
+  RTC_DCHECK(media_send_channel_);
+  RTC_DCHECK(media_receive_channel_);
   RTC_DCHECK(ssrc_generator_);
   RTC_DLOG(LS_INFO) << "Created channel: " << ToString();
 }
@@ -144,53 +216,58 @@ BaseChannel::~BaseChannel() {
   TRACE_EVENT0("webrtc", "BaseChannel::~BaseChannel");
   RTC_DCHECK_RUN_ON(worker_thread_);
 
+  DisableMedia_w();
+
   // Eats any outstanding messages or packets.
   alive_->SetNotAlive();
-  // The media channel is destroyed at the end of the destructor, since it
-  // is a std::unique_ptr. The transport channel (rtp_transport) must outlive
-  // the media channel.
+  // The channel must be disconnected from the transport before destruction.
+  RTC_DCHECK(rtp_transport_ == nullptr);
 }
 
 std::string BaseChannel::ToString() const {
-  return StringFormat(
-      "{mid: %s, media_type: %s}", mid().c_str(),
-      MediaTypeToString(media_send_channel_impl_->media_type()).c_str());
+  return (StringBuilder() << "{mid: " << mid() << ", media_type: "
+                          << media_send_channel_->media_type() << "}")
+      .Release();
 }
 
-bool BaseChannel::ConnectToRtpTransport_n() {
-  RTC_DCHECK(rtp_transport_);
+bool BaseChannel::ConnectToRtpTransport_n(RtpTransportInternal* rtp_transport) {
+  RTC_DCHECK(!rtp_transport_);
+  RTC_DCHECK(rtp_transport);
   RTC_DCHECK(media_send_channel());
 
   // We don't need to call OnDemuxerCriteriaUpdatePending/Complete because
   // there's no previous criteria to worry about.
-  if (!rtp_transport_->RegisterRtpDemuxerSink(demuxer_criteria_, this)) {
+  RtpDemuxerCriteria criteria = demuxer_criteria();
+  if (!rtp_transport->RegisterRtpDemuxerSink(criteria, this)) {
     return false;
   }
-  rtp_transport_->SignalReadyToSend.connect(
-      this, &BaseChannel::OnTransportReadyToSend);
-  rtp_transport_->SignalNetworkRouteChanged.connect(
-      this, &BaseChannel::OnNetworkRouteChanged);
-  rtp_transport_->SignalWritableState.connect(this,
-                                              &BaseChannel::OnWritableState);
-  rtp_transport_->SignalSentPacket.connect(this,
-                                           &BaseChannel::SignalSentPacket_n);
+  rtp_transport_ = rtp_transport;
+  rtp_transport_->SubscribeReadyToSend(
+      this, [this](bool ready) { OnTransportReadyToSend(ready); });
+  rtp_transport_->SubscribeWritableState(
+      this, [this](bool state) { OnWritableState(state); });
+  rtp_transport_->SubscribeSentPacket(
+      this,
+      [this](const SentPacketInfo& packet) { SignalSentPacket_n(packet); });
   return true;
 }
 
-void BaseChannel::DisconnectFromRtpTransport_n() {
+void BaseChannel::DisconnectFromRtpTransport_n(bool permanent_teardown) {
   RTC_DCHECK(rtp_transport_);
   RTC_DCHECK(media_send_channel());
   rtp_transport_->UnregisterRtpDemuxerSink(this);
-  rtp_transport_->SignalReadyToSend.disconnect(this);
-  rtp_transport_->SignalNetworkRouteChanged.disconnect(this);
-  rtp_transport_->SignalWritableState.disconnect(this);
-  rtp_transport_->SignalSentPacket.disconnect(this);
+  rtp_transport_->UnsubscribeReadyToSend(this);
+  rtp_transport_->UnsubscribeWritableState(this);
+  rtp_transport_->UnsubscribeSentPacket(this);
   rtp_transport_ = nullptr;
   media_send_channel()->SetInterface(nullptr);
+  if (permanent_teardown) {
+    media_receive_channel()->ClearReceiveSinks_n(std::nullopt);
+  }
   media_receive_channel()->SetInterface(nullptr);
 }
 
-bool BaseChannel::SetRtpTransport(webrtc::RtpTransportInternal* rtp_transport) {
+bool BaseChannel::SetRtpTransport(RtpTransportInternal* rtp_transport) {
   TRACE_EVENT0("webrtc", "BaseChannel::SetRtpTransport");
   RTC_DCHECK_RUN_ON(network_thread());
   if (rtp_transport == rtp_transport_) {
@@ -198,36 +275,36 @@ bool BaseChannel::SetRtpTransport(webrtc::RtpTransportInternal* rtp_transport) {
   }
 
   if (rtp_transport_) {
-    DisconnectFromRtpTransport_n();
-    // Clear the cached header extensions on the worker.
-    worker_thread_->PostTask(SafeTask(alive_, [this] {
-      RTC_DCHECK_RUN_ON(worker_thread());
-      rtp_header_extensions_.clear();
-    }));
+    DisconnectFromRtpTransport_n(rtp_transport == nullptr);
   }
 
-  rtp_transport_ = rtp_transport;
-  if (rtp_transport_) {
-    if (!ConnectToRtpTransport_n()) {
-      return false;
-    }
+  RTC_DCHECK(!rtp_transport_);
 
-    RTC_DCHECK(!media_send_channel()->HasNetworkInterface());
-    RTC_DCHECK(!media_receive_channel()->HasNetworkInterface());
-    media_send_channel()->SetInterface(this);
-    media_receive_channel()->SetInterface(this);
+  if (!rtp_transport) {
+    return true;  // We're done.
+  }
 
-    media_send_channel()->OnReadyToSend(rtp_transport_->IsReadyToSend());
-    UpdateWritableState_n();
+  if (!ConnectToRtpTransport_n(rtp_transport)) {
+    RTC_DCHECK(!rtp_transport_);
+    return false;
+  }
 
-    // Set the cached socket options.
-    for (const auto& pair : socket_options_) {
-      rtp_transport_->SetRtpOption(pair.first, pair.second);
-    }
-    if (!rtp_transport_->rtcp_mux_enabled()) {
-      for (const auto& pair : rtcp_socket_options_) {
-        rtp_transport_->SetRtcpOption(pair.first, pair.second);
-      }
+  RTC_DCHECK_EQ(rtp_transport_, rtp_transport);
+
+  RTC_DCHECK(!media_send_channel()->HasNetworkInterface());
+  media_send_channel()->SetInterface(this);
+  media_receive_channel()->SetInterface(this);
+
+  media_send_channel()->OnReadyToSend(rtp_transport_->IsReadyToSend());
+  UpdateWritableState_n();
+
+  // Set the cached socket options.
+  for (const auto& pair : socket_options_) {
+    rtp_transport_->SetRtpOption(pair.first, pair.second);
+  }
+  if (!rtp_transport_->rtcp_mux_enabled()) {
+    for (const auto& pair : rtcp_socket_options_) {
+      rtp_transport_->SetRtcpOption(pair.first, pair.second);
     }
   }
 
@@ -255,67 +332,60 @@ void BaseChannel::Enable(bool enable) {
   }));
 }
 
-bool BaseChannel::SetLocalContent(const MediaContentDescription* content,
-                                  SdpType type,
-                                  std::string& error_desc) {
+void BaseChannel::EnableSframe() {
+  RTC_DCHECK_RUN_ON(signaling_thread());
+
+  worker_thread_->PostTask(SafeTask(alive_, [this] {
+    RTC_DCHECK_RUN_ON(worker_thread());
+    media_send_channel()->EnableSframe();
+    media_receive_channel()->EnableSframe();
+  }));
+}
+
+RTCError BaseChannel::SetLocalContent(const MediaContentDescription* content,
+                                      SdpType type) {
   RTC_DCHECK_RUN_ON(worker_thread());
   TRACE_EVENT0("webrtc", "BaseChannel::SetLocalContent");
-  return SetLocalContent_w(content, type, error_desc);
+  return SetLocalContent_w(content, type);
 }
 
-bool BaseChannel::SetRemoteContent(const MediaContentDescription* content,
-                                   SdpType type,
-                                   std::string& error_desc) {
+RTCError BaseChannel::SetRemoteContent(const MediaContentDescription* content,
+                                       SdpType type) {
   RTC_DCHECK_RUN_ON(worker_thread());
   TRACE_EVENT0("webrtc", "BaseChannel::SetRemoteContent");
-  return SetRemoteContent_w(content, type, error_desc);
-}
-
-bool BaseChannel::SetPayloadTypeDemuxingEnabled(bool enabled) {
-  // TODO(bugs.webrtc.org/11993): The demuxer state needs to be managed on the
-  // network thread. At the moment there's a workaround for inconsistent state
-  // between the worker and network thread because of this (see
-  // OnDemuxerCriteriaUpdatePending elsewhere in this file) and
-  // SetPayloadTypeDemuxingEnabled_w has a BlockingCall over to the network
-  // thread to apply state updates.
-  RTC_DCHECK_RUN_ON(worker_thread());
-  TRACE_EVENT0("webrtc", "BaseChannel::SetPayloadTypeDemuxingEnabled");
-  return SetPayloadTypeDemuxingEnabled_w(enabled);
+  return SetRemoteContent_w(content, type);
 }
 
 bool BaseChannel::IsReadyToSendMedia_w() const {
   // Send outgoing data if we are enabled, have local and remote content,
   // and we have had some form of connectivity.
   return enabled_ &&
-         webrtc::RtpTransceiverDirectionHasRecv(remote_content_direction_) &&
-         webrtc::RtpTransceiverDirectionHasSend(local_content_direction_) &&
+         RtpTransceiverDirectionHasRecv(remote_content_direction_) &&
+         RtpTransceiverDirectionHasSend(local_content_direction_) &&
          was_ever_writable_;
 }
 
-bool BaseChannel::SendPacket(rtc::CopyOnWriteBuffer* packet,
-                             const rtc::PacketOptions& options) {
+bool BaseChannel::SendPacket(CopyOnWriteBuffer* packet,
+                             const AsyncSocketPacketOptions& options) {
   return SendPacket(false, packet, options);
 }
 
-bool BaseChannel::SendRtcp(rtc::CopyOnWriteBuffer* packet,
-                           const rtc::PacketOptions& options) {
+bool BaseChannel::SendRtcp(CopyOnWriteBuffer* packet,
+                           const AsyncSocketPacketOptions& options) {
   return SendPacket(true, packet, options);
 }
 
-int BaseChannel::SetOption(SocketType type,
-                           rtc::Socket::Option opt,
-                           int value) {
+int BaseChannel::SetOption(SocketType type, Socket::Option opt, int value) {
   RTC_DCHECK_RUN_ON(network_thread());
   RTC_DCHECK(network_initialized());
   RTC_DCHECK(rtp_transport_);
   switch (type) {
     case ST_RTP:
-      socket_options_.push_back(
-          std::pair<rtc::Socket::Option, int>(opt, value));
+      socket_options_.push_back(std::pair<Socket::Option, int>(opt, value));
       return rtp_transport_->SetRtpOption(opt, value);
     case ST_RTCP:
       rtcp_socket_options_.push_back(
-          std::pair<rtc::Socket::Option, int>(opt, value));
+          std::pair<Socket::Option, int>(opt, value));
       return rtp_transport_->SetRtcpOption(opt, value);
   }
   return -1;
@@ -331,39 +401,6 @@ void BaseChannel::OnWritableState(bool writable) {
   }
 }
 
-void BaseChannel::OnNetworkRouteChanged(
-    absl::optional<rtc::NetworkRoute> network_route) {
-  RTC_DCHECK_RUN_ON(network_thread());
-  RTC_DCHECK(network_initialized());
-
-  RTC_LOG(LS_INFO) << "Network route changed for " << ToString();
-
-  rtc::NetworkRoute new_route;
-  if (network_route) {
-    new_route = *(network_route);
-  }
-  // Note: When the RTCP-muxing is not enabled, RTCP transport and RTP transport
-  // use the same transport name and MediaChannel::OnNetworkRouteChanged cannot
-  // work correctly. Intentionally leave it broken to simplify the code and
-  // encourage the users to stop using non-muxing RTCP.
-  media_send_channel()->OnNetworkRouteChanged(transport_name(), new_route);
-  media_receive_channel()->OnNetworkRouteChanged(transport_name(), new_route);
-}
-
-void BaseChannel::SetFirstPacketReceivedCallback(
-    std::function<void()> callback) {
-  RTC_DCHECK_RUN_ON(network_thread());
-  RTC_DCHECK(!on_first_packet_received_ || !callback);
-
-  // TODO(bugs.webrtc.org/11992): Rename SetFirstPacketReceivedCallback to
-  // something that indicates network thread initialization/uninitialization and
-  // call Init_n() / Deinit_n() respectively.
-  // if (!callback)
-  //   Deinit_n();
-
-  on_first_packet_received_ = std::move(callback);
-}
-
 void BaseChannel::OnTransportReadyToSend(bool ready) {
   RTC_DCHECK_RUN_ON(network_thread());
   RTC_DCHECK(network_initialized());
@@ -371,8 +408,8 @@ void BaseChannel::OnTransportReadyToSend(bool ready) {
 }
 
 bool BaseChannel::SendPacket(bool rtcp,
-                             rtc::CopyOnWriteBuffer* packet,
-                             const rtc::PacketOptions& options) {
+                             CopyOnWriteBuffer* packet,
+                             const AsyncSocketPacketOptions& options) {
   RTC_DCHECK_RUN_ON(network_thread());
   RTC_DCHECK(network_initialized());
   TRACE_EVENT0("webrtc", "BaseChannel::SendPacket");
@@ -412,18 +449,18 @@ bool BaseChannel::SendPacket(bool rtcp,
                          << ".";
   }
 
+  if (on_first_packet_sent_ && options.info_signaled_after_sent.is_media) {
+    std::move(on_first_packet_sent_)();
+    on_first_packet_sent_ = nullptr;
+  }
+
   return rtcp ? rtp_transport_->SendRtcpPacket(packet, options, PF_SRTP_BYPASS)
               : rtp_transport_->SendRtpPacket(packet, options, PF_SRTP_BYPASS);
 }
 
-void BaseChannel::OnRtpPacket(const webrtc::RtpPacketReceived& parsed_packet) {
+void BaseChannel::OnRtpPacket(const RtpPacketReceived& parsed_packet) {
   RTC_DCHECK_RUN_ON(network_thread());
   RTC_DCHECK(network_initialized());
-
-  if (on_first_packet_received_) {
-    on_first_packet_received_();
-    on_first_packet_received_ = nullptr;
-  }
 
   if (!srtp_active() && srtp_required_) {
     // Our session description indicates that SRTP is required, but we got a
@@ -442,77 +479,132 @@ void BaseChannel::OnRtpPacket(const webrtc::RtpPacketReceived& parsed_packet) {
                         << ToString();
     return;
   }
+  if (on_packet_received_n_) {
+    on_packet_received_n_(parsed_packet);
+  }
   media_receive_channel()->OnPacketReceived(parsed_packet);
 }
 
-bool BaseChannel::MaybeUpdateDemuxerAndRtpExtensions_w(
+RTCError BaseChannel::MaybeUpdateDemuxerAndRtpExtensions_w(
     bool update_demuxer,
-    absl::optional<RtpHeaderExtensions> extensions,
-    std::string& error_desc) {
-  if (extensions) {
-    if (rtp_header_extensions_ == extensions) {
-      extensions.reset();  // No need to update header extensions.
-    } else {
-      rtp_header_extensions_ = *extensions;
-    }
+    std::optional<flat_set<uint8_t>> payload_types,
+    const RtpHeaderExtensions& extensions,
+    std::optional<flat_set<uint32_t>> ssrcs) {
+  const bool pending_update =
+      update_demuxer || payload_types.has_value() || ssrcs.has_value();
+  if (pending_update) {
+    media_receive_channel()->OnDemuxerCriteriaUpdatePending();
   }
-
-  if (!update_demuxer && !extensions)
-    return true;  // No update needed.
+  absl::Cleanup cleanup = [this, pending_update] {
+    if (pending_update) {
+      media_receive_channel()->OnDemuxerCriteriaUpdateComplete();
+    }
+  };
 
   // TODO(bugs.webrtc.org/13536): See if we can do this asynchronously.
-
-  if (update_demuxer)
-    media_receive_channel()->OnDemuxerCriteriaUpdatePending();
-
-  bool success = network_thread()->BlockingCall([&]() mutable {
+  RTCError error = network_thread()->BlockingCall([&]() -> RTCError {
     RTC_DCHECK_RUN_ON(network_thread());
-    // NOTE: This doesn't take the BUNDLE case in account meaning the RTP header
-    // extension maps are not merged when BUNDLE is enabled. This is fine
-    // because the ID for MID should be consistent among all the RTP transports.
-    if (extensions)
-      rtp_transport_->UpdateRtpHeaderExtensionMap(*extensions);
+    RTCError error =
+        rtp_transport_
+            ? rtp_transport_->RegisterRtpHeaderExtensionMap(mid(), extensions)
+            : (RTCError::InvalidState() << "No transport assigned.");
+    if (!error.ok()) {
+      error.string_builder() << " (mid=" << mid() << ")";
+      return RTC_LOG_ERROR(error);
+    }
+
+    if (payload_types) {
+      if (payload_types_ != *payload_types) {
+        payload_types_ = std::move(*payload_types);
+        update_demuxer = true;
+      }
+    }
+
+    if (ssrcs) {
+      if (ssrcs_ != *ssrcs) {
+        ssrcs_ = std::move(*ssrcs);
+        update_demuxer = true;
+      }
+    }
 
     if (!update_demuxer)
-      return true;
+      return RTCError::OK();
 
-    if (!rtp_transport_->RegisterRtpDemuxerSink(demuxer_criteria_, this)) {
-      error_desc =
-          StringFormat("Failed to apply demuxer criteria for '%s': '%s'.",
-                       mid().c_str(), demuxer_criteria_.ToString().c_str());
-      return false;
+    RtpDemuxerCriteria criteria = demuxer_criteria();
+    if (!rtp_transport_->RegisterRtpDemuxerSink(criteria, this)) {
+      return RTCError::InvalidParameter()
+             << "Failed to apply demuxer criteria for '" << mid() << "': '"
+             << criteria.ToString() << "'.";
     }
-    return true;
+    return RTCError::OK();
   });
 
-  if (update_demuxer)
-    media_receive_channel()->OnDemuxerCriteriaUpdateComplete();
-
-  return success;
+  return error;
 }
 
-bool BaseChannel::RegisterRtpDemuxerSink_w() {
-  media_receive_channel()->OnDemuxerCriteriaUpdatePending();
-  // Copy demuxer criteria, since they're a worker-thread variable
-  // and we want to pass them to the network thread
-  bool ret = network_thread_->BlockingCall(
-      [this, demuxer_criteria = demuxer_criteria_] {
-        RTC_DCHECK_RUN_ON(network_thread());
-        if (!rtp_transport_) {
-          // Transport was disconnected before attempting to update the
-          // criteria. This can happen while setting the remote description.
-          // See chromium:1295469 for an example.
-          return false;
-        }
-        // Note that RegisterRtpDemuxerSink first unregisters the sink if
-        // already registered. So this will change the state of the class
-        // whether the call succeeds or not.
-        return rtp_transport_->RegisterRtpDemuxerSink(demuxer_criteria, this);
-      });
+bool BaseChannel::RegisterRtpDemuxerSink_w(
+    const MediaContentDescription* content,
+    std::vector<uint32_t> removed_ssrcs) {
+  bool clear_payload_types = false;
+  if (!RtpTransceiverDirectionHasSend(content->direction())) {
+    RTC_DLOG(LS_VERBOSE)
+        << "RegisterRtpDemuxerSink_w: remote side will not send "
+           "- disable payload type demuxing for "
+        << ToString();
+    clear_payload_types = true;
+  }
 
-  media_receive_channel()->OnDemuxerCriteriaUpdateComplete();
+  flat_set<uint32_t> ssrcs;
+  for (const StreamParams& new_stream : content->streams()) {
+    ssrcs.insert(new_stream.ssrcs.begin(), new_stream.ssrcs.end());
+  }
+
+  bool ret = network_thread_->BlockingCall([&] {
+    RTC_DCHECK_RUN_ON(network_thread());
+    if (!rtp_transport_) {
+      // Transport was disconnected before attempting to update the
+      // criteria. This can happen while setting the remote description.
+      // See chromium:1295469 for an example.
+      return false;
+    }
+
+    if (!removed_ssrcs.empty()) {
+      media_receive_channel()->ClearReceiveSinks_n(std::move(removed_ssrcs));
+    }
+
+    bool needs_re_registration = false;
+
+    if (clear_payload_types && !payload_types_.empty()) {
+      payload_types_.clear();
+      needs_re_registration = true;
+    }
+
+    if (ssrcs_ != ssrcs) {
+      ssrcs_ = std::move(ssrcs);
+      needs_re_registration = true;
+    }
+    media_receive_channel()->SetReceiveSsrcs_n(ssrcs_);
+
+    if (!needs_re_registration) {
+      return true;
+    }
+
+    // Note that RegisterRtpDemuxerSink first unregisters the sink if
+    // already registered. So this will change the state of the class
+    // whether the call succeeds or not.
+    RtpDemuxerCriteria criteria = demuxer_criteria();
+    return rtp_transport_->RegisterRtpDemuxerSink(criteria, this);
+  });
 
   return ret;
+}
+
+RtpDemuxerCriteria BaseChannel::demuxer_criteria() const {
+  RTC_DCHECK_RUN_ON(network_thread());
+  RtpDemuxerCriteria criteria(mid_);
+  criteria.payload_types() = payload_types_;
+  criteria.ssrcs() = ssrcs_;
+  return criteria;
 }
 
 void BaseChannel::EnableMedia_w() {
@@ -531,6 +623,258 @@ void BaseChannel::DisableMedia_w() {
   RTC_LOG(LS_INFO) << "Channel disabled: " << ToString();
   enabled_ = false;
   UpdateMediaSendRecvState_w();
+}
+
+void BaseChannel::UpdateMediaSendRecvState_w() {
+  RTC_DCHECK_DISALLOW_THREAD_BLOCKING_CALLS();
+  bool receive =
+      enabled() && RtpTransceiverDirectionHasRecv(local_content_direction());
+  media_receive_channel()->SetReceive(receive);
+
+  bool send = IsReadyToSendMedia_w();
+  media_send_channel()->SetSend(send);
+
+  RTC_LOG(LS_INFO) << "Changing state, recv=" << receive << " send=" << send
+                   << " for " << ToString();
+}
+
+RTCError BaseChannel::SetLocalContent_w(const MediaContentDescription* content,
+                                        SdpType type) {
+  TRACE_EVENT0("webrtc", "BaseChannel::SetLocalContent_w");
+  RTC_DLOG(LS_INFO) << "Setting local description for " << ToString();
+
+  RtpHeaderExtensions header_extensions =
+      GetDeduplicatedRtpHeaderExtensions(content->rtp_header_extensions());
+
+  std::optional<flat_set<uint8_t>> payload_types;
+  if (RtpTransceiverDirectionHasRecv(content->direction())) {
+    payload_types.emplace();
+    for (const Codec& codec : content->codecs()) {
+      payload_types->insert(codec.id);
+    }
+  }
+
+  RTCError error = MaybeUpdateDemuxerAndRtpExtensions_w(
+      /*update_demuxer=*/false, std::move(payload_types), header_extensions,
+      /*ssrcs=*/std::nullopt);
+  if (!error.ok()) {
+    return error;
+  }
+
+  RTC_LOG_THREAD_BLOCK_COUNT();
+
+  media_send_channel()->SetExtmapAllowMixed(content->extmap_allow_mixed());
+
+  if (media_type_ == MediaType::VIDEO) {
+    VideoReceiverParameters recv_params =
+        std::get<VideoReceiverParameters>(last_recv_params_);
+    MediaChannelParametersFromMediaDescription(
+        content, header_extensions,
+        RtpTransceiverDirectionHasRecv(content->direction()), &recv_params);
+    recv_params.mid = mid();
+
+    VideoSenderParameters send_params;
+    if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
+      send_params = std::get<VideoSenderParameters>(last_send_params_);
+      send_params.extensions = header_extensions;
+      send_params.extmap_allow_mixed = content->extmap_allow_mixed();
+
+      error = MaybeIgnorePacketization(recv_params, send_params);
+      if (!error.ok())
+        return error;
+    }
+
+    if (!video_media_receive_channel()->SetReceiverParameters(recv_params)) {
+      StringBuilder sb;
+      sb << "Failed to set local video description recv parameters for "
+            "m-section with mid='"
+         << mid() << "'.";
+      error = RTCError::InvalidParameter(sb.Release());
+      return error;
+    }
+    last_recv_params_ = std::move(recv_params);
+
+    if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
+      if (!video_media_send_channel()->SetSenderParameters(send_params)) {
+        StringBuilder sb;
+        sb << "Failed to set send parameters for m-section with mid='" << mid()
+           << "'.";
+        error = RTCError::InvalidParameter(sb.Release());
+        return error;
+      }
+      last_send_params_ = std::move(send_params);
+    }
+  } else {
+    // Set the MID before UpdateLocalStreams_w() adds send streams, so that
+    // they're created with it. The send parameters, which also carry the MID,
+    // are only applied here for answers.
+    voice_media_send_channel()->SetMid(mid());
+
+    AudioReceiverParameters recv_params =
+        std::get<AudioReceiverParameters>(last_recv_params_);
+    MediaChannelParametersFromMediaDescription(
+        content, header_extensions,
+        RtpTransceiverDirectionHasRecv(content->direction()), &recv_params);
+    recv_params.mid = mid();
+
+    AudioSenderParameter send_params;
+    if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
+      send_params = std::get<AudioSenderParameter>(last_send_params_);
+      send_params.extensions = header_extensions;
+      send_params.extmap_allow_mixed = content->extmap_allow_mixed();
+    }
+
+    if (!voice_media_receive_channel()->SetReceiverParameters(recv_params)) {
+      StringBuilder sb;
+      sb << "Failed to set local audio description recv parameters for "
+            "m-section with mid='"
+         << mid() << "'.";
+      error = RTCError::InvalidParameter(sb.Release());
+      return error;
+    }
+    last_recv_params_ = std::move(recv_params);
+
+    if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
+      if (!voice_media_send_channel()->SetSenderParameters(send_params)) {
+        StringBuilder sb;
+        sb << "Failed to set send parameters for m-section with mid='" << mid()
+           << "'.";
+        error = RTCError::InvalidParameter(sb.Release());
+        return error;
+      }
+      last_send_params_ = std::move(send_params);
+    }
+  }
+
+  error = UpdateLocalStreams_w(content->streams(), type);
+  if (!error.ok()) {
+    return error;
+  }
+
+  set_local_content_direction(content->direction());
+  UpdateMediaSendRecvState_w();
+
+  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(0);
+
+  return RTCError::OK();
+}
+
+RTCError BaseChannel::SetRemoteContent_w(const MediaContentDescription* content,
+                                         SdpType type) {
+  TRACE_EVENT0("webrtc", "BaseChannel::SetRemoteContent_w");
+  RTC_LOG(LS_INFO) << "Setting remote description for " << ToString();
+
+  RtpHeaderExtensions header_extensions =
+      GetDeduplicatedRtpHeaderExtensions(content->rtp_header_extensions());
+
+  RTCError error = MaybeUpdateDemuxerAndRtpExtensions_w(
+      /*update_demuxer=*/false, /*payload_types=*/std::nullopt,
+      header_extensions, /*ssrcs=*/std::nullopt);
+  if (!error.ok()) {
+    return error;
+  }
+
+  RTC_LOG_THREAD_BLOCK_COUNT();
+
+  if (media_type_ == MediaType::VIDEO) {
+    VideoSenderParameters send_params =
+        std::get<VideoSenderParameters>(last_send_params_);
+    RtpSendParametersFromMediaDescription(content, extensions_filter(),
+                                          &send_params);
+    send_params.mid = mid();
+    send_params.conference_mode = content->conference_mode();
+
+    VideoReceiverParameters recv_params;
+    if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
+      recv_params = std::get<VideoReceiverParameters>(last_recv_params_);
+      recv_params.extensions = send_params.extensions;
+      recv_params.rtcp.reduced_size = send_params.rtcp.reduced_size;
+
+      error = MaybeIgnorePacketization(send_params, recv_params);
+      if (!error.ok())
+        return error;
+    }
+
+    if (!video_media_send_channel()->SetSenderParameters(send_params)) {
+      StringBuilder sb;
+      sb << "Failed to set remote video description send parameters for "
+            "m-section with mid='"
+         << mid() << "'.";
+      return RTCError::InvalidParameter(sb.Release());
+    }
+    last_send_params_ = std::move(send_params);
+
+    if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
+      if (!video_media_receive_channel()->SetReceiverParameters(recv_params)) {
+        StringBuilder sb;
+        sb << "Failed to set recv parameters for m-section with mid='" << mid()
+           << "'.";
+        return RTCError::InvalidParameter(sb.Release());
+      }
+      last_recv_params_ = std::move(recv_params);
+    }
+  } else {
+    AudioSenderParameter send_params =
+        std::get<AudioSenderParameter>(last_send_params_);
+    RtpSendParametersFromMediaDescription(content, extensions_filter(),
+                                          &send_params);
+    send_params.mid = mid();
+
+    AudioReceiverParameters recv_params;
+    if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
+      recv_params = std::get<AudioReceiverParameters>(last_recv_params_);
+      recv_params.extensions = send_params.extensions;
+    }
+
+    if (!voice_media_send_channel()->SetSenderParameters(send_params)) {
+      StringBuilder sb;
+      sb << "Failed to set remote audio description send parameters for "
+            "m-section with mid='"
+         << mid() << "'.";
+      return RTCError::InvalidParameter(sb.Release());
+    }
+    last_send_params_ = std::move(send_params);
+
+    if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
+      if (!voice_media_receive_channel()->SetReceiverParameters(recv_params)) {
+        StringBuilder sb;
+        sb << "Failed to set recv parameters for m-section with mid='" << mid()
+           << "'.";
+        return RTCError::InvalidParameter(sb.Release());
+      }
+      last_recv_params_ = std::move(recv_params);
+    }
+  }
+
+  // Non-sender RTT (RRTR/DLRR) is signaled either by the standard
+  // a=rtcp-xr:rcvr-rtt or by the legacy non-standard a=rtcp-fb:<pt> rrtr.
+  const bool receive_non_sender_rtt =
+      content->receive_non_sender_rtt() ||
+      absl::c_any_of(content->codecs(),
+                     [](const Codec& codec) { return HasRrtr(codec); });
+
+  if (media_type_ == MediaType::AUDIO) {
+    voice_media_receive_channel()->SetRtcpMode(content->rtcp_reduced_size()
+                                                   ? RtcpMode::kReducedSize
+                                                   : RtcpMode::kCompound);
+    voice_media_receive_channel()->SetReceiveNackEnabled(
+        voice_media_send_channel()->SenderNackEnabled());
+    voice_media_receive_channel()->SetReceiveNonSenderRttEnabled(
+        receive_non_sender_rtt);
+  }
+
+  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(0);
+
+  if (media_type_ == MediaType::VIDEO) {
+    video_media_receive_channel()->SetReceiveNonSenderRttEnabled(
+        receive_non_sender_rtt);
+  }
+
+  error = UpdateRemoteStreams_w(content, type);
+
+  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(1);
+
+  return error;
 }
 
 void BaseChannel::UpdateWritableState_n() {
@@ -572,50 +916,10 @@ void BaseChannel::ChannelNotWritable_n() {
   RTC_LOG(LS_INFO) << "Channel not writable (" << ToString() << ")";
 }
 
-bool BaseChannel::SetPayloadTypeDemuxingEnabled_w(bool enabled) {
-  RTC_LOG_THREAD_BLOCK_COUNT();
-
-  if (enabled == payload_type_demuxing_enabled_) {
-    return true;
-  }
-
-  payload_type_demuxing_enabled_ = enabled;
-
-  bool config_changed = false;
-
-  if (!enabled) {
-    // TODO(crbug.com/11477): This will remove *all* unsignaled streams (those
-    // without an explicitly signaled SSRC), which may include streams that
-    // were matched to this channel by MID or RID. Ideally we'd remove only the
-    // streams that were matched based on payload type alone, but currently
-    // there is no straightforward way to identify those streams.
-    media_receive_channel()->ResetUnsignaledRecvStream();
-    if (!demuxer_criteria_.payload_types().empty()) {
-      config_changed = true;
-      demuxer_criteria_.payload_types().clear();
-    }
-  } else if (!payload_types_.empty()) {
-    for (const auto& type : payload_types_) {
-      if (demuxer_criteria_.payload_types().insert(type).second) {
-        config_changed = true;
-      }
-    }
-  } else {
-    RTC_DCHECK(demuxer_criteria_.payload_types().empty());
-  }
-
-  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(0);
-
-  if (!config_changed)
-    return true;
-
-  // Note: This synchronously hops to the network thread.
-  return RegisterRtpDemuxerSink_w();
-}
-
-bool BaseChannel::UpdateLocalStreams_w(const std::vector<StreamParams>& streams,
-                                       SdpType type,
-                                       std::string& error_desc) {
+RTCError BaseChannel::UpdateLocalStreams_w(
+    const std::vector<StreamParams>& streams,
+    SdpType type) {
+  RTC_DCHECK_DISALLOW_THREAD_BLOCKING_CALLS();
   // In the case of RIDs (where SSRCs are not negotiated), this method will
   // generate an SSRC for each layer in StreamParams. That representation will
   // be stored internally in `local_streams_`.
@@ -628,18 +932,16 @@ bool BaseChannel::UpdateLocalStreams_w(const std::vector<StreamParams>& streams,
   // in which niether SSRCs or RIDs are negotiated.
 
   // Check for streams that have been removed.
-  bool ret = true;
   for (const StreamParams& old_stream : local_streams_) {
     if (!old_stream.has_ssrcs() ||
         GetStream(streams, StreamFinder(&old_stream))) {
       continue;
     }
     if (!media_send_channel()->RemoveSendStream(old_stream.first_ssrc())) {
-      error_desc = StringFormat(
-          "Failed to remove send stream with ssrc %u from m-section with "
-          "mid='%s'.",
-          old_stream.first_ssrc(), mid().c_str());
-      ret = false;
+      return RTCError::InvalidParameter()
+             << "Failed to remove send stream with ssrc "
+             << old_stream.first_ssrc() << " from m-section with mid='" << mid()
+             << "'.";
     }
   }
   // Check for new streams.
@@ -661,12 +963,10 @@ bool BaseChannel::UpdateLocalStreams_w(const std::vector<StreamParams>& streams,
 
     RTC_DCHECK(new_stream.has_ssrcs() || new_stream.has_rids());
     if (new_stream.has_ssrcs() && new_stream.has_rids()) {
-      error_desc = StringFormat(
-          "Failed to add send stream: %u into m-section with mid='%s'. Stream "
-          "has both SSRCs and RIDs.",
-          new_stream.first_ssrc(), mid().c_str());
-      ret = false;
-      continue;
+      return RTCError::InvalidParameter()
+             << "Failed to add send stream: " << new_stream.first_ssrc()
+             << " into m-section with mid='" << mid()
+             << "'. Stream has both SSRCs and RIDs.";
     }
 
     // At this point we use the legacy simulcast group in StreamParams to
@@ -678,72 +978,84 @@ bool BaseChannel::UpdateLocalStreams_w(const std::vector<StreamParams>& streams,
     }
 
     if (media_send_channel()->AddSendStream(new_stream)) {
-      RTC_LOG(LS_INFO) << "Add send stream ssrc: " << new_stream.ssrcs[0]
+      RTC_LOG(LS_INFO) << "Add send stream ssrc: " << new_stream.first_ssrc()
                        << " into " << ToString();
-      // Must also tell the corresponding receive stream to listen for
-      // RRs coming in on the new stream's SSRC
-      if (all_streams.size() == 1) {
-        if (!media_receive_channel()->SetLocalSsrc(new_stream)) {
-          error_desc = StringFormat(
-              "Failed to set local ssrc: %u into m-section with mid='%s'",
-              new_stream.first_ssrc(), mid().c_str());
-          ret = false;
-        }
-      }
     } else {
-      error_desc = StringFormat(
-          "Failed to add send stream ssrc: %u into m-section with mid='%s'",
-          new_stream.first_ssrc(), mid().c_str());
-      ret = false;
+      return RTCError::InvalidParameter()
+             << "Failed to add send stream ssrc: " << new_stream.first_ssrc()
+             << " into m-section with mid='" << mid() << "'";
     }
   }
-  local_streams_ = all_streams;
-  return ret;
+  local_streams_ = std::move(all_streams);
+  return RTCError::OK();
 }
 
-bool BaseChannel::UpdateRemoteStreams_w(const MediaContentDescription* content,
-                                        SdpType type,
-                                        std::string& error_desc) {
+RTCError BaseChannel::UpdateRemoteStreams_w(
+    const MediaContentDescription* content,
+    SdpType type) {
   RTC_LOG_THREAD_BLOCK_COUNT();
-  bool needs_re_registration = false;
-  if (!webrtc::RtpTransceiverDirectionHasSend(content->direction())) {
-    RTC_DLOG(LS_VERBOSE) << "UpdateRemoteStreams_w: remote side will not send "
-                            "- disable payload type demuxing for "
-                         << ToString();
-    if (ClearHandledPayloadTypes()) {
-      needs_re_registration = payload_type_demuxing_enabled_;
-    }
-  }
+  media_receive_channel()->OnDemuxerCriteriaUpdatePending();
+  absl::Cleanup cleanup = [this] {
+    media_receive_channel()->OnDemuxerCriteriaUpdateComplete();
+  };
 
   const std::vector<StreamParams>& streams = content->streams();
   const bool new_has_unsignaled_ssrcs = HasStreamWithNoSsrcs(streams);
   const bool old_has_unsignaled_ssrcs = HasStreamWithNoSsrcs(remote_streams_);
 
   // Check for streams that have been removed.
+  std::vector<uint32_t> removed_ssrcs;
+  bool reset_unsignaled_streams = false;
   for (const StreamParams& old_stream : remote_streams_) {
     // If we no longer have an unsignaled stream, we would like to remove
     // the unsignaled stream params that are cached.
     if (!old_stream.has_ssrcs() && !new_has_unsignaled_ssrcs) {
-      media_receive_channel()->ResetUnsignaledRecvStream();
-      RTC_LOG(LS_INFO) << "Reset unsignaled remote stream for " << ToString()
-                       << ".";
+      if (!reset_unsignaled_streams) {
+        reset_unsignaled_streams = true;
+        std::vector<uint32_t> unsignaled =
+            media_receive_channel()->GetUnsignaledSsrcs();
+        removed_ssrcs.insert(removed_ssrcs.end(), unsignaled.begin(),
+                             unsignaled.end());
+        RTC_LOG(LS_INFO) << "Reset unsignaled remote stream for " << ToString()
+                         << ".";
+      }
     } else if (old_stream.has_ssrcs() &&
                !GetStreamBySsrc(streams, old_stream.first_ssrc())) {
+      removed_ssrcs.push_back(old_stream.first_ssrc());
+    }
+  }
+
+  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(0);
+
+  // Re-register the sink to update after changing the demuxer criteria first.
+  if (!RegisterRtpDemuxerSink_w(content, std::move(removed_ssrcs))) {
+    return RTCError::InvalidParameter()
+           << "Failed to set up audio demuxing for mid='" << mid() << "'.";
+  }
+
+  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(1);
+
+  if (reset_unsignaled_streams) {
+    media_receive_channel()->ResetUnsignaledRecvStream();
+  }
+
+  // Now remove the old streams on the worker thread.
+  for (const StreamParams& old_stream : remote_streams_) {
+    if (old_stream.has_ssrcs() &&
+        !GetStreamBySsrc(streams, old_stream.first_ssrc())) {
       if (media_receive_channel()->RemoveRecvStream(old_stream.first_ssrc())) {
         RTC_LOG(LS_INFO) << "Remove remote ssrc: " << old_stream.first_ssrc()
                          << " from " << ToString() << ".";
       } else {
-        error_desc = StringFormat(
-            "Failed to remove remote stream with ssrc %u from m-section with "
-            "mid='%s'.",
-            old_stream.first_ssrc(), mid().c_str());
-        return false;
+        return RTCError::InvalidParameter()
+               << "Failed to remove remote stream with ssrc "
+               << old_stream.first_ssrc() << " from m-section with mid='"
+               << mid() << "'.";
       }
     }
   }
 
   // Check for new streams.
-  webrtc::flat_set<uint32_t> ssrcs;
   for (const StreamParams& new_stream : streams) {
     // We allow a StreamParams with an empty list of SSRCs, in which case the
     // MediaChannel will cache the parameters and use them for any unsignaled
@@ -757,31 +1069,14 @@ bool BaseChannel::UpdateRemoteStreams_w(const MediaContentDescription* content,
                                  : "unsignaled")
                          << " to " << ToString();
       } else {
-        error_desc =
-            StringFormat("Failed to add remote stream ssrc: %s to %s",
-                         new_stream.has_ssrcs()
-                             ? std::to_string(new_stream.first_ssrc()).c_str()
-                             : "unsignaled",
-                         ToString().c_str());
-        return false;
+        return RTCError::InvalidParameter()
+               << "Failed to add remote stream ssrc: "
+               << (new_stream.has_ssrcs()
+                       ? std::to_string(new_stream.first_ssrc())
+                       : "unsignaled")
+               << " to " << ToString();
       }
     }
-    // Update the receiving SSRCs.
-    ssrcs.insert(new_stream.ssrcs.begin(), new_stream.ssrcs.end());
-  }
-
-  if (demuxer_criteria_.ssrcs() != ssrcs) {
-    demuxer_criteria_.ssrcs() = std::move(ssrcs);
-    needs_re_registration = true;
-  }
-
-  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(0);
-
-  // Re-register the sink to update after changing the demuxer criteria.
-  if (needs_re_registration && !RegisterRtpDemuxerSink_w()) {
-    error_desc = StringFormat("Failed to set up audio demuxing for mid='%s'.",
-                              mid().c_str());
-    return false;
   }
 
   remote_streams_ = streams;
@@ -791,371 +1086,19 @@ bool BaseChannel::UpdateRemoteStreams_w(const MediaContentDescription* content,
 
   RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(1);
 
-  return true;
+  return RTCError::OK();
 }
 
 RtpHeaderExtensions BaseChannel::GetDeduplicatedRtpHeaderExtensions(
     const RtpHeaderExtensions& extensions) {
-  return webrtc::RtpExtension::DeduplicateHeaderExtensions(extensions,
-                                                           extensions_filter_);
+  return RtpExtension::DeduplicateHeaderExtensions(extensions,
+                                                   extensions_filter_);
 }
 
-bool BaseChannel::MaybeAddHandledPayloadType(int payload_type) {
-  bool demuxer_criteria_modified = false;
-  if (payload_type_demuxing_enabled_) {
-    demuxer_criteria_modified = demuxer_criteria_.payload_types()
-                                    .insert(static_cast<uint8_t>(payload_type))
-                                    .second;
-  }
-  // Even if payload type demuxing is currently disabled, we need to remember
-  // the payload types in case it's re-enabled later.
-  payload_types_.insert(static_cast<uint8_t>(payload_type));
-  return demuxer_criteria_modified;
-}
-
-bool BaseChannel::ClearHandledPayloadTypes() {
-  const bool was_empty = demuxer_criteria_.payload_types().empty();
-  demuxer_criteria_.payload_types().clear();
-  payload_types_.clear();
-  return !was_empty;
-}
-
-void BaseChannel::SignalSentPacket_n(const rtc::SentPacket& sent_packet) {
+void BaseChannel::SignalSentPacket_n(const SentPacketInfo& sent_packet) {
   RTC_DCHECK_RUN_ON(network_thread());
   RTC_DCHECK(network_initialized());
   media_send_channel()->OnPacketSent(sent_packet);
 }
 
-VoiceChannel::VoiceChannel(
-    rtc::Thread* worker_thread,
-    rtc::Thread* network_thread,
-    rtc::Thread* signaling_thread,
-    std::unique_ptr<VoiceMediaChannel> media_send_channel_impl,
-    std::unique_ptr<VoiceMediaChannel> media_receive_channel_impl,
-    absl::string_view mid,
-    bool srtp_required,
-    webrtc::CryptoOptions crypto_options,
-    UniqueRandomIdGenerator* ssrc_generator)
-    : BaseChannel(worker_thread,
-                  network_thread,
-                  signaling_thread,
-                  std::move(media_send_channel_impl),
-                  std::move(media_receive_channel_impl),
-                  mid,
-                  srtp_required,
-                  crypto_options,
-                  ssrc_generator),
-      send_channel_(media_send_channel_impl_->AsVoiceChannel()),
-      receive_channel_(media_receive_channel_impl_->AsVoiceChannel()) {}
-
-VoiceChannel::~VoiceChannel() {
-  TRACE_EVENT0("webrtc", "VoiceChannel::~VoiceChannel");
-  // this can't be done in the base class, since it calls a virtual
-  DisableMedia_w();
-}
-
-void VoiceChannel::UpdateMediaSendRecvState_w() {
-  // Render incoming data if we're the active call, and we have the local
-  // content. We receive data on the default channel and multiplexed streams.
-  bool ready_to_receive = enabled() && webrtc::RtpTransceiverDirectionHasRecv(
-                                           local_content_direction());
-  media_receive_channel()->SetPlayout(ready_to_receive);
-
-  // Send outgoing data if we're the active call, we have the remote content,
-  // and we have had some form of connectivity.
-  bool send = IsReadyToSendMedia_w();
-  media_send_channel()->SetSend(send);
-
-  RTC_LOG(LS_INFO) << "Changing voice state, recv=" << ready_to_receive
-                   << " send=" << send << " for " << ToString();
-}
-
-bool VoiceChannel::SetLocalContent_w(const MediaContentDescription* content,
-                                     SdpType type,
-                                     std::string& error_desc) {
-  TRACE_EVENT0("webrtc", "VoiceChannel::SetLocalContent_w");
-  RTC_DLOG(LS_INFO) << "Setting local voice description for " << ToString();
-
-  RTC_LOG_THREAD_BLOCK_COUNT();
-
-  RtpHeaderExtensions header_extensions =
-      GetDeduplicatedRtpHeaderExtensions(content->rtp_header_extensions());
-  bool update_header_extensions = true;
-  media_send_channel()->SetExtmapAllowMixed(content->extmap_allow_mixed());
-
-  AudioRecvParameters recv_params = last_recv_params_;
-  RtpParametersFromMediaDescription(
-      content->as_audio(), header_extensions,
-      webrtc::RtpTransceiverDirectionHasRecv(content->direction()),
-      &recv_params);
-
-  if (!media_receive_channel()->SetRecvParameters(recv_params)) {
-    error_desc = StringFormat(
-        "Failed to set local audio description recv parameters for m-section "
-        "with mid='%s'.",
-        mid().c_str());
-    return false;
-  }
-
-  bool criteria_modified = false;
-  if (webrtc::RtpTransceiverDirectionHasRecv(content->direction())) {
-    for (const AudioCodec& codec : content->as_audio()->codecs()) {
-      if (MaybeAddHandledPayloadType(codec.id)) {
-        criteria_modified = true;
-      }
-    }
-  }
-
-  last_recv_params_ = recv_params;
-
-  if (!UpdateLocalStreams_w(content->as_audio()->streams(), type, error_desc)) {
-    RTC_DCHECK(!error_desc.empty());
-    return false;
-  }
-
-  set_local_content_direction(content->direction());
-  UpdateMediaSendRecvState_w();
-
-  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(0);
-
-  bool success = MaybeUpdateDemuxerAndRtpExtensions_w(
-      criteria_modified,
-      update_header_extensions
-          ? absl::optional<RtpHeaderExtensions>(std::move(header_extensions))
-          : absl::nullopt,
-      error_desc);
-
-  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(1);
-
-  return success;
-}
-
-bool VoiceChannel::SetRemoteContent_w(const MediaContentDescription* content,
-                                      SdpType type,
-                                      std::string& error_desc) {
-  TRACE_EVENT0("webrtc", "VoiceChannel::SetRemoteContent_w");
-  RTC_LOG(LS_INFO) << "Setting remote voice description for " << ToString();
-
-  AudioSendParameters send_params = last_send_params_;
-  RtpSendParametersFromMediaDescription(content->as_audio(),
-                                        extensions_filter(), &send_params);
-  send_params.mid = mid();
-
-  bool parameters_applied =
-      media_send_channel()->SetSendParameters(send_params);
-  if (!parameters_applied) {
-    error_desc = StringFormat(
-        "Failed to set remote audio description send parameters for m-section "
-        "with mid='%s'.",
-        mid().c_str());
-    return false;
-  }
-  // Update Receive channel based on Send channel's codec information.
-  // TODO(bugs.webrtc.org/14911): This is silly. Stop doing it.
-  media_receive_channel()->SetReceiveNackEnabled(
-      media_send_channel()->SenderNackEnabled());
-  media_receive_channel()->SetReceiveNonSenderRttEnabled(
-      media_send_channel()->SenderNonSenderRttEnabled());
-  last_send_params_ = send_params;
-
-  return UpdateRemoteStreams_w(content, type, error_desc);
-}
-
-VideoChannel::VideoChannel(
-    rtc::Thread* worker_thread,
-    rtc::Thread* network_thread,
-    rtc::Thread* signaling_thread,
-    std::unique_ptr<VideoMediaChannel> media_send_channel_impl,
-    std::unique_ptr<VideoMediaChannel> media_receive_channel_impl,
-    absl::string_view mid,
-    bool srtp_required,
-    webrtc::CryptoOptions crypto_options,
-    UniqueRandomIdGenerator* ssrc_generator)
-    : BaseChannel(worker_thread,
-                  network_thread,
-                  signaling_thread,
-                  std::move(media_send_channel_impl),
-                  std::move(media_receive_channel_impl),
-                  mid,
-                  srtp_required,
-                  crypto_options,
-                  ssrc_generator),
-      send_channel_(media_send_channel_impl_->AsVideoChannel()),
-      receive_channel_(media_receive_channel_impl_->AsVideoChannel()) {}
-
-VideoChannel::~VideoChannel() {
-  TRACE_EVENT0("webrtc", "VideoChannel::~VideoChannel");
-  // this can't be done in the base class, since it calls a virtual
-  DisableMedia_w();
-}
-
-void VideoChannel::UpdateMediaSendRecvState_w() {
-  // Send outgoing data if we're the active call, we have the remote content,
-  // and we have had some form of connectivity.
-  bool send = IsReadyToSendMedia_w();
-  media_send_channel()->SetSend(send);
-  RTC_LOG(LS_INFO) << "Changing video state, send=" << send << " for "
-                   << ToString();
-}
-
-bool VideoChannel::SetLocalContent_w(const MediaContentDescription* content,
-                                     SdpType type,
-                                     std::string& error_desc) {
-  TRACE_EVENT0("webrtc", "VideoChannel::SetLocalContent_w");
-  RTC_DLOG(LS_INFO) << "Setting local video description for " << ToString();
-
-  RTC_LOG_THREAD_BLOCK_COUNT();
-
-  RtpHeaderExtensions header_extensions =
-      GetDeduplicatedRtpHeaderExtensions(content->rtp_header_extensions());
-  bool update_header_extensions = true;
-  media_send_channel()->SetExtmapAllowMixed(content->extmap_allow_mixed());
-
-  VideoRecvParameters recv_params = last_recv_params_;
-
-  RtpParametersFromMediaDescription(
-      content->as_video(), header_extensions,
-      webrtc::RtpTransceiverDirectionHasRecv(content->direction()),
-      &recv_params);
-
-  VideoSendParameters send_params = last_send_params_;
-
-  bool needs_send_params_update = false;
-  if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
-    for (auto& send_codec : send_params.codecs) {
-      auto* recv_codec = FindMatchingCodec(recv_params.codecs, send_codec);
-      if (recv_codec) {
-        if (!recv_codec->packetization && send_codec.packetization) {
-          send_codec.packetization.reset();
-          needs_send_params_update = true;
-        } else if (recv_codec->packetization != send_codec.packetization) {
-          error_desc = StringFormat(
-              "Failed to set local answer due to invalid codec packetization "
-              "specified in m-section with mid='%s'.",
-              mid().c_str());
-          return false;
-        }
-      }
-    }
-  }
-
-  if (!media_receive_channel()->SetRecvParameters(recv_params)) {
-    error_desc = StringFormat(
-        "Failed to set local video description recv parameters for m-section "
-        "with mid='%s'.",
-        mid().c_str());
-    return false;
-  }
-
-  bool criteria_modified = false;
-  if (webrtc::RtpTransceiverDirectionHasRecv(content->direction())) {
-    for (const VideoCodec& codec : content->as_video()->codecs()) {
-      if (MaybeAddHandledPayloadType(codec.id))
-        criteria_modified = true;
-    }
-  }
-
-  last_recv_params_ = recv_params;
-
-  if (needs_send_params_update) {
-    if (!media_send_channel()->SetSendParameters(send_params)) {
-      error_desc = StringFormat(
-          "Failed to set send parameters for m-section with mid='%s'.",
-          mid().c_str());
-      return false;
-    }
-    // adjust receive streams based on send codec
-    media_receive_channel()->SetReceiverFeedbackParameters(
-        media_send_channel()->SendCodecHasLntf(),
-        media_send_channel()->SendCodecHasNack(),
-        media_send_channel()->SendCodecRtcpMode(),
-        media_send_channel()->SendCodecRtxTime());
-    last_send_params_ = send_params;
-  }
-
-  if (!UpdateLocalStreams_w(content->as_video()->streams(), type, error_desc)) {
-    RTC_DCHECK(!error_desc.empty());
-    return false;
-  }
-
-  set_local_content_direction(content->direction());
-  UpdateMediaSendRecvState_w();
-
-  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(0);
-
-  bool success = MaybeUpdateDemuxerAndRtpExtensions_w(
-      criteria_modified,
-      update_header_extensions
-          ? absl::optional<RtpHeaderExtensions>(std::move(header_extensions))
-          : absl::nullopt,
-      error_desc);
-
-  RTC_DCHECK_BLOCK_COUNT_NO_MORE_THAN(1);
-
-  return success;
-}
-
-bool VideoChannel::SetRemoteContent_w(const MediaContentDescription* content,
-                                      SdpType type,
-                                      std::string& error_desc) {
-  TRACE_EVENT0("webrtc", "VideoChannel::SetRemoteContent_w");
-  RTC_LOG(LS_INFO) << "Setting remote video description for " << ToString();
-
-  const VideoContentDescription* video = content->as_video();
-
-  VideoSendParameters send_params = last_send_params_;
-  RtpSendParametersFromMediaDescription(video, extensions_filter(),
-                                        &send_params);
-  send_params.mid = mid();
-  send_params.conference_mode = video->conference_mode();
-
-  VideoRecvParameters recv_params = last_recv_params_;
-
-  bool needs_recv_params_update = false;
-  if (type == SdpType::kAnswer || type == SdpType::kPrAnswer) {
-    for (auto& recv_codec : recv_params.codecs) {
-      auto* send_codec = FindMatchingCodec(send_params.codecs, recv_codec);
-      if (send_codec) {
-        if (!send_codec->packetization && recv_codec.packetization) {
-          recv_codec.packetization.reset();
-          needs_recv_params_update = true;
-        } else if (send_codec->packetization != recv_codec.packetization) {
-          error_desc = StringFormat(
-              "Failed to set remote answer due to invalid codec packetization "
-              "specifid in m-section with mid='%s'.",
-              mid().c_str());
-          return false;
-        }
-      }
-    }
-  }
-
-  if (!media_send_channel()->SetSendParameters(send_params)) {
-    error_desc = StringFormat(
-        "Failed to set remote video description send parameters for m-section "
-        "with mid='%s'.",
-        mid().c_str());
-    return false;
-  }
-  // adjust receive streams based on send codec
-  media_receive_channel()->SetReceiverFeedbackParameters(
-      media_send_channel()->SendCodecHasLntf(),
-      media_send_channel()->SendCodecHasNack(),
-      media_send_channel()->SendCodecRtcpMode(),
-      media_send_channel()->SendCodecRtxTime());
-  last_send_params_ = send_params;
-
-  if (needs_recv_params_update) {
-    if (!media_receive_channel()->SetRecvParameters(recv_params)) {
-      error_desc = StringFormat(
-          "Failed to set recv parameters for m-section with mid='%s'.",
-          mid().c_str());
-      return false;
-    }
-    last_recv_params_ = recv_params;
-  }
-
-  return UpdateRemoteStreams_w(content, type, error_desc);
-}
-
-}  // namespace cricket
+}  // namespace webrtc

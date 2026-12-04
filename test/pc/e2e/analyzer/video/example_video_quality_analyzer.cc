@@ -10,28 +10,36 @@
 
 #include "test/pc/e2e/analyzer/video/example_video_quality_analyzer.h"
 
-#include "api/array_view.h"
+#include <cstdint>
+#include <span>
+#include <string>
+
+#include "absl/strings/string_view.h"
+#include "api/video/encoded_image.h"
+#include "api/video/video_frame.h"
+#include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/synchronization/mutex.h"
 
 namespace webrtc {
 
 ExampleVideoQualityAnalyzer::ExampleVideoQualityAnalyzer() = default;
 ExampleVideoQualityAnalyzer::~ExampleVideoQualityAnalyzer() = default;
 
-void ExampleVideoQualityAnalyzer::Start(
-    std::string test_case_name,
-    rtc::ArrayView<const std::string> peer_names,
-    int max_threads_count) {}
+void ExampleVideoQualityAnalyzer::Start(std::string test_case_name,
+                                        std::span<const std::string> peer_names,
+                                        int max_threads_count) {}
 
 uint16_t ExampleVideoQualityAnalyzer::OnFrameCaptured(
     absl::string_view peer_name,
     const std::string& stream_label,
-    const webrtc::VideoFrame& frame) {
+    const VideoFrame& frame) {
   MutexLock lock(&lock_);
   uint16_t frame_id = next_frame_id_++;
   if (frame_id == VideoFrame::kNotSetId) {
     frame_id = next_frame_id_++;
   }
+  stream_label_to_peer_name_[stream_label] = std::string(peer_name);
   auto it = frames_in_flight_.find(frame_id);
   if (it == frames_in_flight_.end()) {
     frames_in_flight_.insert(frame_id);
@@ -50,9 +58,8 @@ uint16_t ExampleVideoQualityAnalyzer::OnFrameCaptured(
   return frame_id;
 }
 
-void ExampleVideoQualityAnalyzer::OnFramePreEncode(
-    absl::string_view peer_name,
-    const webrtc::VideoFrame& frame) {
+void ExampleVideoQualityAnalyzer::OnFramePreEncode(absl::string_view peer_name,
+                                                   const VideoFrame& frame) {
   MutexLock lock(&lock_);
   ++frames_pre_encoded_;
 }
@@ -60,16 +67,14 @@ void ExampleVideoQualityAnalyzer::OnFramePreEncode(
 void ExampleVideoQualityAnalyzer::OnFrameEncoded(
     absl::string_view peer_name,
     uint16_t frame_id,
-    const webrtc::EncodedImage& encoded_image,
+    const EncodedImage& encoded_image,
     const EncoderStats& stats,
     bool discarded) {
   MutexLock lock(&lock_);
   ++frames_encoded_;
 }
 
-void ExampleVideoQualityAnalyzer::OnFrameDropped(
-    absl::string_view peer_name,
-    webrtc::EncodedImageCallback::DropReason reason) {
+void ExampleVideoQualityAnalyzer::OnFrameDropped(absl::string_view peer_name) {
   RTC_LOG(LS_INFO) << "Frame dropped by encoder";
   MutexLock lock(&lock_);
   ++frames_dropped_;
@@ -78,31 +83,28 @@ void ExampleVideoQualityAnalyzer::OnFrameDropped(
 void ExampleVideoQualityAnalyzer::OnFramePreDecode(
     absl::string_view peer_name,
     uint16_t frame_id,
-    const webrtc::EncodedImage& encoded_image) {
+    const EncodedImage& encoded_image) {
   MutexLock lock(&lock_);
   ++frames_received_;
 }
 
-void ExampleVideoQualityAnalyzer::OnFrameDecoded(
-    absl::string_view peer_name,
-    const webrtc::VideoFrame& frame,
-    const DecoderStats& stats) {
+void ExampleVideoQualityAnalyzer::OnFrameDecoded(absl::string_view peer_name,
+                                                 const VideoFrame& frame,
+                                                 const DecoderStats& stats) {
   MutexLock lock(&lock_);
   ++frames_decoded_;
 }
 
-void ExampleVideoQualityAnalyzer::OnFrameRendered(
-    absl::string_view peer_name,
-    const webrtc::VideoFrame& frame) {
+void ExampleVideoQualityAnalyzer::OnFrameRendered(absl::string_view peer_name,
+                                                  const VideoFrame& frame) {
   MutexLock lock(&lock_);
   frames_in_flight_.erase(frame.id());
   ++frames_rendered_;
 }
 
-void ExampleVideoQualityAnalyzer::OnEncoderError(
-    absl::string_view peer_name,
-    const webrtc::VideoFrame& frame,
-    int32_t error_code) {
+void ExampleVideoQualityAnalyzer::OnEncoderError(absl::string_view peer_name,
+                                                 const VideoFrame& frame,
+                                                 int32_t error_code) {
   RTC_LOG(LS_ERROR) << "Failed to encode frame " << frame.id()
                     << ". Code: " << error_code;
 }
@@ -128,6 +130,15 @@ std::string ExampleVideoQualityAnalyzer::GetStreamLabel(uint16_t frame_id) {
   RTC_DCHECK(it != frames_to_stream_label_.end())
       << "Unknown frame_id=" << frame_id;
   return it->second;
+}
+
+std::string ExampleVideoQualityAnalyzer::GetSenderPeerName(
+    uint16_t frame_id) const {
+  MutexLock lock(&lock_);
+  auto it = frames_to_stream_label_.find(frame_id);
+  RTC_DCHECK(it != frames_to_stream_label_.end())
+      << "Unknown frame_id=" << frame_id;
+  return stream_label_to_peer_name_.at(it->second);
 }
 
 uint64_t ExampleVideoQualityAnalyzer::frames_captured() const {

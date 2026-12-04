@@ -11,90 +11,113 @@
 #ifndef PC_SCTP_DATA_CHANNEL_H_
 #define PC_SCTP_DATA_CHANNEL_H_
 
-#include <stdint.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <memory>
-#include <set>
+#include <optional>
 #include <string>
 
-#include "absl/types/optional.h"
+#include "absl/base/nullability.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/strings/string_view.h"
 #include "api/data_channel_interface.h"
 #include "api/priority.h"
 #include "api/rtc_error.h"
 #include "api/scoped_refptr.h"
+#include "api/sctp_transport_interface.h"
+#include "api/sequence_checker.h"
+#include "api/task_queue/pending_task_safety_flag.h"
 #include "api/transport/data_channel_transport_interface.h"
-#include "media/base/media_channel.h"
 #include "pc/data_channel_utils.h"
+#include "pc/sctp_utils.h"
+#include "rtc_base/checks.h"
+#include "rtc_base/containers/flat_set.h"
 #include "rtc_base/copy_on_write_buffer.h"
 #include "rtc_base/ssl_stream_adapter.h"  // For SSLRole
-#include "rtc_base/third_party/sigslot/sigslot.h"
+#include "rtc_base/system/no_unique_address.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/thread_annotations.h"
+#include "rtc_base/weak_ptr.h"
 
 namespace webrtc {
 
 class SctpDataChannel;
 
-// TODO(deadbeef): Get rid of this and have SctpDataChannel depend on
-// SctpTransportInternal (pure virtual SctpTransport interface) instead.
+// Interface that acts as a bridge from the data channel to the transport.
+// All methods in this interface need to be invoked on the network thread.
 class SctpDataChannelControllerInterface {
  public:
   // Sends the data to the transport.
-  virtual bool SendData(int sid,
-                        const SendDataParams& params,
-                        const rtc::CopyOnWriteBuffer& payload,
-                        cricket::SendDataResult* result) = 0;
-  // Connects to the transport signals.
-  virtual bool ConnectDataChannel(SctpDataChannel* data_channel) = 0;
-  // Disconnects from the transport signals.
-  virtual void DisconnectDataChannel(SctpDataChannel* data_channel) = 0;
+  virtual RTCError SendData(StreamId sid,
+                            const SendDataParams& params,
+                            const CopyOnWriteBuffer& payload) = 0;
   // Adds the data channel SID to the transport for SCTP.
-  virtual void AddSctpDataStream(int sid) = 0;
+  virtual RTCError AddSctpDataStream(StreamId sid, PriorityValue priority) = 0;
   // Begins the closing procedure by sending an outgoing stream reset. Still
   // need to wait for callbacks to tell when this completes.
-  virtual void RemoveSctpDataStream(int sid) = 0;
-  // Returns true if the transport channel is ready to send data.
-  virtual bool ReadyToSendData() const = 0;
+  virtual void RemoveSctpDataStream(StreamId sid) = 0;
+  // Notifies the controller of state changes.
+  virtual void OnChannelStateChanged(SctpDataChannel* data_channel,
+                                     DataChannelInterface::DataState state) = 0;
+  virtual size_t buffered_amount(StreamId sid) const = 0;
+  virtual size_t buffered_amount_low_threshold(StreamId sid) const = 0;
+  virtual void SetBufferedAmountLowThreshold(StreamId sid, size_t bytes) = 0;
 
  protected:
   virtual ~SctpDataChannelControllerInterface() {}
 };
 
-// TODO(tommi): Change to not inherit from DataChannelInit but to have it as
-// a const member. Block access to the 'id' member since it cannot be const.
 struct InternalDataChannelInit : public DataChannelInit {
   enum OpenHandshakeRole { kOpener, kAcker, kNone };
   // The default role is kOpener because the default `negotiated` is false.
   InternalDataChannelInit() : open_handshake_role(kOpener) {}
   explicit InternalDataChannelInit(const DataChannelInit& base);
+
+  // Does basic validation to determine if a data channel instance can be
+  // constructed using the configuration.
+  bool IsValid() const;
+
   OpenHandshakeRole open_handshake_role;
+  // Optional fallback or backup flag from PC that's used for non-prenegotiated
+  // stream ids in situations where we cannot determine the SSL role from the
+  // transport for purposes of generating a stream ID.
+  // See: https://www.rfc-editor.org/rfc/rfc8832.html#name-protocol-overview
+  std::optional<SSLRole> fallback_ssl_role;
 };
 
 // Helper class to allocate unique IDs for SCTP DataChannels.
 class SctpSidAllocator {
  public:
+  SctpSidAllocator() = default;
+  void SetMaxSid(int max_sid) {
+    RTC_DCHECK_RUN_ON(&sequence_checker_);
+    RTC_DCHECK(max_sid >= 0 && max_sid <= max_sid_)
+        << "max_sid can only be decreased, and can't be negative: changing from"
+        << max_sid_ << " to " << max_sid;
+    max_sid_ = max_sid;
+  }
   // Gets the first unused odd/even id based on the DTLS role. If `role` is
   // SSL_CLIENT, the allocated id starts from 0 and takes even numbers;
   // otherwise, the id starts from 1 and takes odd numbers.
-  // Returns false if no ID can be allocated.
-  bool AllocateSid(rtc::SSLRole role, int* sid);
+  // If a `StreamId` cannot be allocated, `std::nullopt` is returned.
+  std::optional<StreamId> AllocateSid(SSLRole role);
 
   // Attempts to reserve a specific sid. Returns false if it's unavailable.
-  bool ReserveSid(int sid);
+  bool ReserveSid(StreamId sid);
 
   // Indicates that `sid` isn't in use any more, and is thus available again.
-  void ReleaseSid(int sid);
+  void ReleaseSid(StreamId sid);
 
  private:
-  // Checks if `sid` is available to be assigned to a new SCTP data channel.
-  bool IsSidAvailable(int sid) const;
-
-  std::set<int> used_sids_;
+  int max_sid_ RTC_GUARDED_BY(&sequence_checker_) = kMaxSctpSid;
+  flat_set<StreamId> used_sids_ RTC_GUARDED_BY(&sequence_checker_);
+  RTC_NO_UNIQUE_ADDRESS SequenceChecker sequence_checker_{
+      SequenceChecker::kDetached};
 };
 
 // SctpDataChannel is an implementation of the DataChannelInterface based on
 // SctpTransport. It provides an implementation of unreliable or
-// reliabledata channels.
+// reliable data channels.
 
 // DataChannel states:
 // kConnecting: The channel has been created the transport might not yet be
@@ -116,53 +139,41 @@ class SctpSidAllocator {
 // 5. Bob sends outgoing stream reset.
 // 6. Alice receives incoming reset, Bob receives acknowledgement. Both receive
 //    OnClosingProcedureComplete callback and transition to kClosed.
-class SctpDataChannel : public DataChannelInterface,
-                        public sigslot::has_slots<> {
+class SctpDataChannel : public DataChannelInterface {
  public:
-  static rtc::scoped_refptr<SctpDataChannel> Create(
-      SctpDataChannelControllerInterface* controller,
-      const std::string& label,
+  // The `controller_safety` flag is used for the ObserverAdapter callback proxy
+  // which delivers callbacks on the `signaling_thread` but must not deliver
+  // such callbacks after the peerconnection has been closed. The data
+  // controller will update the flag when closed, which will cancel any pending
+  // event notifications.
+  static absl_nonnull scoped_refptr<SctpDataChannel> Create(
+      WeakPtr<SctpDataChannelControllerInterface> controller,
+      absl::string_view label,
+      bool connected_to_transport,
       const InternalDataChannelInit& config,
-      rtc::Thread* signaling_thread,
-      rtc::Thread* network_thread);
+      std::optional<int> max_message_size,
+      scoped_refptr<PendingTaskSafetyFlag> controller_safety,
+      Thread* signaling_thread,
+      Thread* network_thread);
 
   // Instantiates an API proxy for a SctpDataChannel instance that will be
   // handed out to external callers.
-  static rtc::scoped_refptr<DataChannelInterface> CreateProxy(
-      rtc::scoped_refptr<SctpDataChannel> channel);
-
-  // Invalidate the link to the controller (DataChannelController);
-  void DetachFromController();
+  static absl_nonnull scoped_refptr<DataChannelInterface> CreateProxy(
+      scoped_refptr<SctpDataChannel> channel);
 
   void RegisterObserver(DataChannelObserver* observer) override;
   void UnregisterObserver() override;
 
-  std::string label() const override { return label_; }
+  std::string label() const override;
   bool reliable() const override;
-  bool ordered() const override { return config_.ordered; }
-  // Backwards compatible accessors
-  uint16_t maxRetransmitTime() const override {
-    return config_.maxRetransmitTime ? *config_.maxRetransmitTime
-                                     : static_cast<uint16_t>(-1);
-  }
-  uint16_t maxRetransmits() const override {
-    return config_.maxRetransmits ? *config_.maxRetransmits
-                                  : static_cast<uint16_t>(-1);
-  }
-  absl::optional<int> maxPacketLifeTime() const override {
-    return config_.maxRetransmitTime;
-  }
-  absl::optional<int> maxRetransmitsOpt() const override {
-    return config_.maxRetransmits;
-  }
-  std::string protocol() const override { return config_.protocol; }
-  bool negotiated() const override { return config_.negotiated; }
-  int id() const override { return config_.id; }
-  Priority priority() const override {
-    return config_.priority ? *config_.priority : Priority::kLow;
-  }
+  bool ordered() const override;
 
-  virtual int internal_id() const { return internal_id_; }
+  std::optional<int> maxPacketLifeTime() const override;
+  std::optional<int> maxRetransmitsOpt() const override;
+  std::string protocol() const override;
+  bool negotiated() const override;
+  int id() const override;
+  PriorityValue priority() const override;
 
   uint64_t buffered_amount() const override;
   void Close() override;
@@ -173,6 +184,8 @@ class SctpDataChannel : public DataChannelInterface,
   uint32_t messages_received() const override;
   uint64_t bytes_received() const override;
   bool Send(const DataBuffer& buffer) override;
+  void SendAsync(DataBuffer buffer,
+                 absl::AnyInvocable<void(RTCError) &&> on_complete) override;
 
   // Close immediately, ignoring any queued data or closing procedure.
   // This is called when the underlying SctpTransport is being destroyed.
@@ -181,44 +194,52 @@ class SctpDataChannel : public DataChannelInterface,
   // Specializations of CloseAbruptlyWithError
   void CloseAbruptlyWithDataChannelFailure(const std::string& message);
 
-  // Slots for controller to connect signals to.
-  //
-  // TODO(deadbeef): Make these private once we're hooking up signals ourselves,
-  // instead of relying on SctpDataChannelControllerInterface.
-
   // Called when the SctpTransport's ready to use. That can happen when we've
   // finished negotiation, or if the channel was created after negotiation has
   // already finished.
-  void OnTransportReady(bool writable);
+  void OnTransportReady();
+  // Posts a call to `OnTransportReady()` to the network thread. The call is
+  // dropped if, by the time the task runs, the channel isn't connected to the
+  // transport or has been closed. Can be called on any thread.
+  void PostOnTransportReady();
 
-  void OnDataReceived(const cricket::ReceiveDataParams& params,
-                      const rtc::CopyOnWriteBuffer& payload);
+  void OnDataReceived(DataMessageType type, const CopyOnWriteBuffer& payload);
 
   // Sets the SCTP sid and adds to transport layer if not set yet. Should only
   // be called once.
-  void SetSctpSid(int sid);
+  void SetSctpSid_n(StreamId sid);
+
   // The remote side started the closing procedure by resetting its outgoing
   // stream (our incoming stream). Sets state to kClosing.
-  void OnClosingProcedureStartedRemotely(int sid);
+  void OnClosingProcedureStartedRemotely();
   // The closing procedure is complete; both incoming and outgoing stream
   // resets are done and the channel can transition to kClosed. Called
   // asynchronously after RemoveSctpDataStream.
-  void OnClosingProcedureComplete(int sid);
+  void OnClosingProcedureComplete();
   // Called when the transport channel is created.
-  // Only needs to be called for SCTP data channels.
   void OnTransportChannelCreated();
   // Called when the transport channel is unusable.
   // This method makes sure the DataChannel is disconnected and changes state
   // to kClosed.
   void OnTransportChannelClosed(RTCError error);
+  // Called when the amount of data buffered to be sent falls to or below the
+  // threshold set when calling `SetBufferedAmountLowThreshold`.
+  void OnBufferedAmountLow();
+  // Called when the data channel's max-message-size has changed as a result
+  // of SDP negotiation.
+  void OnMaxMessageSize(int max_message_size);
 
   DataChannelStats GetStats() const;
 
-  // Emitted when state transitions to kOpen.
-  sigslot::signal1<DataChannelInterface*> SignalOpened;
-  // Emitted when state transitions to kClosed.
-  // This signal can be used to tell when the channel's sid is free.
-  sigslot::signal1<DataChannelInterface*> SignalClosed;
+  // Returns a unique identifier that's guaranteed to always be available,
+  // doesn't change throughout SctpDataChannel's lifetime and is used for
+  // stats purposes (see also `GetStats()`).
+  int internal_id() const { return internal_id_; }
+
+  std::optional<StreamId> sid_n() const {
+    RTC_DCHECK_RUN_ON(network_thread_);
+    return id_n_;
+  }
 
   // Reset the allocator for internal ID values for testing, so that
   // the internal IDs generated are predictable. Test only.
@@ -226,13 +247,33 @@ class SctpDataChannel : public DataChannelInterface,
 
  protected:
   SctpDataChannel(const InternalDataChannelInit& config,
-                  SctpDataChannelControllerInterface* client,
-                  const std::string& label,
-                  rtc::Thread* signaling_thread,
-                  rtc::Thread* network_thread);
+                  WeakPtr<SctpDataChannelControllerInterface> controller,
+                  absl::string_view label,
+                  bool connected_to_transport,
+                  std::optional<int> max_message_size,
+                  scoped_refptr<PendingTaskSafetyFlag> controller_safety,
+                  Thread* signaling_thread,
+                  Thread* network_thread);
+  // The channel is deleted on the signaling thread. While the channel is open,
+  // the controller keeps it alive on the network thread and when the channel
+  // closes, the controller hands its reference over to the signaling thread.
   ~SctpDataChannel() override;
 
  private:
+  // Caches the current state on the network thread and makes a call back to the
+  // `callback` object on the signaling thread while applying the cached state
+  // to specific getter functions.
+  // This is useful when a callback to the application is needed and during that
+  // callback, it's expected that this state will be queried (e.g. the
+  // `state()`), but a thread hop should not be required for querying that
+  // state.
+  // Must be called on the network thread.
+  void CacheStateAndCallBackOnSignalingThread(
+      absl::AnyInvocable<void() &&> callback);
+
+  struct CachedState;
+  class ObserverAdapter;
+
   // The OPEN(_ACK) signaling state.
   enum HandshakeState {
     kHandshakeInit,
@@ -242,53 +283,59 @@ class SctpDataChannel : public DataChannelInterface,
     kHandshakeReady
   };
 
-  bool Init();
-  void UpdateState();
-  void SetState(DataState state);
-  void DisconnectFromTransport();
+  RTCError SendImpl(DataBuffer buffer) RTC_RUN_ON(network_thread_);
+  void UpdateState() RTC_RUN_ON(network_thread_);
+  void SetState(DataState state) RTC_RUN_ON(network_thread_);
 
-  void DeliverQueuedReceivedData();
+  void DeliverQueuedReceivedData() RTC_RUN_ON(network_thread_);
 
-  void SendQueuedDataMessages();
-  bool SendDataMessage(const DataBuffer& buffer, bool queue_if_blocked);
-  bool QueueSendDataMessage(const DataBuffer& buffer);
+  RTCError SendDataMessage(const DataBuffer& buffer, bool queue_if_blocked)
+      RTC_RUN_ON(network_thread_);
 
-  void SendQueuedControlMessages();
-  void QueueControlMessage(const rtc::CopyOnWriteBuffer& buffer);
-  bool SendControlMessage(const rtc::CopyOnWriteBuffer& buffer);
+  bool SendControlMessage(const CopyOnWriteBuffer& buffer)
+      RTC_RUN_ON(network_thread_);
 
-  rtc::Thread* const signaling_thread_;
-  rtc::Thread* const network_thread_;
+  bool connected_to_transport() const RTC_RUN_ON(network_thread_) {
+    return network_safety_->alive();
+  }
+  void MaybeSendOnBufferedAmountChanged() RTC_RUN_ON(network_thread_);
+
+  Thread* const signaling_thread_;
+  Thread* const network_thread_;
+  std::optional<StreamId> id_n_ RTC_GUARDED_BY(network_thread_) = std::nullopt;
   const int internal_id_;
   const std::string label_;
-  const InternalDataChannelInit config_;
-  DataChannelObserver* observer_ RTC_GUARDED_BY(signaling_thread_) = nullptr;
-  DataState state_ RTC_GUARDED_BY(signaling_thread_) = kConnecting;
-  RTCError error_ RTC_GUARDED_BY(signaling_thread_);
-  uint32_t messages_sent_ RTC_GUARDED_BY(signaling_thread_) = 0;
-  uint64_t bytes_sent_ RTC_GUARDED_BY(signaling_thread_) = 0;
-  uint32_t messages_received_ RTC_GUARDED_BY(signaling_thread_) = 0;
-  uint64_t bytes_received_ RTC_GUARDED_BY(signaling_thread_) = 0;
-  SctpDataChannelControllerInterface* const controller_
-      RTC_GUARDED_BY(signaling_thread_);
-  bool controller_detached_ RTC_GUARDED_BY(signaling_thread_) = false;
-  HandshakeState handshake_state_ RTC_GUARDED_BY(signaling_thread_) =
-      kHandshakeInit;
-  bool connected_to_transport_ RTC_GUARDED_BY(signaling_thread_) = false;
-  bool writable_ RTC_GUARDED_BY(signaling_thread_) = false;
-  // Did we already start the graceful SCTP closing procedure?
-  bool started_closing_procedure_ RTC_GUARDED_BY(signaling_thread_) = false;
-  // Control messages that always have to get sent out before any queued
-  // data.
-  PacketQueue queued_control_data_ RTC_GUARDED_BY(signaling_thread_);
-  PacketQueue queued_received_data_ RTC_GUARDED_BY(signaling_thread_);
-  PacketQueue queued_send_data_ RTC_GUARDED_BY(signaling_thread_);
-};
+  const std::string protocol_;
+  const std::optional<int> max_retransmit_time_;
+  const std::optional<int> max_retransmits_;
+  const std::optional<PriorityValue> priority_;
+  const bool negotiated_;
+  const bool ordered_;
+  // See the body of `MaybeSendOnBufferedAmountChanged`.
+  size_t expected_buffer_amount_ = 0;
 
-// Downcast a PeerConnectionInterface that points to a proxy object
-// to its underlying SctpDataChannel object. For testing only.
-SctpDataChannel* DowncastProxiedDataChannelInterfaceToSctpDataChannelForTesting(
-    DataChannelInterface* channel);
+  DataChannelObserver* observer_ RTC_GUARDED_BY(network_thread_) = nullptr;
+  std::unique_ptr<ObserverAdapter> observer_adapter_
+      RTC_GUARDED_BY(signaling_thread_);
+  CachedState* cached_state_ RTC_GUARDED_BY(signaling_thread_) = nullptr;
+  DataState state_ RTC_GUARDED_BY(network_thread_) = kConnecting;
+  RTCError error_ RTC_GUARDED_BY(network_thread_);
+  uint32_t messages_sent_ RTC_GUARDED_BY(network_thread_) = 0;
+  uint64_t bytes_sent_ RTC_GUARDED_BY(network_thread_) = 0;
+  uint32_t messages_received_ RTC_GUARDED_BY(network_thread_) = 0;
+  uint64_t bytes_received_ RTC_GUARDED_BY(network_thread_) = 0;
+  std::optional<int> max_message_size_ RTC_GUARDED_BY(network_thread_);
+  WeakPtr<SctpDataChannelControllerInterface> controller_
+      RTC_GUARDED_BY(network_thread_);
+  HandshakeState handshake_state_ RTC_GUARDED_BY(network_thread_) =
+      kHandshakeInit;
+  // Did we already start the graceful SCTP closing procedure?
+  bool started_closing_procedure_ RTC_GUARDED_BY(network_thread_) = false;
+  PacketQueue queued_received_data_ RTC_GUARDED_BY(network_thread_);
+  const scoped_refptr<PendingTaskSafetyFlag> network_safety_ =
+      PendingTaskSafetyFlag::CreateDetachedInactive();
+  scoped_refptr<PendingTaskSafetyFlag> controller_safety_;
+};
 
 }  // namespace webrtc
 

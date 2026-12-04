@@ -10,76 +10,90 @@
 #ifndef TEST_CALL_TEST_H_
 #define TEST_CALL_TEST_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
-#include "absl/types/optional.h"
-#include "api/array_view.h"
+#include "api/audio/audio_device.h"
+#include "api/audio/audio_processing.h"
+#include "api/audio_codecs/audio_decoder_factory.h"
+#include "api/audio_codecs/audio_encoder_factory.h"
+#include "api/call/transport.h"
+#include "api/environment/environment.h"
+#include "api/fec_controller.h"
+#include "api/field_trials.h"
+#include "api/media_types.h"
+#include "api/network_state_predictor.h"
 #include "api/rtc_event_log/rtc_event_log.h"
+#include "api/rtp_parameters.h"
+#include "api/scoped_refptr.h"
 #include "api/task_queue/task_queue_base.h"
-#include "api/task_queue/task_queue_factory.h"
 #include "api/test/simulated_network.h"
+#include "api/test/time_controller.h"
 #include "api/test/video/function_video_decoder_factory.h"
 #include "api/test/video/function_video_encoder_factory.h"
+#include "api/transport/bitrate_settings.h"
+#include "api/transport/network_control.h"
 #include "api/units/time_delta.h"
 #include "api/video/video_bitrate_allocator_factory.h"
+#include "api/video/video_rotation.h"
+#include "api/video_codecs/video_decoder_factory.h"
+#include "call/audio_receive_stream.h"
+#include "call/audio_send_stream.h"
 #include "call/call.h"
+#include "call/call_config.h"
+#include "call/flexfec_receive_stream.h"
+#include "call/packet_receiver.h"
+#include "call/rtp_packet_sink_interface.h"
+#include "call/video_receive_stream.h"
+#include "call/video_send_stream.h"
 #include "modules/audio_device/include/test_audio_device.h"
-#include "test/encoder_settings.h"
-#include "test/fake_decoder.h"
+#include "modules/rtp_rtcp/source/rtp_packet_received.h"
+#include "rtc_base/thread.h"
+#include "system_wrappers/include/clock.h"
+#include "test/create_test_field_trials.h"
 #include "test/fake_videorenderer.h"
-#include "test/fake_vp8_encoder.h"
 #include "test/frame_generator_capturer.h"
+#include "test/gtest.h"
 #include "test/rtp_rtcp_observer.h"
 #include "test/run_loop.h"
-#include "test/scoped_key_value_config.h"
+#include "test/test_video_capturer.h"
+#include "video/config/video_encoder_config.h"
 
 namespace webrtc {
 namespace test {
 
 class BaseTest;
+class SendingTransportToNetworkPacketBridge;
+class TransportToNetworkPacketBridge;
 
 class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
  public:
-  CallTest();
-  virtual ~CallTest();
+  explicit CallTest(FieldTrials field_trials = CreateTestFieldTrials(""));
+  explicit CallTest(TimeController* time_controller,
+                    FieldTrials field_trials = CreateTestFieldTrials(""));
+  explicit CallTest(std::unique_ptr<TimeController> time_controller,
+                    FieldTrials field_trials = CreateTestFieldTrials(""));
+  ~CallTest() override;
 
-  static constexpr size_t kNumSsrcs = 6;
-  static const int kNumSimulcastStreams = 3;
-  static const int kDefaultWidth = 320;
-  static const int kDefaultHeight = 180;
-  static const int kDefaultFramerate = 30;
-  static constexpr TimeDelta kDefaultTimeout = TimeDelta::Seconds(30);
-  static constexpr TimeDelta kLongTimeout = TimeDelta::Seconds(120);
-  enum classPayloadTypes : uint8_t {
-    kSendRtxPayloadType = 98,
-    kRtxRedPayloadType = 99,
-    kVideoSendPayloadType = 100,
-    kAudioSendPayloadType = 103,
-    kRedPayloadType = 118,
-    kUlpfecPayloadType = 119,
-    kFlexfecPayloadType = 120,
-    kPayloadTypeH264 = 122,
-    kPayloadTypeVP8 = 123,
-    kPayloadTypeVP9 = 124,
-    kPayloadTypeGeneric = 125,
-    kFakeVideoSendPayloadType = 126,
-  };
-  static const uint32_t kSendRtxSsrcs[kNumSsrcs];
-  static const uint32_t kVideoSendSsrcs[kNumSsrcs];
-  static const uint32_t kAudioSendSsrc;
-  static const uint32_t kFlexfecSendSsrc;
-  static const uint32_t kReceiverLocalVideoSsrc;
-  static const uint32_t kReceiverLocalAudioSsrc;
-  static const int kNackRtpHistoryMs;
   static const std::map<uint8_t, MediaType> payload_type_map_;
 
  protected:
+  TimeController* time_controller() const { return time_controller_; }
+  const Environment& env() const { return env_; }
+  FieldTrials& field_trials() { return field_trials_; }
+
+  void SetSendEventLog(std::unique_ptr<RtcEventLog> event_log);
+  void SetRecvEventLog(std::unique_ptr<RtcEventLog> event_log);
+
   void RegisterRtpExtension(const RtpExtension& extension);
   // Returns header extensions that can be parsed by the transport.
-  rtc::ArrayView<const RtpExtension> GetRegisteredExtensions() {
+  std::span<const RtpExtension> GetRegisteredExtensions() {
     return rtp_extensions_;
   }
 
@@ -87,13 +101,18 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
   // to simplify test code.
   void RunBaseTest(BaseTest* test);
 
-  void CreateCalls();
-  void CreateCalls(const Call::Config& sender_config,
-                   const Call::Config& receiver_config);
-  void CreateSenderCall();
-  void CreateSenderCall(const Call::Config& config);
-  void CreateReceiverCall(const Call::Config& config);
+  CallConfig SendCallConfig(TaskQueueBase* worker_task_queue = nullptr) const;
+  CallConfig RecvCallConfig(TaskQueueBase* worker_task_queue = nullptr) const;
+
+  void CreateCalls(TaskQueueBase* worker_task_queue = nullptr);
+  void CreateCalls(CallConfig sender_config, CallConfig receiver_config);
+  void CreateSenderCall(TaskQueueBase* worker_task_queue = nullptr);
+  void CreateSenderCall(CallConfig config);
+  void CreateReceiverCall(TaskQueueBase* worker_task_queue = nullptr);
+  void CreateReceiverCall(CallConfig config);
   void DestroyCalls();
+  Thread* network_thread() const { return network_thread_.get(); }
+  Thread* transport_thread() const { return transport_thread_.get(); }
 
   void CreateVideoSendConfig(VideoSendStream::Config* video_config,
                              size_t num_video_streams,
@@ -111,10 +130,7 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
 
   void CreateSendConfig(size_t num_video_streams,
                         size_t num_audio_streams,
-                        size_t num_flexfec_streams) {
-    CreateSendConfig(num_video_streams, num_audio_streams, num_flexfec_streams,
-                     send_transport_.get());
-  }
+                        size_t num_flexfec_streams);
   void CreateSendConfig(size_t num_video_streams,
                         size_t num_audio_streams,
                         size_t num_flexfec_streams,
@@ -132,7 +148,7 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
       const VideoSendStream::Config& video_send_config,
       Transport* rtcp_send_transport,
       VideoDecoderFactory* decoder_factory,
-      absl::optional<size_t> decode_sub_stream,
+      std::optional<size_t> decode_sub_stream,
       bool receiver_reference_time_report,
       int rtp_history_ms);
   void AddMatchingVideoReceiveConfigs(
@@ -140,7 +156,7 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
       const VideoSendStream::Config& video_send_config,
       Transport* rtcp_send_transport,
       VideoDecoderFactory* decoder_factory,
-      absl::optional<size_t> decode_sub_stream,
+      std::optional<size_t> decode_sub_stream,
       bool receiver_reference_time_report,
       int rtp_history_ms);
 
@@ -148,7 +164,7 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
   void CreateMatchingAudioConfigs(Transport* transport, std::string sync_group);
   static AudioReceiveStreamInterface::Config CreateMatchingAudioConfig(
       const AudioSendStream::Config& send_config,
-      rtc::scoped_refptr<AudioDecoderFactory> audio_decoder_factory,
+      scoped_refptr<AudioDecoderFactory> audio_decoder_factory,
       Transport* transport,
       std::string sync_group);
   void CreateMatchingFecConfig(
@@ -182,12 +198,19 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
   // packets with extensions.
   void CreateSendTransport(const BuiltInNetworkBehaviorConfig& config,
                            RtpRtcpObserver* observer);
+  void CreateSendTransport(const BuiltInNetworkBehaviorConfig& config,
+                           RtpRtcpObserver* observer,
+                           PacketReceiver* receiver);
   void CreateReceiveTransport(const BuiltInNetworkBehaviorConfig& config,
                               RtpRtcpObserver* observer);
+  void CreateReceiveTransport(const BuiltInNetworkBehaviorConfig& config,
+                              RtpRtcpObserver* observer,
+                              PacketReceiver* receiver);
 
   void ConnectVideoSourcesToStreams();
 
   void Start();
+  void StartVideoSources();
   void StartVideoStreams();
   void Stop();
   void StopVideoStreams();
@@ -209,13 +232,13 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
   void OnRtpPacket(const RtpPacketReceived& packet) override;
 
   test::RunLoop loop_;
+  std::unique_ptr<TimeController> owned_time_controller_;
+  TimeController* const time_controller_;
+  FieldTrials field_trials_;
+  Environment env_;
+  Environment send_env_;
+  Environment recv_env_;
 
-  Clock* const clock_;
-  test::ScopedKeyValueConfig field_trials_;
-
-  std::unique_ptr<TaskQueueFactory> task_queue_factory_;
-  std::unique_ptr<webrtc::RtcEventLog> send_event_log_;
-  std::unique_ptr<webrtc::RtcEventLog> recv_event_log_;
   std::unique_ptr<Call> sender_call_;
   std::unique_ptr<PacketTransport> send_transport_;
   SimulatedNetworkInterface* send_simulated_network_ = nullptr;
@@ -236,8 +259,7 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
   std::vector<FlexfecReceiveStream*> flexfec_receive_streams_;
 
   test::FrameGeneratorCapturer* frame_generator_capturer_;
-  std::vector<std::unique_ptr<rtc::VideoSourceInterface<VideoFrame>>>
-      video_sources_;
+  std::vector<std::unique_ptr<TestVideoCapturer>> video_sources_;
   DegradationPreference degradation_preference_ =
       DegradationPreference::MAINTAIN_FRAMERATE;
 
@@ -255,31 +277,44 @@ class CallTest : public ::testing::Test, public RtpPacketSinkInterface {
   size_t num_video_streams_;
   size_t num_audio_streams_;
   size_t num_flexfec_streams_;
-  rtc::scoped_refptr<AudioDecoderFactory> audio_decoder_factory_;
-  rtc::scoped_refptr<AudioEncoderFactory> audio_encoder_factory_;
+  scoped_refptr<AudioDecoderFactory> audio_decoder_factory_;
+  scoped_refptr<AudioEncoderFactory> audio_encoder_factory_;
   test::FakeVideoRenderer fake_renderer_;
 
-
  private:
-  absl::optional<RtpExtension> GetRtpExtensionByUri(
+  std::optional<RtpExtension> GetRtpExtensionByUri(
       const std::string& uri) const;
 
   void AddRtpExtensionByUri(const std::string& uri,
                             std::vector<RtpExtension>* extensions) const;
 
+  std::unique_ptr<Thread> network_thread_;
+  // Separate thread used to run packet transport processing independently of
+  // the network thread. In production, transport delivery and network socket
+  // operations occur outside the Call network/worker queue. Running transports
+  // on a dedicated thread mimics this boundary and avoids reentrancy and
+  // deadlock issues between media encoding/pacing and packet delivery.
+  const std::unique_ptr<Thread> transport_thread_;
+  // Bridge that is invoked on Call's send/pacing thread to forward outgoing
+  // packets to the send transport and marshal delivered packets and
+  // OnSentPacket notifications across to the network thread.
+  std::unique_ptr<SendingTransportToNetworkPacketBridge> send_transport_bridge_;
+  // Bridge that is invoked on the transport thread to marshal received packet
+  // delivery calls across to the network thread.
+  std::unique_ptr<TransportToNetworkPacketBridge> receive_transport_bridge_;
   std::unique_ptr<TaskQueueBase, TaskQueueDeleter> task_queue_;
   std::vector<RtpExtension> rtp_extensions_;
-  rtc::scoped_refptr<AudioProcessing> apm_send_;
-  rtc::scoped_refptr<AudioProcessing> apm_recv_;
-  rtc::scoped_refptr<TestAudioDeviceModule> fake_send_audio_device_;
-  rtc::scoped_refptr<TestAudioDeviceModule> fake_recv_audio_device_;
+  scoped_refptr<AudioProcessing> apm_send_;
+  scoped_refptr<AudioProcessing> apm_recv_;
+  scoped_refptr<AudioDeviceModule> fake_send_audio_device_;
+  scoped_refptr<AudioDeviceModule> fake_recv_audio_device_;
 };
 
 class BaseTest : public RtpRtcpObserver {
  public:
   BaseTest();
   explicit BaseTest(TimeDelta timeout);
-  virtual ~BaseTest();
+  ~BaseTest() override;
 
   virtual void PerformTest() = 0;
   virtual bool ShouldCreateReceivers() const = 0;
@@ -290,9 +325,8 @@ class BaseTest : public RtpRtcpObserver {
 
   virtual std::unique_ptr<TestAudioDeviceModule::Capturer> CreateCapturer();
   virtual std::unique_ptr<TestAudioDeviceModule::Renderer> CreateRenderer();
-  virtual void OnFakeAudioDevicesCreated(
-      TestAudioDeviceModule* send_audio_device,
-      TestAudioDeviceModule* recv_audio_device);
+  virtual void OnFakeAudioDevicesCreated(AudioDeviceModule* send_audio_device,
+                                         AudioDeviceModule* recv_audio_device);
 
   virtual void ModifySenderBitrateConfig(BitrateConstraints* bitrate_config);
   virtual void ModifyReceiverBitrateConfig(BitrateConstraints* bitrate_config);
@@ -336,6 +370,14 @@ class BaseTest : public RtpRtcpObserver {
       FrameGeneratorCapturer* frame_generator_capturer);
 
   virtual void OnStreamsStopped();
+
+  TimeController* time_controller() const { return time_controller_; }
+  void SetTimeController(TimeController* time_controller) {
+    time_controller_ = time_controller;
+  }
+
+ private:
+  TimeController* time_controller_ = nullptr;
 };
 
 class SendTest : public BaseTest {

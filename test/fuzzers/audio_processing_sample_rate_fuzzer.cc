@@ -10,11 +10,16 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
-#include <limits>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
 
-#include "modules/audio_processing/include/audio_processing.h"
-#include "modules/audio_processing/test/audio_processing_builder_for_testing.h"
+#include "api/audio/audio_processing.h"
+#include "api/audio/builtin_audio_processing_builder.h"
+#include "api/environment/environment_factory.h"
+#include "api/scoped_refptr.h"
 #include "rtc_base/checks.h"
 #include "test/fuzzers/fuzz_data_helper.h"
 
@@ -26,7 +31,7 @@ constexpr int kMaxNumChannels = 2;
 constexpr int kMaxSampleRateHz = 400000;
 constexpr int kMaxSamplesPerChannel = kMaxSampleRateHz / 100;
 
-void GenerateFloatFrame(test::FuzzDataHelper& fuzz_data,
+void GenerateFloatFrame(FuzzDataHelper& fuzz_data,
                         int input_rate,
                         int num_channels,
                         float* const* float_frames) {
@@ -34,14 +39,13 @@ void GenerateFloatFrame(test::FuzzDataHelper& fuzz_data,
       AudioProcessing::GetFrameSize(input_rate);
   RTC_DCHECK_LE(samples_per_input_channel, kMaxSamplesPerChannel);
   for (int i = 0; i < num_channels; ++i) {
-    float channel_value;
-    fuzz_data.CopyTo<float>(&channel_value);
+    float channel_value = fuzz_data.Read<float>();
     std::fill(float_frames[i], float_frames[i] + samples_per_input_channel,
               channel_value);
   }
 }
 
-void GenerateFixedFrame(test::FuzzDataHelper& fuzz_data,
+void GenerateFixedFrame(FuzzDataHelper& fuzz_data,
                         int input_rate,
                         int num_channels,
                         int16_t* fixed_frames) {
@@ -75,11 +79,10 @@ class NoopCustomProcessing : public CustomProcessing {
 // of APM. For example, the sample rate 22050 Hz is processed by APM in frames
 // of floor(22050/100) = 220 samples. This is not exactly 10 ms of audio
 // content, and may break assumptions commonly made on the APM frame size.
-void FuzzOneInput(const uint8_t* data, size_t size) {
-  if (size > 100) {
+void FuzzOneInput(FuzzDataHelper fuzz_data) {
+  if (fuzz_data.size() > 100) {
     return;
   }
-  test::FuzzDataHelper fuzz_data(rtc::ArrayView<const uint8_t>(data, size));
 
   std::unique_ptr<CustomProcessing> capture_processor =
       fuzz_data.ReadOrDefaultValue(true)
@@ -89,13 +92,13 @@ void FuzzOneInput(const uint8_t* data, size_t size) {
       fuzz_data.ReadOrDefaultValue(true)
           ? std::make_unique<NoopCustomProcessing>()
           : nullptr;
-  rtc::scoped_refptr<AudioProcessing> apm =
-      AudioProcessingBuilderForTesting()
+  scoped_refptr<AudioProcessing> apm =
+      BuiltinAudioProcessingBuilder()
           .SetConfig({.pipeline = {.multi_channel_render = true,
                                    .multi_channel_capture = true}})
           .SetCapturePostProcessing(std::move(capture_processor))
           .SetRenderPreProcessing(std::move(render_processor))
-          .Create();
+          .Build(CreateEnvironment());
   RTC_DCHECK(apm);
 
   std::array<int16_t, kMaxSamplesPerChannel * kMaxNumChannels> fixed_frame;

@@ -11,12 +11,35 @@
 #include "test/network/network_emulation_manager.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
 
-#include "api/units/time_delta.h"
+#include "absl/base/nullability.h"
+#include "api/field_trials_view.h"
+#include "api/task_queue/task_queue_factory.h"
+#include "api/test/network_emulation/cross_traffic.h"
+#include "api/test/network_emulation/network_emulation_interfaces.h"
+#include "api/test/network_emulation_manager.h"
+#include "api/test/simulated_network.h"
+#include "api/test/time_controller.h"
 #include "api/units/timestamp.h"
-#include "call/simulated_network.h"
+#include "rtc_base/checks.h"
+#include "rtc_base/ip_address.h"
+#include "rtc_base/strings/string_builder.h"
+#include "rtc_base/task_queue_for_test.h"
+#include "rtc_base/task_utils/repeating_task.h"
+#include "test/create_test_environment.h"
+#include "test/network/cross_traffic.h"
+#include "test/network/emulated_network_manager.h"
 #include "test/network/emulated_turn_server.h"
+#include "test/network/network_emulation.h"
+#include "test/network/simulated_network.h"
 #include "test/network/traffic_route.h"
 #include "test/time_controller/real_time_controller.h"
 #include "test/time_controller/simulated_time_controller.h"
@@ -30,10 +53,12 @@ constexpr uint32_t kMinIPv4Address = 0xC0A80000;
 // uint32_t representation of 192.168.255.255 address
 constexpr uint32_t kMaxIPv4Address = 0xC0A8FFFF;
 
-std::unique_ptr<TimeController> CreateTimeController(TimeMode mode) {
+std::unique_ptr<TimeController> CreateTimeController(
+    TimeMode mode,
+    const FieldTrialsView* field_trials) {
   switch (mode) {
     case TimeMode::kRealTime:
-      return std::make_unique<RealTimeController>();
+      return std::make_unique<RealTimeController>(field_trials);
     case TimeMode::kSimulated:
       // Using an offset of 100000 to get nice fixed width and readable
       // timestamps in typical test scenarios.
@@ -45,17 +70,19 @@ std::unique_ptr<TimeController> CreateTimeController(TimeMode mode) {
 }  // namespace
 
 NetworkEmulationManagerImpl::NetworkEmulationManagerImpl(
-    TimeMode mode,
-    EmulatedNetworkStatsGatheringMode stats_gathering_mode)
-    : time_mode_(mode),
-      stats_gathering_mode_(stats_gathering_mode),
-      time_controller_(CreateTimeController(mode)),
-      clock_(time_controller_->GetClock()),
+    NetworkEmulationManagerConfig config)
+    : time_mode_(config.time_mode),
+      stats_gathering_mode_(config.stats_gathering_mode),
+      time_controller_(
+          CreateTimeController(config.time_mode, config.field_trials)),
+      env_(CreateTestEnvironment({.field_trials = config.field_trials,
+                                  .time = time_controller_.get()})),
+      fake_dtls_handshake_sizes_(config.fake_dtls_handshake_sizes),
       next_node_id_(1),
       next_ip4_address_(kMinIPv4Address),
-      task_queue_(time_controller_->GetTaskQueueFactory()->CreateTaskQueue(
+      task_queue_(env_.task_queue_factory().CreateTaskQueue(
           "NetworkEmulation",
-          TaskQueueFactory::Priority::NORMAL)) {}
+          TaskQueueFactory::Priority::kNormal)) {}
 
 // TODO(srte): Ensure that any pending task that must be run for consistency
 // (such as stats collection tasks) are not cancelled when the task queue is
@@ -76,7 +103,8 @@ EmulatedNetworkNode* NetworkEmulationManagerImpl::CreateEmulatedNode(
 EmulatedNetworkNode* NetworkEmulationManagerImpl::CreateEmulatedNode(
     std::unique_ptr<NetworkBehaviorInterface> network_behavior) {
   auto node = std::make_unique<EmulatedNetworkNode>(
-      clock_, &task_queue_, std::move(network_behavior), stats_gathering_mode_);
+      &env_.clock(), task_queue_.Get(), std::move(network_behavior),
+      stats_gathering_mode_, fake_dtls_handshake_sizes_);
   EmulatedNetworkNode* out = node.get();
   task_queue_.PostTask([this, node = std::move(node)]() mutable {
     network_nodes_.push_back(std::move(node));
@@ -91,7 +119,7 @@ NetworkEmulationManagerImpl::NodeBuilder() {
 
 EmulatedEndpointImpl* NetworkEmulationManagerImpl::CreateEndpoint(
     EmulatedEndpointConfig config) {
-  absl::optional<rtc::IPAddress> ip = config.ip;
+  std::optional<IPAddress> ip = config.ip;
   if (!ip) {
     switch (config.generated_ip_family) {
       case EmulatedEndpointConfig::IpAddressFamily::kIpv4:
@@ -111,7 +139,7 @@ EmulatedEndpointImpl* NetworkEmulationManagerImpl::CreateEndpoint(
   auto node = std::make_unique<EmulatedEndpointImpl>(
       EmulatedEndpointImpl::Options(next_node_id_++, *ip, config,
                                     stats_gathering_mode_),
-      config.start_as_enabled, &task_queue_, clock_);
+      config.start_as_enabled, task_queue_.Get(), &env_.clock());
   EmulatedEndpointImpl* out = node.get();
   endpoints_.push_back(std::move(node));
   return out;
@@ -121,15 +149,16 @@ void NetworkEmulationManagerImpl::EnableEndpoint(EmulatedEndpoint* endpoint) {
   EmulatedNetworkManager* network_manager =
       endpoint_to_network_manager_[endpoint];
   RTC_CHECK(network_manager);
-  network_manager->EnableEndpoint(static_cast<EmulatedEndpointImpl*>(endpoint));
+  static_cast<EmulatedEndpointImpl*>(endpoint)->Enable();
+  network_manager->UpdateNetworks();
 }
 
 void NetworkEmulationManagerImpl::DisableEndpoint(EmulatedEndpoint* endpoint) {
   EmulatedNetworkManager* network_manager =
       endpoint_to_network_manager_[endpoint];
   RTC_CHECK(network_manager);
-  network_manager->DisableEndpoint(
-      static_cast<EmulatedEndpointImpl*>(endpoint));
+  static_cast<EmulatedEndpointImpl*>(endpoint)->Disable();
+  network_manager->UpdateNetworks();
 }
 
 EmulatedRoute* NetworkEmulationManagerImpl::CreateRoute(
@@ -215,7 +244,7 @@ TcpMessageRoute* NetworkEmulationManagerImpl::CreateTcpRoute(
     EmulatedRoute* send_route,
     EmulatedRoute* ret_route) {
   auto tcp_route = std::make_unique<TcpMessageRouteImpl>(
-      clock_, task_queue_.Get(), send_route, ret_route);
+      &env_.clock(), task_queue_.Get(), send_route, ret_route);
   auto* route_ptr = tcp_route.get();
   task_queue_.PostTask([this, tcp_route = std::move(tcp_route)]() mutable {
     tcp_message_routes_.push_back(std::move(tcp_route));
@@ -238,7 +267,8 @@ CrossTrafficRoute* NetworkEmulationManagerImpl::CreateCrossTrafficRoute(
   cur_node->router()->SetReceiver(endpoint->GetPeerLocalAddress(), endpoint);
 
   std::unique_ptr<CrossTrafficRoute> traffic_route =
-      std::make_unique<CrossTrafficRouteImpl>(clock_, via_nodes[0], endpoint);
+      std::make_unique<CrossTrafficRouteImpl>(&env_.clock(), via_nodes[0],
+                                              endpoint);
   CrossTrafficRoute* out = traffic_route.get();
   traffic_routes_.push_back(std::move(traffic_route));
   return out;
@@ -264,7 +294,7 @@ CrossTrafficGenerator* NetworkEmulationManagerImpl::StartCrossTraffic(
 
 void NetworkEmulationManagerImpl::StopCrossTraffic(
     CrossTrafficGenerator* generator) {
-  task_queue_.PostTask([=]() {
+  task_queue_.PostTask([this, generator]() {
     auto it = std::find_if(cross_traffics_.begin(), cross_traffics_.end(),
                            [=](const CrossTrafficSource& el) {
                              return el.first.get() == generator;
@@ -274,7 +304,7 @@ void NetworkEmulationManagerImpl::StopCrossTraffic(
   });
 }
 
-EmulatedNetworkManagerInterface*
+EmulatedNetworkManagerInterface* absl_nonnull
 NetworkEmulationManagerImpl::CreateEmulatedNetworkManagerInterface(
     const std::vector<EmulatedEndpoint*>& endpoints) {
   std::vector<EmulatedEndpointImpl*> endpoint_impls;
@@ -283,17 +313,12 @@ NetworkEmulationManagerImpl::CreateEmulatedNetworkManagerInterface(
     endpoint_impls.push_back(static_cast<EmulatedEndpointImpl*>(endpoint));
   }
   auto endpoints_container = std::make_unique<EndpointsContainer>(
-      endpoint_impls, stats_gathering_mode_);
+      &env_.clock(), endpoint_impls, stats_gathering_mode_);
   auto network_manager = std::make_unique<EmulatedNetworkManager>(
-      time_controller_.get(), &task_queue_, endpoints_container.get());
+      time_controller_.get(), task_queue_.Get(), endpoints_container.get());
   for (auto* endpoint : endpoints) {
     // Associate endpoint with network manager.
-    bool insertion_result =
-        endpoint_to_network_manager_.insert({endpoint, network_manager.get()})
-            .second;
-    RTC_CHECK(insertion_result)
-        << "Endpoint ip=" << endpoint->GetPeerLocalAddress().ToString()
-        << " is already used for another network";
+    endpoint_to_network_manager_[endpoint] = network_manager.get();
   }
 
   EmulatedNetworkManagerInterface* out = network_manager.get();
@@ -304,11 +329,12 @@ NetworkEmulationManagerImpl::CreateEmulatedNetworkManagerInterface(
 }
 
 void NetworkEmulationManagerImpl::GetStats(
-    rtc::ArrayView<EmulatedEndpoint* const> endpoints,
+    std::span<EmulatedEndpoint* const> endpoints,
     std::function<void(EmulatedNetworkStats)> stats_callback) {
-  task_queue_.PostTask([endpoints, stats_callback,
+  task_queue_.PostTask([endpoints, stats_callback, env = env_,
                         stats_gathering_mode = stats_gathering_mode_]() {
-    EmulatedNetworkStatsBuilder stats_builder(stats_gathering_mode);
+    EmulatedNetworkStatsBuilder stats_builder(env.clock(),
+                                              stats_gathering_mode);
     for (auto* endpoint : endpoints) {
       // It's safe to cast here because EmulatedEndpointImpl can be the only
       // implementation of EmulatedEndpoint, because only it has access to
@@ -321,23 +347,23 @@ void NetworkEmulationManagerImpl::GetStats(
 }
 
 void NetworkEmulationManagerImpl::GetStats(
-    rtc::ArrayView<EmulatedNetworkNode* const> nodes,
+    std::span<EmulatedNetworkNode* const> nodes,
     std::function<void(EmulatedNetworkNodeStats)> stats_callback) {
-  task_queue_.PostTask(
-      [nodes, stats_callback, stats_gathering_mode = stats_gathering_mode_]() {
-        EmulatedNetworkNodeStatsBuilder stats_builder(stats_gathering_mode);
-        for (auto* node : nodes) {
-          stats_builder.AddEmulatedNetworkNodeStats(node->stats());
-        }
-        stats_callback(stats_builder.Build());
-      });
+  task_queue_.PostTask([nodes, stats_callback, env = env_,
+                        stats_gathering_mode = stats_gathering_mode_]() {
+    EmulatedNetworkNodeStatsBuilder stats_builder(env.clock(),
+                                                  stats_gathering_mode);
+    for (auto* node : nodes) {
+      stats_builder.AddEmulatedNetworkNodeStats(node->stats());
+    }
+    stats_callback(stats_builder.Build());
+  });
 }
 
-absl::optional<rtc::IPAddress>
-NetworkEmulationManagerImpl::GetNextIPv4Address() {
+std::optional<IPAddress> NetworkEmulationManagerImpl::GetNextIPv4Address() {
   uint32_t addresses_count = kMaxIPv4Address - kMinIPv4Address;
   for (uint32_t i = 0; i < addresses_count; i++) {
-    rtc::IPAddress ip(next_ip4_address_);
+    IPAddress ip(next_ip4_address_);
     if (next_ip4_address_ == kMaxIPv4Address) {
       next_ip4_address_ = kMinIPv4Address;
     } else {
@@ -347,23 +373,22 @@ NetworkEmulationManagerImpl::GetNextIPv4Address() {
       return ip;
     }
   }
-  return absl::nullopt;
+  return std::nullopt;
 }
 
 Timestamp NetworkEmulationManagerImpl::Now() const {
-  return clock_->CurrentTime();
+  return env_.clock().CurrentTime();
 }
 
 EmulatedTURNServerInterface* NetworkEmulationManagerImpl::CreateTURNServer(
     EmulatedTURNServerConfig config) {
   auto* client = CreateEndpoint(config.client_config);
   auto* peer = CreateEndpoint(config.client_config);
-  char buf[128];
-  rtc::SimpleStringBuilder str(buf);
-  str.AppendFormat("turn_server_%u",
-                   static_cast<unsigned>(turn_servers_.size()));
+  StringBuilder thread_name;
+  thread_name << "turn_server_" << turn_servers_.size();
   auto turn = std::make_unique<EmulatedTURNServer>(
-      time_controller_->CreateThread(str.str()), client, peer);
+      env_, config, time_controller_->CreateThread(thread_name.Release()),
+      client, peer);
   auto out = turn.get();
   turn_servers_.push_back(std::move(turn));
   return out;

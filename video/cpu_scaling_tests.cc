@@ -20,9 +20,10 @@
 #include "rtc_base/checks.h"
 #include "rtc_base/event.h"
 #include "test/call_test.h"
-#include "test/field_trial.h"
+#include "test/create_test_field_trials.h"
 #include "test/frame_generator_capturer.h"
 #include "test/gtest.h"
+#include "test/video_test_constants.h"
 #include "video/config/video_encoder_config.h"
 
 namespace webrtc {
@@ -36,14 +37,12 @@ constexpr int kFps = 28;
 class CpuOveruseTest : public test::CallTest {
  protected:
   CpuOveruseTest()
-      : field_trials_("WebRTC-ForceSimulatedOveruseIntervalMs/1-60000-60000/") {
-  }
+      : CallTest(CreateTestFieldTrials(
+            "WebRTC-ForceSimulatedOveruseIntervalMs/1-60000-60000/")) {}
 
   void RunTestAndCheckForAdaptation(
       const DegradationPreference& degradation_preference,
       bool expect_adaptation);
-
-  test::ScopedFieldTrials field_trials_;
 };
 
 void CpuOveruseTest::RunTestAndCheckForAdaptation(
@@ -55,7 +54,9 @@ void CpuOveruseTest::RunTestAndCheckForAdaptation(
    public:
     OveruseObserver(const DegradationPreference& degradation_preference,
                     bool expect_adaptation)
-        : SendTest(expect_adaptation ? kLongTimeout : kDefaultTimeout),
+        : SendTest(expect_adaptation
+                       ? test::VideoTestConstants::kLongTimeout
+                       : test::VideoTestConstants::kDefaultTimeout),
           degradation_preference_(degradation_preference),
           expect_adaptation_(expect_adaptation) {}
 
@@ -68,8 +69,8 @@ void CpuOveruseTest::RunTestAndCheckForAdaptation(
     }
 
     // Called when FrameGeneratorCapturer::AddOrUpdateSink is called.
-    void OnSinkWantsChanged(rtc::VideoSinkInterface<VideoFrame>* sink,
-                            const rtc::VideoSinkWants& wants) override {
+    void OnSinkWantsChanged(VideoSinkInterface<VideoFrame>* sink,
+                            const VideoSinkWants& wants) override {
       if (wants.max_pixel_count == std::numeric_limits<int>::max() &&
           wants.max_framerate_fps == kFps) {
         // Max configured framerate is initially set.
@@ -139,6 +140,7 @@ TEST_F(CpuOveruseTest, AdaptsDownInResolutionOrFpsOnOveruse) {
 }
 
 TEST_F(CpuOveruseTest, NoAdaptDownOnOveruse) {
-  RunTestAndCheckForAdaptation(DegradationPreference::DISABLED, false);
+  RunTestAndCheckForAdaptation(
+      DegradationPreference::MAINTAIN_FRAMERATE_AND_RESOLUTION, false);
 }
 }  // namespace webrtc

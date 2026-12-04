@@ -10,6 +10,18 @@
 
 #include "call/video_receive_stream.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+
+#include "absl/functional/any_invocable.h"
+#include "api/call/transport.h"
+#include "api/rtp_headers.h"
+#include "api/rtp_packet_infos.h"
+#include "api/units/timestamp.h"
+#include "api/video_codecs/sdp_video_format.h"
 #include "rtc_base/strings/string_builder.h"
 
 namespace webrtc {
@@ -28,8 +40,7 @@ bool VideoReceiveStreamInterface::Decoder::operator==(
 }
 
 std::string VideoReceiveStreamInterface::Decoder::ToString() const {
-  char buf[1024];
-  rtc::SimpleStringBuilder ss(buf);
+  StringBuilder ss;
   ss << "{payload_type: " << payload_type;
   ss << ", payload_name: " << video_format.name;
   ss << ", codec_params: {";
@@ -40,27 +51,34 @@ std::string VideoReceiveStreamInterface::Decoder::ToString() const {
     }
     ss << it->first << ": " << it->second;
   }
-  ss << '}';
-  ss << '}';
+  ss << "}";
+  ss << "}";
 
-  return ss.str();
+  return ss.Release();
 }
 
 VideoReceiveStreamInterface::Stats::Stats() = default;
 VideoReceiveStreamInterface::Stats::~Stats() = default;
 
 std::string VideoReceiveStreamInterface::Stats::ToString(
-    int64_t time_ms) const {
-  char buf[2048];
-  rtc::SimpleStringBuilder ss(buf);
+    int64_t time_ms,
+    std::optional<Stats> previous_stats) const {
+  StringBuilder ss;
   ss << "VideoReceiveStreamInterface stats: " << time_ms << ", {ssrc: " << ssrc
      << ", ";
   ss << "total_bps: " << total_bitrate_bps << ", ";
-  ss << "width: " << width << ", ";
-  ss << "height: " << height << ", ";
-  ss << "key: " << frame_counts.key_frames << ", ";
-  ss << "delta: " << frame_counts.delta_frames << ", ";
-  ss << "frames_dropped: " << frames_dropped << ", ";
+  // Spec-compliant stats are camelCased to distinguish them from
+  // the legacy and internal stats.
+  ss << "frameWidth: " << width << ", ";
+  ss << "frameHeight: " << height << ", ";
+  // TODO(crbug.com/webrtc/15166): `key` and `delta` will not
+  // perfectly match the other frame counters.
+  ss << "key: " << received_frame_counts.key_frames << ", ";
+  ss << "delta: " << received_frame_counts.delta_frames << ", ";
+  ss << "framesAssembledFromMultiplePackets: "
+     << frames_assembled_from_multiple_packets << ", ";
+  ss << "framesDecoded: " << frames_decoded << ", ";
+  ss << "framesDropped: " << frames_dropped << ", ";
   ss << "network_fps: " << network_frame_rate << ", ";
   ss << "decode_fps: " << decode_frame_rate << ", ";
   ss << "render_fps: " << render_frame_rate << ", ";
@@ -68,51 +86,71 @@ std::string VideoReceiveStreamInterface::Stats::ToString(
   ss << "max_decode_ms: " << max_decode_ms << ", ";
   ss << "first_frame_received_to_decoded_ms: "
      << first_frame_received_to_decoded_ms << ", ";
-  ss << "cur_delay_ms: " << current_delay_ms << ", ";
-  ss << "targ_delay_ms: " << target_delay_ms << ", ";
-  ss << "jb_delay_ms: " << jitter_buffer_ms << ", ";
-  ss << "jb_cumulative_delay_seconds: " << jitter_buffer_delay_seconds << ", ";
-  ss << "jb_emitted_count: " << jitter_buffer_emitted_count << ", ";
+  ss << "current_delay_ms: " << current_delay_ms << ", ";
+  ss << "target_delay_ms: " << target_delay_ms << ", ";
+  ss << "jitter_delay_ms: " << jitter_buffer_ms << ", ";
+  ss << "totalAssemblyTime: " << total_assembly_time.seconds<double>() << ", ";
+  ss << "jitterBufferDelay: " << jitter_buffer_delay.seconds<double>() << ", ";
+  ss << "jitterBufferTargetDelay: "
+     << jitter_buffer_target_delay.seconds<double>() << ", ";
+  ss << "jitterBufferEmittedCount: " << jitter_buffer_emitted_count << ", ";
+  ss << "jitterBufferMinimumDelay: "
+     << jitter_buffer_minimum_delay.seconds<double>() << ", ";
+  ss << "totalDecodeTime: " << total_decode_time.seconds<double>() << ", ";
+  ss << "totalProcessingDelay: " << total_processing_delay.seconds<double>()
+     << ", ";
   ss << "min_playout_delay_ms: " << min_playout_delay_ms << ", ";
   ss << "sync_offset_ms: " << sync_offset_ms << ", ";
   ss << "cum_loss: " << rtp_stats.packets_lost << ", ";
-  ss << "nack: " << rtcp_packet_type_counts.nack_packets << ", ";
-  ss << "fir: " << rtcp_packet_type_counts.fir_packets << ", ";
-  ss << "pli: " << rtcp_packet_type_counts.pli_packets;
-  ss << '}';
-  return ss.str();
+  ss << "nackCount: " << rtcp_packet_type_counts.nack_packets << ", ";
+  ss << "firCount: " << rtcp_packet_type_counts.fir_packets << ", ";
+  ss << "pliCount: " << rtcp_packet_type_counts.pli_packets;
+  if (previous_stats.has_value() &&
+      previous_stats->corruption_score_sum.has_value() &&
+      corruption_score_sum.has_value() &&
+      previous_stats->corruption_score_count < corruption_score_count) {
+    ss << "averageCorruptionProbability: "
+       << 100.0 *
+              (*previous_stats->corruption_score_sum - *corruption_score_sum) /
+              static_cast<double>(previous_stats->corruption_score_count -
+                                  corruption_score_count)
+       << "%";
+  }
+  ss << "}";
+  return ss.Release();
 }
 
-VideoReceiveStreamInterface::Config::Config(const Config&) = default;
 VideoReceiveStreamInterface::Config::Config(Config&&) = default;
 VideoReceiveStreamInterface::Config::Config(
     Transport* rtcp_send_transport,
-    VideoDecoderFactory* decoder_factory)
+    VideoDecoderFactory* decoder_factory,
+    absl::AnyInvocable<void(const RtpPacketInfos&, Timestamp) const>
+        on_frame_delivered_callback)
     : decoder_factory(decoder_factory),
-      rtcp_send_transport(rtcp_send_transport) {}
+      rtcp_send_transport(rtcp_send_transport),
+      on_frame_delivered_callback(std::move(on_frame_delivered_callback)) {}
 
 VideoReceiveStreamInterface::Config&
 VideoReceiveStreamInterface::Config::operator=(Config&&) = default;
 VideoReceiveStreamInterface::Config::Config::~Config() = default;
 
 std::string VideoReceiveStreamInterface::Config::ToString() const {
-  char buf[4 * 1024];
-  rtc::SimpleStringBuilder ss(buf);
+  StringBuilder ss;
   ss << "{decoders: [";
   for (size_t i = 0; i < decoders.size(); ++i) {
     ss << decoders[i].ToString();
     if (i != decoders.size() - 1)
       ss << ", ";
   }
-  ss << ']';
+  ss << "]";
   ss << ", rtp: " << rtp.ToString();
   ss << ", renderer: " << (renderer ? "(renderer)" : "nullptr");
   ss << ", render_delay_ms: " << render_delay_ms;
   if (!sync_group.empty())
     ss << ", sync_group: " << sync_group;
-  ss << '}';
+  ss << "}";
 
-  return ss.str();
+  return ss.Release();
 }
 
 VideoReceiveStreamInterface::Config::Rtp::Rtp() = default;
@@ -120,19 +158,17 @@ VideoReceiveStreamInterface::Config::Rtp::Rtp(const Rtp&) = default;
 VideoReceiveStreamInterface::Config::Rtp::~Rtp() = default;
 
 std::string VideoReceiveStreamInterface::Config::Rtp::ToString() const {
-  char buf[2 * 1024];
-  rtc::SimpleStringBuilder ss(buf);
+  StringBuilder ss;
   ss << "{remote_ssrc: " << remote_ssrc;
-  ss << ", local_ssrc: " << local_ssrc;
   ss << ", rtcp_mode: "
      << (rtcp_mode == RtcpMode::kCompound ? "RtcpMode::kCompound"
                                           : "RtcpMode::kReducedSize");
   ss << ", rtcp_xr: ";
   ss << "{receiver_reference_time_report: "
      << (rtcp_xr.receiver_reference_time_report ? "on" : "off");
-  ss << '}';
-  ss << ", lntf: {enabled: " << (lntf.enabled ? "true" : "false") << '}';
-  ss << ", nack: {rtp_history_ms: " << nack.rtp_history_ms << '}';
+  ss << "}";
+  ss << ", lntf: {enabled: " << (lntf.enabled ? "true" : "false") << "}";
+  ss << ", nack: {rtp_history_ms: " << nack.rtp_history_ms << "}";
   ss << ", ulpfec_payload_type: " << ulpfec_payload_type;
   ss << ", red_type: " << red_payload_type;
   ss << ", rtx_ssrc: " << rtx_ssrc;
@@ -140,14 +176,32 @@ std::string VideoReceiveStreamInterface::Config::Rtp::ToString() const {
   for (auto& kv : rtx_associated_payload_types) {
     ss << kv.first << " (pt) -> " << kv.second << " (apt), ";
   }
-  ss << '}';
+  ss << "}";
   ss << ", raw_payload_types: {";
   for (const auto& pt : raw_payload_types) {
     ss << pt << ", ";
   }
-  ss << '}';
-  ss << '}';
-  return ss.str();
+  ss << "}";
+  ss << "}";
+  return ss.Release();
+}
+
+VideoReceiveStreamInterface::Config VideoReceiveStreamInterface::Config::Copy()
+    const {
+  VideoReceiveStreamInterface::Config config_copy(rtcp_send_transport,
+                                                  decoder_factory);
+  config_copy.decoders = decoders;
+  config_copy.rtp = rtp;
+  config_copy.renderer = renderer;
+  config_copy.render_delay_ms = render_delay_ms;
+  config_copy.enable_prerenderer_smoothing = enable_prerenderer_smoothing;
+  config_copy.sync_group = sync_group;
+  config_copy.frame_decryptor = frame_decryptor;
+  config_copy.crypto_options = crypto_options;
+  config_copy.frame_transformer = frame_transformer;
+  // Note: `on_first_packet` is a one-shot move-only callback.
+  // It is moved out during construction and should not be copied.
+  return config_copy;
 }
 
 }  // namespace webrtc

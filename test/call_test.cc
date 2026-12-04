@@ -10,48 +10,218 @@
 
 #include "test/call_test.h"
 
-#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <list>
+#include <map>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "absl/base/nullability.h"
+#include "api/audio/audio_device.h"
+#include "api/audio/builtin_audio_processing_builder.h"
+#include "api/audio_codecs/audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
-#include "api/task_queue/default_task_queue_factory.h"
+#include "api/call/transport.h"
+#include "api/environment/environment.h"
+#include "api/environment/environment_factory.h"
+#include "api/field_trials.h"
+#include "api/rtc_event_log/rtc_event_log.h"
+#include "api/rtp_headers.h"
+#include "api/rtp_parameters.h"
+#include "api/scoped_refptr.h"
 #include "api/task_queue/task_queue_base.h"
+#include "api/task_queue/task_queue_factory.h"
 #include "api/test/create_frame_generator.h"
+#include "api/test/simulated_network.h"
+#include "api/test/time_controller.h"
+#include "api/transport/bitrate_settings.h"
+#include "api/units/time_delta.h"
 #include "api/video/builtin_video_bitrate_allocator_factory.h"
+#include "api/video/video_codec_type.h"
+#include "api/video/video_rotation.h"
+#include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_decoder_factory.h"
+#include "call/audio_receive_stream.h"
+#include "call/audio_send_stream.h"
+#include "call/audio_state.h"
+#include "call/call.h"
+#include "call/call_config.h"
 #include "call/fake_network_pipe.h"
+#include "call/flexfec_receive_stream.h"
 #include "call/packet_receiver.h"
-#include "call/simulated_network.h"
+#include "call/video_receive_stream.h"
+#include "call/video_send_stream.h"
+#include "modules/audio_device/include/test_audio_device.h"
 #include "modules/audio_mixer/audio_mixer_impl.h"
+#include "modules/rtp_rtcp/source/rtp_packet_received.h"
 #include "rtc_base/checks.h"
-#include "rtc_base/event.h"
+#include "rtc_base/copy_on_write_buffer.h"
+#include "rtc_base/network/sent_packet.h"
+#include "rtc_base/null_socket_server.h"
 #include "rtc_base/task_queue_for_test.h"
+#include "rtc_base/thread.h"
+#include "test/create_test_environment.h"
+#include "test/encoder_settings.h"
+#include "test/fake_decoder.h"
 #include "test/fake_encoder.h"
+#include "test/fake_vp8_encoder.h"
+#include "test/frame_generator_capturer.h"
+#include "test/gtest.h"
+#include "test/network/simulated_network.h"
 #include "test/rtp_rtcp_observer.h"
-#include "test/testsupport/file_utils.h"
+#include "test/video_test_constants.h"
 #include "video/config/video_encoder_config.h"
 
 namespace webrtc {
 namespace test {
 
-CallTest::CallTest()
-    : clock_(Clock::GetRealTimeClock()),
-      task_queue_factory_(CreateDefaultTaskQueueFactory()),
-      send_event_log_(std::make_unique<RtcEventLogNull>()),
-      recv_event_log_(std::make_unique<RtcEventLogNull>()),
+// Packet receiver bridge that is invoked on a transport thread and marshals
+// packet delivery calls across to the network thread asynchronously, decoupling
+// packet parsing/delivery from the transport thread.
+class TransportToNetworkPacketBridge : public PacketReceiver {
+ public:
+  TransportToNetworkPacketBridge(TaskQueueBase* network_thread,
+                                 PacketReceiver* receiver)
+      : network_thread_(network_thread), receiver_(receiver) {}
+  ~TransportToNetworkPacketBridge() override = default;
+
+  void DeliverRtcpPacket(CopyOnWriteBuffer packet) override {
+    if (!receiver_)
+      return;
+    if (network_thread_->IsCurrent()) {
+      receiver_->DeliverRtcpPacket(std::move(packet));
+    } else {
+      network_thread_->PostTask(
+          [receiver = receiver_, packet = std::move(packet)]() mutable {
+            receiver->DeliverRtcpPacket(std::move(packet));
+          });
+    }
+  }
+
+  void DeliverRtpPacket(MediaType media_type,
+                        RtpPacketReceived packet,
+                        absl_nonnull OnUndemuxablePacketHandler
+                            undemuxable_packet_handler) override {
+    if (!receiver_)
+      return;
+    if (network_thread_->IsCurrent()) {
+      receiver_->DeliverRtpPacket(media_type, std::move(packet),
+                                  std::move(undemuxable_packet_handler));
+    } else {
+      network_thread_->PostTask(
+          [receiver = receiver_, media_type, packet = std::move(packet),
+           handler = std::move(undemuxable_packet_handler)]() mutable {
+            receiver->DeliverRtpPacket(media_type, std::move(packet),
+                                       std::move(handler));
+          });
+    }
+  }
+
+ protected:
+  TaskQueueBase* const network_thread_;
+
+ private:
+  PacketReceiver* const receiver_;
+};
+
+// Transport and packet receiver bridge for sender streams. Invoked on Call's
+// send/pacing thread to forward outgoing packets to the underlying send
+// transport while marshaling received packets and OnSentPacket notifications
+// across to the network thread.
+class SendingTransportToNetworkPacketBridge
+    : public TransportToNetworkPacketBridge,
+      public Transport {
+ public:
+  SendingTransportToNetworkPacketBridge(TaskQueueBase* network_thread,
+                                        PacketReceiver* receiver,
+                                        Call* send_call,
+                                        Transport* send_transport,
+                                        const Environment& env)
+      : TransportToNetworkPacketBridge(network_thread, receiver),
+        send_call_(send_call),
+        send_transport_(send_transport),
+        env_(env) {
+    if (send_call_) {
+      network_thread_->PostTask([send_call = send_call_]() {
+        send_call->SignalChannelNetworkState(MediaType::AUDIO, kNetworkUp);
+        send_call->SignalChannelNetworkState(MediaType::VIDEO, kNetworkUp);
+      });
+    }
+  }
+
+  bool SendRtp(std::span<const uint8_t> packet,
+               const PacketOptions& options) override {
+    bool sent = send_transport_->SendRtp(packet, options);
+    if (sent && send_call_) {
+      PacketInfo packet_info;
+      packet_info.included_in_feedback = options.included_in_feedback;
+      packet_info.included_in_allocation = options.included_in_allocation;
+      packet_info.packet_size_bytes = packet.size();
+      packet_info.packet_type = PacketType::kData;
+      SentPacketInfo sent_packet(
+          options.packet_id, env_.clock().TimeInMilliseconds(), packet_info);
+      network_thread_->PostTask([send_call = send_call_, sent_packet]() {
+        send_call->OnSentPacket(sent_packet);
+      });
+    }
+    return sent;
+  }
+
+  bool SendRtcp(std::span<const uint8_t> packet,
+                const PacketOptions& options) override {
+    return send_transport_->SendRtcp(packet, options);
+  }
+
+ private:
+  Call* const send_call_;
+  Transport* const send_transport_;
+  const Environment& env_;
+};
+
+namespace {
+CreateTestEnvironmentOptions GetTestEnvironmentOptions(
+    TimeController* time_controller,
+    const FieldTrials* field_trials) {
+  CreateTestEnvironmentOptions options{.field_trials = field_trials};
+  if (time_controller != nullptr) {
+    options.time = time_controller;
+  }
+  return options;
+}
+}  // namespace
+
+CallTest::CallTest(FieldTrials field_trials)
+    : CallTest(/*time_controller=*/static_cast<TimeController*>(nullptr),
+               std::move(field_trials)) {}
+
+CallTest::CallTest(TimeController* time_controller, FieldTrials field_trials)
+    : owned_time_controller_(nullptr),
+      time_controller_(time_controller),
+      field_trials_(std::move(field_trials)),
+      env_(CreateTestEnvironment(
+          GetTestEnvironmentOptions(time_controller_, &field_trials_))),
+      send_env_(env_),
+      recv_env_(env_),
       audio_send_config_(/*send_transport=*/nullptr),
       audio_send_stream_(nullptr),
       frame_generator_capturer_(nullptr),
-      fake_encoder_factory_([this]() {
-        std::unique_ptr<FakeEncoder> fake_encoder;
-        if (video_encoder_configs_[0].codec_type == kVideoCodecVP8) {
-          fake_encoder = std::make_unique<FakeVp8Encoder>(clock_);
-        } else {
-          fake_encoder = std::make_unique<FakeEncoder>(clock_);
-        }
-        fake_encoder->SetMaxBitrate(fake_encoder_max_bitrate_);
-        return fake_encoder;
-      }),
+      fake_encoder_factory_(
+          [this](const Environment& env, const SdpVideoFormat& format) {
+            std::unique_ptr<FakeEncoder> fake_encoder;
+            if (video_encoder_configs_[0].codec_type == kVideoCodecVP8) {
+              fake_encoder = std::make_unique<FakeVp8Encoder>(env);
+            } else {
+              fake_encoder = std::make_unique<FakeEncoder>(env);
+            }
+            fake_encoder->SetMaxBitrate(fake_encoder_max_bitrate_);
+            return fake_encoder;
+          }),
       fake_decoder_factory_([]() { return std::make_unique<FakeDecoder>(); }),
       bitrate_allocator_factory_(CreateBuiltinVideoBitrateAllocatorFactory()),
       num_video_streams_(1),
@@ -59,11 +229,42 @@ CallTest::CallTest()
       num_flexfec_streams_(0),
       audio_decoder_factory_(CreateBuiltinAudioDecoderFactory()),
       audio_encoder_factory_(CreateBuiltinAudioEncoderFactory()),
-      task_queue_(task_queue_factory_->CreateTaskQueue(
+      network_thread_(time_controller_ != nullptr
+                          ? time_controller_->CreateThread(
+                                "CallNetwork",
+                                std::make_unique<NullSocketServer>())
+                          : Thread::CreateWithSocketServer()),
+      transport_thread_(time_controller_ != nullptr
+                            ? time_controller_->CreateThread("CallTransport")
+                            : Thread::Create()),
+      task_queue_(env_.task_queue_factory().CreateTaskQueue(
           "CallTestTaskQueue",
-          TaskQueueFactory::Priority::NORMAL)) {}
+          TaskQueueFactory::Priority::kNormal)) {
+  if (time_controller_ == nullptr) {
+    network_thread_->Start();
+    transport_thread_->Start();
+  }
+}
+
+CallTest::CallTest(std::unique_ptr<TimeController> time_controller,
+                   FieldTrials field_trials)
+    : CallTest(time_controller.get(), std::move(field_trials)) {
+  owned_time_controller_ = std::move(time_controller);
+}
 
 CallTest::~CallTest() = default;
+
+void CallTest::SetSendEventLog(std::unique_ptr<RtcEventLog> event_log) {
+  EnvironmentFactory f(env_);
+  f.Set(std::move(event_log));
+  send_env_ = f.Create();
+}
+
+void CallTest::SetRecvEventLog(std::unique_ptr<RtcEventLog> event_log) {
+  EnvironmentFactory f(env_);
+  f.Set(std::move(event_log));
+  recv_env_ = f.Create();
+}
 
 void CallTest::RegisterRtpExtension(const RtpExtension& extension) {
   for (const RtpExtension& registered_extension : rtp_extensions_) {
@@ -89,19 +290,21 @@ void CallTest::RegisterRtpExtension(const RtpExtension& extension) {
 }
 
 void CallTest::RunBaseTest(BaseTest* test) {
+  test->SetTimeController(time_controller_);
   SendTask(task_queue(), [this, test]() {
     num_video_streams_ = test->GetNumVideoStreams();
     num_audio_streams_ = test->GetNumAudioStreams();
     num_flexfec_streams_ = test->GetNumFlexfecStreams();
     RTC_DCHECK(num_video_streams_ > 0 || num_audio_streams_ > 0);
-    Call::Config send_config(send_event_log_.get());
+    CallConfig send_config = SendCallConfig();
+    CallConfig recv_config = RecvCallConfig();
     test->ModifySenderBitrateConfig(&send_config.bitrate_config);
     if (num_audio_streams_ > 0) {
       CreateFakeAudioDevices(test->CreateCapturer(), test->CreateRenderer());
       test->OnFakeAudioDevicesCreated(fake_send_audio_device_.get(),
                                       fake_recv_audio_device_.get());
-      apm_send_ = AudioProcessingBuilder().Create();
-      apm_recv_ = AudioProcessingBuilder().Create();
+      apm_send_ = BuiltinAudioProcessingBuilder().Build(send_config.env);
+      apm_recv_ = BuiltinAudioProcessingBuilder().Build(recv_config.env);
       EXPECT_EQ(0, fake_send_audio_device_->Init());
       EXPECT_EQ(0, fake_recv_audio_device_->Init());
       AudioState::Config audio_state_config;
@@ -112,9 +315,8 @@ void CallTest::RunBaseTest(BaseTest* test) {
       fake_send_audio_device_->RegisterAudioCallback(
           send_config.audio_state->audio_transport());
     }
-    CreateSenderCall(send_config);
+    CreateSenderCall(std::move(send_config));
     if (test->ShouldCreateReceivers()) {
-      Call::Config recv_config(recv_event_log_.get());
       test->ModifyReceiverBitrateConfig(&recv_config.bitrate_config);
       if (num_audio_streams_ > 0) {
         AudioState::Config audio_state_config;
@@ -125,27 +327,32 @@ void CallTest::RunBaseTest(BaseTest* test) {
         fake_recv_audio_device_->RegisterAudioCallback(
             recv_config.audio_state->audio_transport());
       }
-      CreateReceiverCall(recv_config);
+      CreateReceiverCall(std::move(recv_config));
     }
     test->OnCallsCreated(sender_call_.get(), receiver_call_.get());
-    CreateReceiveTransport(test->GetReceiveTransportConfig(), test);
-    CreateSendTransport(test->GetSendTransportConfig(), test);
+    PacketReceiver* send_receiver =
+        test->ShouldCreateReceivers()
+            ? (receiver_call_ ? receiver_call_->Receiver() : nullptr)
+            : (sender_call_ ? sender_call_->Receiver() : nullptr);
+    PacketReceiver* receive_receiver =
+        test->ShouldCreateReceivers()
+            ? (sender_call_ ? sender_call_->Receiver() : nullptr)
+            : nullptr;
+    CreateReceiveTransport(test->GetReceiveTransportConfig(), test,
+                           receive_receiver);
+    CreateSendTransport(test->GetSendTransportConfig(), test, send_receiver);
     test->OnTransportCreated(send_transport_.get(), send_simulated_network_,
                              receive_transport_.get(),
                              receive_simulated_network_);
     if (test->ShouldCreateReceivers()) {
-      if (num_video_streams_ > 0)
+      network_thread()->BlockingCall([this]() {
         receiver_call_->SignalChannelNetworkState(MediaType::VIDEO, kNetworkUp);
-      if (num_audio_streams_ > 0)
         receiver_call_->SignalChannelNetworkState(MediaType::AUDIO, kNetworkUp);
-    } else {
-      // Sender-only call delivers to itself.
-      send_transport_->SetReceiver(sender_call_->Receiver());
-      receive_transport_->SetReceiver(nullptr);
+      });
     }
 
     CreateSendConfig(num_video_streams_, num_audio_streams_,
-                     num_flexfec_streams_, send_transport_.get());
+                     num_flexfec_streams_, send_transport_bridge_.get());
     if (test->ShouldCreateReceivers()) {
       CreateMatchingReceiveConfigs();
     }
@@ -174,9 +381,9 @@ void CallTest::RunBaseTest(BaseTest* test) {
     }
 
     if (num_video_streams_ > 0) {
-      int width = kDefaultWidth;
-      int height = kDefaultHeight;
-      int frame_rate = kDefaultFramerate;
+      int width = VideoTestConstants::kDefaultWidth;
+      int height = VideoTestConstants::kDefaultHeight;
+      int frame_rate = VideoTestConstants::kDefaultFramerate;
       test->ModifyVideoCaptureStartResolution(&width, &height, &frame_rate);
       test->ModifyVideoDegradationPreference(&degradation_preference_);
       CreateFrameGeneratorCapturer(frame_rate, width, height);
@@ -192,9 +399,6 @@ void CallTest::RunBaseTest(BaseTest* test) {
     Stop();
     test->OnStreamsStopped();
     DestroyStreams();
-    send_transport_.reset();
-    receive_transport_.reset();
-
     frame_generator_capturer_ = nullptr;
     DestroyCalls();
 
@@ -203,56 +407,106 @@ void CallTest::RunBaseTest(BaseTest* test) {
   });
 }
 
-void CallTest::CreateCalls() {
-  CreateCalls(Call::Config(send_event_log_.get()),
-              Call::Config(recv_event_log_.get()));
-}
-
-void CallTest::CreateCalls(const Call::Config& sender_config,
-                           const Call::Config& receiver_config) {
-  CreateSenderCall(sender_config);
-  CreateReceiverCall(receiver_config);
-}
-
-void CallTest::CreateSenderCall() {
-  CreateSenderCall(Call::Config(send_event_log_.get()));
-}
-
-void CallTest::CreateSenderCall(const Call::Config& config) {
-  auto sender_config = config;
-  sender_config.task_queue_factory = task_queue_factory_.get();
+CallConfig CallTest::SendCallConfig(TaskQueueBase* worker_task_queue) const {
+  if (worker_task_queue == nullptr) {
+    worker_task_queue = task_queue_.get();
+  }
+  CallConfig sender_config(send_env_, worker_task_queue, network_thread_.get());
   sender_config.network_state_predictor_factory =
       network_state_predictor_factory_.get();
   sender_config.network_controller_factory = network_controller_factory_.get();
-  sender_config.trials = &field_trials_;
-  sender_call_.reset(Call::Create(sender_config));
+  return sender_config;
 }
 
-void CallTest::CreateReceiverCall(const Call::Config& config) {
-  auto receiver_config = config;
-  receiver_config.task_queue_factory = task_queue_factory_.get();
-  receiver_config.trials = &field_trials_;
-  receiver_call_.reset(Call::Create(receiver_config));
+CallConfig CallTest::RecvCallConfig(TaskQueueBase* worker_task_queue) const {
+  if (worker_task_queue == nullptr) {
+    worker_task_queue = task_queue_.get();
+  }
+  return CallConfig(recv_env_, worker_task_queue, network_thread_.get());
+}
+
+void CallTest::CreateCalls(TaskQueueBase* worker_task_queue) {
+  CreateCalls(SendCallConfig(worker_task_queue),
+              RecvCallConfig(worker_task_queue));
+}
+
+void CallTest::CreateCalls(CallConfig sender_config,
+                           CallConfig receiver_config) {
+  CreateSenderCall(std::move(sender_config));
+  CreateReceiverCall(std::move(receiver_config));
+}
+
+void CallTest::CreateSenderCall(TaskQueueBase* worker_task_queue) {
+  CreateSenderCall(SendCallConfig(worker_task_queue));
+}
+
+void CallTest::CreateSenderCall(CallConfig config) {
+  TaskQueueBase* worker = config.worker_task_queue;
+  if (worker->IsCurrent()) {
+    sender_call_ = Call::Create(std::move(config));
+  } else {
+    SendTask(worker, [this, config = std::move(config)]() mutable {
+      sender_call_ = Call::Create(std::move(config));
+    });
+  }
+}
+
+void CallTest::CreateReceiverCall(TaskQueueBase* worker_task_queue) {
+  CreateReceiverCall(RecvCallConfig(worker_task_queue));
+}
+
+void CallTest::CreateReceiverCall(CallConfig config) {
+  TaskQueueBase* worker = config.worker_task_queue;
+  if (worker->IsCurrent()) {
+    receiver_call_ = Call::Create(std::move(config));
+  } else {
+    SendTask(worker, [this, config = std::move(config)]() mutable {
+      receiver_call_ = Call::Create(std::move(config));
+    });
+  }
 }
 
 void CallTest::DestroyCalls() {
   send_transport_.reset();
   receive_transport_.reset();
-  sender_call_.reset();
-  receiver_call_.reset();
+  send_transport_bridge_.reset();
+  receive_transport_bridge_.reset();
+
+  // Flush any pending packet delivery or OnSentPacket tasks on the network
+  // thread before destroying the Call instances.
+  network_thread()->BlockingCall([]() {});
+
+  if (sender_call_) {
+    TaskQueueBase* worker = sender_call_->worker_thread();
+    if (worker->IsCurrent()) {
+      sender_call_.reset();
+    } else {
+      SendTask(worker, [this]() { sender_call_.reset(); });
+    }
+  }
+  if (receiver_call_) {
+    TaskQueueBase* worker = receiver_call_->worker_thread();
+    if (worker->IsCurrent()) {
+      receiver_call_.reset();
+    } else {
+      SendTask(worker, [this]() { receiver_call_.reset(); });
+    }
+  }
 }
 
 void CallTest::CreateVideoSendConfig(VideoSendStream::Config* video_config,
                                      size_t num_video_streams,
                                      size_t num_used_ssrcs,
                                      Transport* send_transport) {
-  RTC_DCHECK_LE(num_video_streams + num_used_ssrcs, kNumSsrcs);
+  RTC_DCHECK_LE(num_video_streams + num_used_ssrcs,
+                VideoTestConstants::kNumSsrcs);
   *video_config = VideoSendStream::Config(send_transport);
   video_config->encoder_settings.encoder_factory = &fake_encoder_factory_;
   video_config->encoder_settings.bitrate_allocator_factory =
       bitrate_allocator_factory_.get();
   video_config->rtp.payload_name = "FAKE";
-  video_config->rtp.payload_type = kFakeVideoSendPayloadType;
+  video_config->rtp.payload_type =
+      VideoTestConstants::kFakeVideoSendPayloadType;
   video_config->rtp.extmap_allow_mixed = true;
   AddRtpExtensionByUri(RtpExtension::kTransportSequenceNumberUri,
                        &video_config->rtp.extensions);
@@ -272,7 +526,8 @@ void CallTest::CreateVideoSendConfig(VideoSendStream::Config* video_config,
                              &video_encoder_configs_.back());
   }
   for (size_t i = 0; i < num_video_streams; ++i)
-    video_config->rtp.ssrcs.push_back(kVideoSendSsrcs[num_used_ssrcs + i]);
+    video_config->rtp.ssrcs.push_back(
+        VideoTestConstants::kVideoSendSsrcs[num_used_ssrcs + i]);
   AddRtpExtensionByUri(RtpExtension::kVideoRotationUri,
                        &video_config->rtp.extensions);
   AddRtpExtensionByUri(RtpExtension::kColorSpaceUri,
@@ -286,12 +541,14 @@ void CallTest::CreateAudioAndFecSendConfigs(size_t num_audio_streams,
   RTC_DCHECK_LE(num_flexfec_streams, 1);
   if (num_audio_streams > 0) {
     AudioSendStream::Config audio_send_config(send_transport);
-    audio_send_config.rtp.ssrc = kAudioSendSsrc;
+    audio_send_config.rtp.ssrc = VideoTestConstants::kAudioSendSsrc;
     AddRtpExtensionByUri(RtpExtension::kTransportSequenceNumberUri,
                          &audio_send_config.rtp.extensions);
+    audio_send_config.include_in_congestion_control_allocation = true;
 
     audio_send_config.send_codec_spec = AudioSendStream::Config::SendCodecSpec(
-        kAudioSendPayloadType, {"opus", 48000, 2, {{"stereo", "1"}}});
+        VideoTestConstants::kAudioSendPayloadType,
+        {"opus", 48000, 2, {{"stereo", "1"}}});
     audio_send_config.min_bitrate_bps = 6000;
     audio_send_config.max_bitrate_bps = 60000;
     audio_send_config.encoder_factory = audio_encoder_factory_;
@@ -300,7 +557,7 @@ void CallTest::CreateAudioAndFecSendConfigs(size_t num_audio_streams,
 
   // TODO(brandtr): Update this when we support multistream protection.
   if (num_flexfec_streams > 0) {
-    SetSendFecConfig({kVideoSendSsrcs[0]});
+    SetSendFecConfig({VideoTestConstants::kVideoSendSsrcs[0]});
   }
 }
 
@@ -309,23 +566,38 @@ void CallTest::SetAudioConfig(const AudioSendStream::Config& config) {
 }
 
 void CallTest::SetSendFecConfig(std::vector<uint32_t> video_send_ssrcs) {
-  GetVideoSendConfig()->rtp.flexfec.payload_type = kFlexfecPayloadType;
-  GetVideoSendConfig()->rtp.flexfec.ssrc = kFlexfecSendSsrc;
+  GetVideoSendConfig()->rtp.flexfec.payload_type =
+      VideoTestConstants::kFlexfecPayloadType;
+  GetVideoSendConfig()->rtp.flexfec.ssrc = VideoTestConstants::kFlexfecSendSsrc;
   GetVideoSendConfig()->rtp.flexfec.protected_media_ssrcs = video_send_ssrcs;
 }
 
 void CallTest::SetSendUlpFecConfig(VideoSendStream::Config* send_config) {
-  send_config->rtp.ulpfec.red_payload_type = kRedPayloadType;
-  send_config->rtp.ulpfec.ulpfec_payload_type = kUlpfecPayloadType;
-  send_config->rtp.ulpfec.red_rtx_payload_type = kRtxRedPayloadType;
+  send_config->rtp.ulpfec.red_payload_type =
+      VideoTestConstants::kRedPayloadType;
+  send_config->rtp.ulpfec.ulpfec_payload_type =
+      VideoTestConstants::kUlpfecPayloadType;
+  send_config->rtp.ulpfec.red_rtx_payload_type =
+      VideoTestConstants::kRtxRedPayloadType;
 }
 
 void CallTest::SetReceiveUlpFecConfig(
     VideoReceiveStreamInterface::Config* receive_config) {
-  receive_config->rtp.red_payload_type = kRedPayloadType;
-  receive_config->rtp.ulpfec_payload_type = kUlpfecPayloadType;
-  receive_config->rtp.rtx_associated_payload_types[kRtxRedPayloadType] =
-      kRedPayloadType;
+  receive_config->rtp.red_payload_type = VideoTestConstants::kRedPayloadType;
+  receive_config->rtp.ulpfec_payload_type =
+      VideoTestConstants::kUlpfecPayloadType;
+  receive_config->rtp
+      .rtx_associated_payload_types[VideoTestConstants::kRtxRedPayloadType] =
+      VideoTestConstants::kRedPayloadType;
+}
+
+void CallTest::CreateSendConfig(size_t num_video_streams,
+                                size_t num_audio_streams,
+                                size_t num_flexfec_streams) {
+  CreateSendConfig(num_video_streams, num_audio_streams, num_flexfec_streams,
+                   send_transport_bridge_
+                       ? static_cast<Transport*>(send_transport_bridge_.get())
+                       : static_cast<Transport*>(send_transport_.get()));
 }
 
 void CallTest::CreateSendConfig(size_t num_video_streams,
@@ -346,15 +618,15 @@ void CallTest::CreateMatchingVideoReceiveConfigs(
     const VideoSendStream::Config& video_send_config,
     Transport* rtcp_send_transport) {
   CreateMatchingVideoReceiveConfigs(video_send_config, rtcp_send_transport,
-                                    &fake_decoder_factory_, absl::nullopt,
-                                    false, 0);
+                                    &fake_decoder_factory_, std::nullopt, false,
+                                    0);
 }
 
 void CallTest::CreateMatchingVideoReceiveConfigs(
     const VideoSendStream::Config& video_send_config,
     Transport* rtcp_send_transport,
     VideoDecoderFactory* decoder_factory,
-    absl::optional<size_t> decode_sub_stream,
+    std::optional<size_t> decode_sub_stream,
     bool receiver_reference_time_report,
     int rtp_history_ms) {
   AddMatchingVideoReceiveConfigs(
@@ -368,12 +640,11 @@ void CallTest::AddMatchingVideoReceiveConfigs(
     const VideoSendStream::Config& video_send_config,
     Transport* rtcp_send_transport,
     VideoDecoderFactory* decoder_factory,
-    absl::optional<size_t> decode_sub_stream,
+    std::optional<size_t> decode_sub_stream,
     bool receiver_reference_time_report,
     int rtp_history_ms) {
   RTC_DCHECK(!video_send_config.rtp.ssrcs.empty());
   VideoReceiveStreamInterface::Config default_config(rtcp_send_transport);
-  default_config.rtp.local_ssrc = kReceiverLocalVideoSsrc;
   default_config.rtp.nack.rtp_history_ms = rtp_history_ms;
   // Enable RTT calculation so NTP time estimator will work.
   default_config.rtp.rtcp_xr.receiver_reference_time_report =
@@ -386,7 +657,8 @@ void CallTest::AddMatchingVideoReceiveConfigs(
     video_recv_config.decoders.clear();
     if (!video_send_config.rtp.rtx.ssrcs.empty()) {
       video_recv_config.rtp.rtx_ssrc = video_send_config.rtp.rtx.ssrcs[i];
-      video_recv_config.rtp.rtx_associated_payload_types[kSendRtxPayloadType] =
+      video_recv_config.rtp.rtx_associated_payload_types
+          [VideoTestConstants::kSendRtxPayloadType] =
           video_send_config.rtp.payload_type;
     }
     video_recv_config.rtp.remote_ssrc = video_send_config.rtp.ssrcs[i];
@@ -427,15 +699,15 @@ void CallTest::CreateMatchingAudioConfigs(Transport* transport,
 
 AudioReceiveStreamInterface::Config CallTest::CreateMatchingAudioConfig(
     const AudioSendStream::Config& send_config,
-    rtc::scoped_refptr<AudioDecoderFactory> audio_decoder_factory,
+    scoped_refptr<AudioDecoderFactory> audio_decoder_factory,
     Transport* transport,
     std::string sync_group) {
   AudioReceiveStreamInterface::Config audio_config;
-  audio_config.rtp.local_ssrc = kReceiverLocalAudioSsrc;
   audio_config.rtcp_send_transport = transport;
   audio_config.rtp.remote_ssrc = send_config.rtp.ssrc;
   audio_config.decoder_factory = audio_decoder_factory;
-  audio_config.decoder_map = {{kAudioSendPayloadType, {"opus", 48000, 2}}};
+  audio_config.decoder_map = {
+      {VideoTestConstants::kAudioSendPayloadType, {"opus", 48000, 2}}};
   audio_config.sync_group = sync_group;
   return audio_config;
 }
@@ -445,9 +717,8 @@ void CallTest::CreateMatchingFecConfig(
     const VideoSendStream::Config& send_config) {
   FlexfecReceiveStream::Config config(transport);
   config.payload_type = send_config.rtp.flexfec.payload_type;
-  config.rtp.remote_ssrc = send_config.rtp.flexfec.ssrc;
+  config.remote_ssrc = send_config.rtp.flexfec.ssrc;
   config.protected_media_ssrcs = send_config.rtp.flexfec.protected_media_ssrcs;
-  config.rtp.local_ssrc = kReceiverLocalVideoSsrc;
   if (!video_receive_configs_.empty()) {
     video_receive_configs_[0].rtp.protected_by_flexfec = true;
     video_receive_configs_[0].rtp.packet_sink_ = this;
@@ -472,9 +743,9 @@ void CallTest::CreateFrameGeneratorCapturerWithDrift(Clock* clock,
   auto frame_generator_capturer =
       std::make_unique<test::FrameGeneratorCapturer>(
           clock,
-          test::CreateSquareFrameGenerator(width, height, absl::nullopt,
-                                           absl::nullopt),
-          framerate * speed, *task_queue_factory_);
+          test::CreateSquareFrameGenerator(width, height, std::nullopt,
+                                           std::nullopt),
+          framerate * speed, env_.task_queue_factory());
   frame_generator_capturer_ = frame_generator_capturer.get();
   frame_generator_capturer->Init();
   video_sources_.push_back(std::move(frame_generator_capturer));
@@ -487,10 +758,10 @@ void CallTest::CreateFrameGeneratorCapturer(int framerate,
   video_sources_.clear();
   auto frame_generator_capturer =
       std::make_unique<test::FrameGeneratorCapturer>(
-          clock_,
-          test::CreateSquareFrameGenerator(width, height, absl::nullopt,
-                                           absl::nullopt),
-          framerate, *task_queue_factory_);
+          &env_.clock(),
+          test::CreateSquareFrameGenerator(width, height, std::nullopt,
+                                           std::nullopt),
+          framerate, env_.task_queue_factory());
   frame_generator_capturer_ = frame_generator_capturer.get();
   frame_generator_capturer->Init();
   video_sources_.push_back(std::move(frame_generator_capturer));
@@ -500,10 +771,10 @@ void CallTest::CreateFrameGeneratorCapturer(int framerate,
 void CallTest::CreateFakeAudioDevices(
     std::unique_ptr<TestAudioDeviceModule::Capturer> capturer,
     std::unique_ptr<TestAudioDeviceModule::Renderer> renderer) {
-  fake_send_audio_device_ = TestAudioDeviceModule::Create(
-      task_queue_factory_.get(), std::move(capturer), nullptr, 1.f);
-  fake_recv_audio_device_ = TestAudioDeviceModule::Create(
-      task_queue_factory_.get(), nullptr, std::move(renderer), 1.f);
+  fake_send_audio_device_ =
+      TestAudioDeviceModule::Create(env_, std::move(capturer), nullptr, 1.f);
+  fake_recv_audio_device_ =
+      TestAudioDeviceModule::Create(env_, nullptr, std::move(renderer), 1.f);
 }
 
 void CallTest::CreateVideoStreams() {
@@ -511,8 +782,9 @@ void CallTest::CreateVideoStreams() {
   CreateVideoSendStreams();
   for (size_t i = 0; i < video_receive_configs_.size(); ++i) {
     video_receive_streams_.push_back(receiver_call_->CreateVideoReceiveStream(
-        video_receive_configs_[i].Copy()));
+        std::move(video_receive_configs_[i])));
   }
+  video_receive_configs_.clear();
 }
 
 void CallTest::CreateVideoSendStreams() {
@@ -520,7 +792,7 @@ void CallTest::CreateVideoSendStreams() {
 
   // We currently only support testing external fec controllers with a single
   // VideoSendStream.
-  if (fec_controller_factory_.get()) {
+  if (fec_controller_factory_) {
     RTC_DCHECK_LE(video_send_configs_.size(), 1);
   }
 
@@ -540,10 +812,10 @@ void CallTest::CreateVideoSendStreams() {
   video_send_streams_.resize(video_send_configs_.size(), nullptr);
 
   for (size_t i : streams_creation_order) {
-    if (fec_controller_factory_.get()) {
+    if (fec_controller_factory_) {
       video_send_streams_[i] = sender_call_->CreateVideoSendStream(
           video_send_configs_[i].Copy(), video_encoder_configs_[i].Copy(),
-          fec_controller_factory_->CreateFecController());
+          nullptr, fec_controller_factory_->CreateFecController(send_env_));
     } else {
       video_send_streams_[i] = sender_call_->CreateVideoSendStream(
           video_send_configs_[i].Copy(), video_encoder_configs_[i].Copy());
@@ -562,9 +834,10 @@ void CallTest::CreateAudioStreams() {
   RTC_DCHECK(audio_receive_streams_.empty());
   audio_send_stream_ = sender_call_->CreateAudioSendStream(audio_send_config_);
   for (size_t i = 0; i < audio_receive_configs_.size(); ++i) {
-    audio_receive_streams_.push_back(
-        receiver_call_->CreateAudioReceiveStream(audio_receive_configs_[i]));
+    audio_receive_streams_.push_back(receiver_call_->CreateAudioReceiveStream(
+        std::move(audio_receive_configs_[i])));
   }
+  audio_receive_configs_.clear();
 }
 
 void CallTest::CreateFlexfecStreams() {
@@ -577,30 +850,50 @@ void CallTest::CreateFlexfecStreams() {
 
 void CallTest::CreateSendTransport(const BuiltInNetworkBehaviorConfig& config,
                                    RtpRtcpObserver* observer) {
-  PacketReceiver* receiver =
-      receiver_call_ ? receiver_call_->Receiver() : nullptr;
+  CreateSendTransport(config, observer,
+                      receiver_call_ ? receiver_call_->Receiver() : nullptr);
+}
 
+void CallTest::CreateSendTransport(const BuiltInNetworkBehaviorConfig& config,
+                                   RtpRtcpObserver* observer,
+                                   PacketReceiver* receiver) {
   auto network = std::make_unique<SimulatedNetwork>(config);
   send_simulated_network_ = network.get();
+  auto fake_network_pipe = std::make_unique<FakeNetworkPipe>(
+      &env_.clock(), std::move(network), nullptr);
+  FakeNetworkPipe* fake_network_pipe_ptr = fake_network_pipe.get();
   send_transport_ = std::make_unique<PacketTransport>(
-      task_queue(), sender_call_.get(), observer,
-      test::PacketTransport::kSender, payload_type_map_,
-      std::make_unique<FakeNetworkPipe>(Clock::GetRealTimeClock(),
-                                        std::move(network), receiver),
+      env_, transport_thread_.get(), nullptr, observer,
+      PacketTransport::kSender, payload_type_map_, std::move(fake_network_pipe),
       rtp_extensions_, rtp_extensions_);
+  send_transport_bridge_ =
+      std::make_unique<SendingTransportToNetworkPacketBridge>(
+          network_thread_.get(), receiver, sender_call_.get(),
+          send_transport_.get(), env_);
+  fake_network_pipe_ptr->SetReceiver(send_transport_bridge_.get());
 }
 
 void CallTest::CreateReceiveTransport(
     const BuiltInNetworkBehaviorConfig& config,
     RtpRtcpObserver* observer) {
+  CreateReceiveTransport(config, observer,
+                         sender_call_ ? sender_call_->Receiver() : nullptr);
+}
+
+void CallTest::CreateReceiveTransport(
+    const BuiltInNetworkBehaviorConfig& config,
+    RtpRtcpObserver* observer,
+    PacketReceiver* receiver) {
+  receive_transport_bridge_ = std::make_unique<TransportToNetworkPacketBridge>(
+      network_thread_.get(), receiver);
+
   auto network = std::make_unique<SimulatedNetwork>(config);
   receive_simulated_network_ = network.get();
   receive_transport_ = std::make_unique<PacketTransport>(
-      task_queue(), nullptr, observer, test::PacketTransport::kReceiver,
-      payload_type_map_,
-      std::make_unique<FakeNetworkPipe>(Clock::GetRealTimeClock(),
-                                        std::move(network),
-                                        sender_call_->Receiver()),
+      env_, transport_thread_.get(), nullptr, observer,
+      PacketTransport::kReceiver, payload_type_map_,
+      std::make_unique<FakeNetworkPipe>(&env_.clock(), std::move(network),
+                                        receive_transport_bridge_.get()),
       rtp_extensions_, rtp_extensions_);
 }
 
@@ -619,11 +912,16 @@ void CallTest::Start() {
     audio_recv_stream->Start();
 }
 
+void CallTest::StartVideoSources() {
+  for (size_t i = 0; i < video_sources_.size(); ++i) {
+    video_sources_[i]->Start();
+  }
+}
+
 void CallTest::StartVideoStreams() {
+  StartVideoSources();
   for (size_t i = 0; i < video_send_streams_.size(); ++i) {
-    std::vector<bool> active_rtp_streams(
-        video_send_configs_[i].rtp.ssrcs.size(), true);
-    video_send_streams_[i]->StartPerRtpStream(active_rtp_streams);
+    video_send_streams_[i]->Start();
   }
   for (VideoReceiveStreamInterface* video_recv_stream : video_receive_streams_)
     video_recv_stream->Start();
@@ -709,52 +1007,38 @@ void CallTest::OnRtpPacket(const RtpPacketReceived& packet) {
     flexfec_recv_stream->OnRtpPacket(packet);
 }
 
-absl::optional<RtpExtension> CallTest::GetRtpExtensionByUri(
+std::optional<RtpExtension> CallTest::GetRtpExtensionByUri(
     const std::string& uri) const {
   for (const auto& extension : rtp_extensions_) {
     if (extension.uri == uri) {
       return extension;
     }
   }
-  return absl::nullopt;
+  return std::nullopt;
 }
 
 void CallTest::AddRtpExtensionByUri(
     const std::string& uri,
     std::vector<RtpExtension>* extensions) const {
-  const absl::optional<RtpExtension> extension = GetRtpExtensionByUri(uri);
+  const std::optional<RtpExtension> extension = GetRtpExtensionByUri(uri);
   if (extension) {
     extensions->push_back(*extension);
   }
 }
 
-constexpr size_t CallTest::kNumSsrcs;
-const int CallTest::kDefaultWidth;
-const int CallTest::kDefaultHeight;
-const int CallTest::kDefaultFramerate;
-const uint32_t CallTest::kSendRtxSsrcs[kNumSsrcs] = {
-    0xBADCAFD, 0xBADCAFE, 0xBADCAFF, 0xBADCB00, 0xBADCB01, 0xBADCB02};
-const uint32_t CallTest::kVideoSendSsrcs[kNumSsrcs] = {
-    0xC0FFED, 0xC0FFEE, 0xC0FFEF, 0xC0FFF0, 0xC0FFF1, 0xC0FFF2};
-const uint32_t CallTest::kAudioSendSsrc = 0xDEADBEEF;
-const uint32_t CallTest::kFlexfecSendSsrc = 0xBADBEEF;
-const uint32_t CallTest::kReceiverLocalVideoSsrc = 0x123456;
-const uint32_t CallTest::kReceiverLocalAudioSsrc = 0x1234567;
-const int CallTest::kNackRtpHistoryMs = 1000;
-
 const std::map<uint8_t, MediaType> CallTest::payload_type_map_ = {
-    {CallTest::kVideoSendPayloadType, MediaType::VIDEO},
-    {CallTest::kFakeVideoSendPayloadType, MediaType::VIDEO},
-    {CallTest::kSendRtxPayloadType, MediaType::VIDEO},
-    {CallTest::kPayloadTypeVP8, MediaType::VIDEO},
-    {CallTest::kPayloadTypeVP9, MediaType::VIDEO},
-    {CallTest::kPayloadTypeH264, MediaType::VIDEO},
-    {CallTest::kPayloadTypeGeneric, MediaType::VIDEO},
-    {CallTest::kRedPayloadType, MediaType::VIDEO},
-    {CallTest::kRtxRedPayloadType, MediaType::VIDEO},
-    {CallTest::kUlpfecPayloadType, MediaType::VIDEO},
-    {CallTest::kFlexfecPayloadType, MediaType::VIDEO},
-    {CallTest::kAudioSendPayloadType, MediaType::AUDIO}};
+    {VideoTestConstants::kVideoSendPayloadType, MediaType::VIDEO},
+    {VideoTestConstants::kFakeVideoSendPayloadType, MediaType::VIDEO},
+    {VideoTestConstants::kSendRtxPayloadType, MediaType::VIDEO},
+    {VideoTestConstants::kPayloadTypeVP8, MediaType::VIDEO},
+    {VideoTestConstants::kPayloadTypeVP9, MediaType::VIDEO},
+    {VideoTestConstants::kPayloadTypeH264, MediaType::VIDEO},
+    {VideoTestConstants::kPayloadTypeGeneric, MediaType::VIDEO},
+    {VideoTestConstants::kRedPayloadType, MediaType::VIDEO},
+    {VideoTestConstants::kRtxRedPayloadType, MediaType::VIDEO},
+    {VideoTestConstants::kUlpfecPayloadType, MediaType::VIDEO},
+    {VideoTestConstants::kFlexfecPayloadType, MediaType::VIDEO},
+    {VideoTestConstants::kAudioSendPayloadType, MediaType::AUDIO}};
 
 BaseTest::BaseTest() {}
 
@@ -770,9 +1054,9 @@ std::unique_ptr<TestAudioDeviceModule::Renderer> BaseTest::CreateRenderer() {
   return TestAudioDeviceModule::CreateDiscardRenderer(48000);
 }
 
-void BaseTest::OnFakeAudioDevicesCreated(
-    TestAudioDeviceModule* send_audio_device,
-    TestAudioDeviceModule* recv_audio_device) {}
+void BaseTest::OnFakeAudioDevicesCreated(AudioDeviceModule* send_audio_device,
+                                         AudioDeviceModule* recv_audio_device) {
+}
 
 void BaseTest::ModifySenderBitrateConfig(BitrateConstraints* bitrate_config) {}
 

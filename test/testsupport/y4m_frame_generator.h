@@ -13,11 +13,11 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "absl/strings/string_view.h"
 #include "api/test/frame_generator_interface.h"
-#include "rtc_base/checks.h"
 #include "test/testsupport/frame_reader.h"
 
 namespace webrtc {
@@ -44,11 +44,13 @@ class Y4mFrameGenerator : public FrameGeneratorInterface {
 
   VideoFrameData NextFrame() override;
 
-  void ChangeResolution(size_t width, size_t height) override {
-    RTC_CHECK_NOTREACHED();
-  }
+  void SkipNextFrame() override;
+
+  void ChangeResolution(size_t width, size_t height) override;
 
   Resolution GetResolution() const override;
+
+  std::optional<int> fps() const override { return fps_; }
 
  private:
   YuvFrameReaderImpl::RepeatMode ToYuvFrameReaderRepeatMode(
@@ -57,6 +59,7 @@ class Y4mFrameGenerator : public FrameGeneratorInterface {
   std::string filename_;
   size_t width_;
   size_t height_;
+  int fps_;
   const RepeatMode repeat_mode_;
 };
 

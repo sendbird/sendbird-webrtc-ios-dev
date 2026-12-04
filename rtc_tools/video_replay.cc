@@ -8,108 +8,132 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
-#include <stdio.h>
-
-#include <fstream>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "absl/flags/flag.h"
 #include "absl/flags/parse.h"
+#include "absl/strings/str_format.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
+#include "api/environment/environment.h"
+#include "api/environment/environment_factory.h"
 #include "api/field_trials.h"
+#include "api/field_trials_view.h"
 #include "api/media_types.h"
-#include "api/rtc_event_log/rtc_event_log.h"
-#include "api/task_queue/default_task_queue_factory.h"
+#include "api/rtp_header_extension_id.h"
+#include "api/rtp_parameters.h"
+#include "api/task_queue/task_queue_base.h"
+#include "api/task_queue/task_queue_factory.h"
 #include "api/test/video/function_video_decoder_factory.h"
-#include "api/transport/field_trial_based_config.h"
+#include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
+#include "api/video/encoded_image.h"
 #include "api/video/video_codec_type.h"
-#include "api/video_codecs/video_decoder.h"
+#include "api/video/video_sink_interface.h"
+#include "api/video_codecs/video_decoder_factory.h"
 #include "call/call.h"
-#include "common_video/libyuv/include/webrtc_libyuv.h"
+#include "call/call_config.h"
+#include "call/flexfec_receive_stream.h"
+#include "call/video_receive_stream.h"
 #include "media/engine/internal_decoder_factory.h"
 #include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
 #include "modules/rtp_rtcp/source/rtp_packet.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
 #include "modules/rtp_rtcp/source/rtp_util.h"
+#include "modules/video_coding/include/video_error_codes.h"
 #include "modules/video_coding/utility/ivf_file_writer.h"
 #include "rtc_base/checks.h"
-#include "rtc_base/string_to_number.h"
+#include "rtc_base/copy_on_write_buffer.h"
+#include "rtc_base/event.h"
+#include "rtc_base/logging.h"
 #include "rtc_base/strings/json.h"
-#include "rtc_base/time_utils.h"
+#include "rtc_base/thread.h"
 #include "system_wrappers/include/clock.h"
-#include "system_wrappers/include/sleep.h"
 #include "test/call_config_utils.h"
-#include "test/call_test.h"
 #include "test/encoder_settings.h"
 #include "test/fake_decoder.h"
 #include "test/gtest.h"
 #include "test/null_transport.h"
 #include "test/rtp_file_reader.h"
-#include "test/run_loop.h"
 #include "test/run_test.h"
-#include "test/test_video_capturer.h"
 #include "test/testsupport/frame_writer.h"
 #include "test/time_controller/simulated_time_controller.h"
 #include "test/video_renderer.h"
+#include "test/video_test_constants.h"
 
 // Flag for payload type.
 ABSL_FLAG(int,
           media_payload_type,
-          webrtc::test::CallTest::kPayloadTypeVP8,
+          webrtc::test::VideoTestConstants::kPayloadTypeVP8,
           "Media payload type");
 
 // Flag for RED payload type.
 ABSL_FLAG(int,
           red_payload_type,
-          webrtc::test::CallTest::kRedPayloadType,
+          webrtc::test::VideoTestConstants::kRedPayloadType,
           "RED payload type");
 
 // Flag for ULPFEC payload type.
 ABSL_FLAG(int,
           ulpfec_payload_type,
-          webrtc::test::CallTest::kUlpfecPayloadType,
+          webrtc::test::VideoTestConstants::kUlpfecPayloadType,
           "ULPFEC payload type");
 
 // Flag for FLEXFEC payload type.
 ABSL_FLAG(int,
           flexfec_payload_type,
-          webrtc::test::CallTest::kFlexfecPayloadType,
+          webrtc::test::VideoTestConstants::kFlexfecPayloadType,
           "FLEXFEC payload type");
 
 ABSL_FLAG(int,
           media_payload_type_rtx,
-          webrtc::test::CallTest::kSendRtxPayloadType,
+          webrtc::test::VideoTestConstants::kSendRtxPayloadType,
           "Media over RTX payload type");
 
 ABSL_FLAG(int,
           red_payload_type_rtx,
-          webrtc::test::CallTest::kRtxRedPayloadType,
+          webrtc::test::VideoTestConstants::kRtxRedPayloadType,
           "RED over RTX payload type");
 
 // Flag for SSRC and RTX SSRC.
 ABSL_FLAG(uint32_t,
           ssrc,
-          webrtc::test::CallTest::kVideoSendSsrcs[0],
+          webrtc::test::VideoTestConstants::kVideoSendSsrcs[0],
           "Incoming SSRC");
 ABSL_FLAG(uint32_t,
           ssrc_rtx,
-          webrtc::test::CallTest::kSendRtxSsrcs[0],
+          webrtc::test::VideoTestConstants::kSendRtxSsrcs[0],
           "Incoming RTX SSRC");
 
 ABSL_FLAG(uint32_t,
           ssrc_flexfec,
-          webrtc::test::CallTest::kFlexfecSendSsrc,
+          webrtc::test::VideoTestConstants::kFlexfecSendSsrc,
           "Incoming FLEXFEC SSRC");
 
-// Flag for abs-send-time id.
-ABSL_FLAG(int, abs_send_time_id, -1, "RTP extension ID for abs-send-time");
-
-// Flag for transmission-offset id.
-ABSL_FLAG(int,
-          transmission_offset_id,
-          -1,
-          "RTP extension ID for transmission-offset");
+ABSL_FLAG(std::vector<std::string>,
+          ext_map,
+          {},
+          "RTP extension to ID map in the format of EXT1:ID,EXT2:ID,EXT3:ID"
+          " Known extensions are:\n"
+          "TOFF    - kTimestampOffsetUri\n"
+          "ABSSEND - kAbsSendTimeUri\n"
+          "ABSCAPT - kAbsoluteCaptureTimeUri\n"
+          "ROT     - kVideoRotationUri\n"
+          "CONT    - kVideoContentTypeUri\n"
+          "DD      - kDependencyDescriptorUri\n"
+          "LALOC   - kVideoLayersAllocationUri\n"
+          "TWCC    - kTransportSequenceNumberUri\n"
+          "TWCC2   - kTransportSequenceNumberV2Uri\n"
+          "DELAY   - kPlayoutDelayUri\n"
+          "COLOR   - kColorSpaceUri\n");
 
 // Flag for rtpdump input file.
 ABSL_FLAG(std::string, input_file, "", "input file");
@@ -179,29 +203,43 @@ bool ValidateOptionalPayloadType(int32_t payload_type) {
   return payload_type == -1 || ValidatePayloadType(payload_type);
 }
 
-bool ValidateRtpHeaderExtensionId(int32_t extension_id) {
-  return extension_id >= -1 && extension_id < 15;
-}
-
 bool ValidateInputFilenameNotEmpty(const std::string& string) {
   return !string.empty();
+}
+
+std::string ReadFileToString(const std::string& file_path) {
+  FILE* file = fopen(file_path.c_str(), "rb");
+  if (!file) {
+    return "";
+  }
+  fseek(file, 0, SEEK_END);
+  size_t length = static_cast<size_t>(ftell(file));
+  fseek(file, 0, SEEK_SET);
+  if (length == 0) {
+    fclose(file);
+    return "";
+  }
+
+  std::string content(length, '\0');
+  RTC_CHECK_EQ(fread(&content[0], 1, length, file), length);
+  fclose(file);
+  return content;
 }
 }  // namespace
 
 namespace webrtc {
+
 namespace {
 
-const uint32_t kReceiverLocalSsrc = 0x123456;
-
-class NullRenderer : public rtc::VideoSinkInterface<VideoFrame> {
+class NullRenderer : public VideoSinkInterface<VideoFrame> {
  public:
   void OnFrame(const VideoFrame& frame) override {}
 };
 
-class FileRenderPassthrough : public rtc::VideoSinkInterface<VideoFrame> {
+class FileRenderPassthrough : public VideoSinkInterface<VideoFrame> {
  public:
   FileRenderPassthrough(const std::string& basename,
-                        rtc::VideoSinkInterface<VideoFrame>* renderer)
+                        VideoSinkInterface<VideoFrame>* renderer)
       : basename_(basename), renderer_(renderer), file_(nullptr), count_(0) {}
 
   ~FileRenderPassthrough() override {
@@ -217,16 +255,16 @@ class FileRenderPassthrough : public rtc::VideoSinkInterface<VideoFrame> {
     if (basename_.empty())
       return;
 
-    std::stringstream filename;
-    filename << basename_ << count_++ << "_" << video_frame.timestamp()
-             << ".jpg";
+    std::string filename;
+    absl::Format(&filename, "%s%zu_%u.jpg", basename_, count_++,
+                 video_frame.rtp_timestamp());
 
-    test::JpegFrameWriter frame_writer(filename.str());
+    test::JpegFrameWriter frame_writer(filename);
     RTC_CHECK(frame_writer.WriteFrame(video_frame, 100));
   }
 
   const std::string basename_;
-  rtc::VideoSinkInterface<VideoFrame>* const renderer_;
+  VideoSinkInterface<VideoFrame>* const renderer_;
   FILE* file_;
   size_t count_;
 };
@@ -240,7 +278,6 @@ class DecoderBitstreamFileWriter : public test::FakeDecoder {
   ~DecoderBitstreamFileWriter() override { fclose(file_); }
 
   int32_t Decode(const EncodedImage& encoded_frame,
-                 bool /* missing_frames */,
                  int64_t /* render_time_ms */) override {
     if (fwrite(encoded_frame.data(), 1, encoded_frame.size(), file_) <
         encoded_frame.size()) {
@@ -257,8 +294,7 @@ class DecoderBitstreamFileWriter : public test::FakeDecoder {
 class DecoderIvfFileWriter : public test::FakeDecoder {
  public:
   explicit DecoderIvfFileWriter(const char* filename, const std::string& codec)
-      : file_writer_(
-            IvfFileWriter::Wrap(FileWrapper::OpenWriteOnly(filename), 0)) {
+      : file_writer_(IvfFileWriter::Wrap(filename, /*byte_limit=*/0)) {
     RTC_DCHECK(file_writer_.get());
     if (codec == "VP8") {
       video_codec_type_ = VideoCodecType::kVideoCodecVP8;
@@ -268,6 +304,8 @@ class DecoderIvfFileWriter : public test::FakeDecoder {
       video_codec_type_ = VideoCodecType::kVideoCodecH264;
     } else if (codec == "AV1") {
       video_codec_type_ = VideoCodecType::kVideoCodecAV1;
+    } else if (codec == "H265") {
+      video_codec_type_ = VideoCodecType::kVideoCodecH265;
     } else {
       RTC_LOG(LS_ERROR) << "Unsupported video codec " << codec;
       RTC_DCHECK_NOTREACHED();
@@ -276,7 +314,6 @@ class DecoderIvfFileWriter : public test::FakeDecoder {
   ~DecoderIvfFileWriter() override { file_writer_->Close(); }
 
   int32_t Decode(const EncodedImage& encoded_frame,
-                 bool /* missing_frames */,
                  int64_t render_time_ms) override {
     if (!file_writer_->WriteFrame(encoded_frame, video_codec_type_)) {
       return WEBRTC_VIDEO_CODEC_ERROR;
@@ -294,7 +331,7 @@ class DecoderIvfFileWriter : public test::FakeDecoder {
 // has been finished.
 struct StreamState {
   test::NullTransport transport;
-  std::vector<std::unique_ptr<rtc::VideoSinkInterface<VideoFrame>>> sinks;
+  std::vector<std::unique_ptr<VideoSinkInterface<VideoFrame>>> sinks;
   std::vector<VideoReceiveStreamInterface*> receive_streams;
   std::vector<FlexfecReceiveStream*> flexfec_streams;
   std::unique_ptr<VideoDecoderFactory> decoder_factory;
@@ -305,10 +342,11 @@ std::unique_ptr<StreamState> ConfigureFromFile(const std::string& config_path,
                                                Call* call) {
   auto stream_state = std::make_unique<StreamState>();
   // Parse the configuration file.
-  std::ifstream config_file(config_path);
-  std::stringstream raw_json_buffer;
-  raw_json_buffer << config_file.rdbuf();
-  std::string raw_json = raw_json_buffer.str();
+  std::string raw_json = ReadFileToString(config_path);
+  if (raw_json.empty()) {
+    fprintf(stderr, "Error reading config file: %s\n", config_path.c_str());
+    return nullptr;
+  }
   Json::CharReaderBuilder builder;
   Json::Value json_configs;
   std::string error_message;
@@ -337,14 +375,14 @@ std::unique_ptr<StreamState> ConfigureFromFile(const std::string& config_path,
       decoder = test::CreateMatchingDecoder(decoder.payload_type,
                                             decoder.video_format.name);
     }
-    // Create a window for this config.
-    std::stringstream window_title;
-    window_title << "Playback Video (" << config_count++ << ")";
     if (absl::GetFlag(FLAGS_disable_preview)) {
       stream_state->sinks.emplace_back(std::make_unique<NullRenderer>());
     } else {
+      // Create a window for this config.
+      std::string window_title;
+      absl::Format(&window_title, "Playback Video (%zu)", config_count++);
       stream_state->sinks.emplace_back(test::VideoRenderer::Create(
-          window_title.str().c_str(), absl::GetFlag(FLAGS_render_width),
+          window_title.c_str(), absl::GetFlag(FLAGS_render_width),
           absl::GetFlag(FLAGS_render_height)));
     }
     // Create a receive stream for this config.
@@ -363,14 +401,14 @@ std::unique_ptr<StreamState> ConfigureFromFlags(
   auto stream_state = std::make_unique<StreamState>();
   // Create the video renderers. We must add both to the stream state to keep
   // them from deallocating.
-  std::stringstream window_title;
-  window_title << "Playback Video (" << rtp_dump_path << ")";
-  std::unique_ptr<rtc::VideoSinkInterface<VideoFrame>> playback_video;
+  std::unique_ptr<VideoSinkInterface<VideoFrame>> playback_video;
   if (absl::GetFlag(FLAGS_disable_preview)) {
     playback_video = std::make_unique<NullRenderer>();
   } else {
+    std::string window_title;
+    absl::Format(&window_title, "Playback Video (%s)", rtp_dump_path);
     playback_video.reset(test::VideoRenderer::Create(
-        window_title.str().c_str(), absl::GetFlag(FLAGS_render_width),
+        window_title.c_str(), absl::GetFlag(FLAGS_render_width),
         absl::GetFlag(FLAGS_render_height)));
   }
   auto file_passthrough = std::make_unique<FileRenderPassthrough>(
@@ -381,7 +419,6 @@ std::unique_ptr<StreamState> ConfigureFromFlags(
   VideoReceiveStreamInterface::Config receive_config(
       &(stream_state->transport));
   receive_config.rtp.remote_ssrc = absl::GetFlag(FLAGS_ssrc);
-  receive_config.rtp.local_ssrc = kReceiverLocalSsrc;
   receive_config.rtp.rtx_ssrc = absl::GetFlag(FLAGS_ssrc_rtx);
   receive_config.rtp.rtx_associated_payload_types[absl::GetFlag(
       FLAGS_media_payload_type_rtx)] = absl::GetFlag(FLAGS_media_payload_type);
@@ -398,7 +435,7 @@ std::unique_ptr<StreamState> ConfigureFromFlags(
     FlexfecReceiveStream::Config flexfec_config(&(stream_state->transport));
     flexfec_config.payload_type = absl::GetFlag(FLAGS_flexfec_payload_type);
     flexfec_config.protected_media_ssrcs.push_back(absl::GetFlag(FLAGS_ssrc));
-    flexfec_config.rtp.remote_ssrc = absl::GetFlag(FLAGS_ssrc_flexfec);
+    flexfec_config.remote_ssrc = absl::GetFlag(FLAGS_ssrc_flexfec);
     FlexfecReceiveStream* flexfec_stream =
         call->CreateFlexfecReceiveStream(flexfec_config);
     receive_config.rtp.packet_sink_ = flexfec_stream;
@@ -478,26 +515,21 @@ class RtpReplayer final {
               bool simulated_time)
       : replay_config_path_(replay_config_path),
         rtp_dump_path_(rtp_dump_path),
-        field_trials_(std::move(field_trials)),
+        time_sim_(simulated_time
+                      ? std::make_unique<GlobalSimulatedTimeController>(
+                            Timestamp::Millis(1 << 30))
+                      : nullptr),
+        env_(CreateEnvironment(
+            std::move(field_trials),
+            time_sim_ ? time_sim_->GetTaskQueueFactory() : nullptr,
+            time_sim_ ? time_sim_->GetClock() : nullptr)),
         rtp_reader_(CreateRtpReader(rtp_dump_path_)) {
-    TaskQueueFactory* task_queue_factory;
-    if (simulated_time) {
-      time_sim_ = std::make_unique<GlobalSimulatedTimeController>(
-          Timestamp::Millis(1 << 30));
-      task_queue_factory = time_sim_->GetTaskQueueFactory();
-    } else {
-      task_queue_factory_ = CreateDefaultTaskQueueFactory(field_trials_.get()),
-      task_queue_factory = task_queue_factory_.get();
-    }
-    worker_thread_ =
-        std::make_unique<rtc::TaskQueue>(task_queue_factory->CreateTaskQueue(
-            "worker_thread", TaskQueueFactory::Priority::NORMAL));
-    rtc::Event event;
+    worker_thread_ = env_.task_queue_factory().CreateTaskQueue(
+        "worker_thread", TaskQueueFactory::Priority::kNormal);
+    Event event;
     worker_thread_->PostTask([&]() {
-      Call::Config call_config(&event_log_);
-      call_config.trials = field_trials_.get();
-      call_config.task_queue_factory = task_queue_factory;
-      call_.reset(Call::Create(call_config));
+      call_ = Call::Create(CallConfig::CreateWithJoinedWorkerAndNetworkQueue(
+          env_, worker_thread_.get()));
 
       // Creation of the streams must happen inside a task queue because it is
       // resued as a worker thread.
@@ -517,7 +549,7 @@ class RtpReplayer final {
   ~RtpReplayer() {
     // Destruction of streams and the call must happen on the same thread as
     // their creation.
-    rtc::Event event;
+    Event event;
     worker_thread_->PostTask([&]() {
       for (const auto& receive_stream : stream_state_->receive_streams) {
         call_->DestroyVideoReceiveStream(receive_stream);
@@ -532,7 +564,7 @@ class RtpReplayer final {
   }
 
   void Run() {
-    rtc::Event event;
+    Event event;
     worker_thread_->PostTask([&]() {
       // Start replaying the provided stream now that it has been configured.
       // VideoReceiveStreams must be started on the same thread as they were
@@ -548,36 +580,54 @@ class RtpReplayer final {
   }
 
  private:
+  RtpHeaderExtensionMap GetExtensionMapFromFlags() {
+    const std::map<std::string_view, absl::string_view> kKnownExtensions = {
+        {"TOFF", RtpExtension::kTimestampOffsetUri},
+        {"ABSSEND", RtpExtension::kAbsSendTimeUri},
+        {"ABSCAPT", RtpExtension::kAbsoluteCaptureTimeUri},
+        {"ROT", RtpExtension::kVideoRotationUri},
+        {"CONT", RtpExtension::kVideoContentTypeUri},
+        {"DD", RtpExtension::kDependencyDescriptorUri},
+        {"LALOC", RtpExtension::kVideoLayersAllocationUri},
+        {"TWCC", RtpExtension::kTransportSequenceNumberUri},
+        {"TWCC2", RtpExtension::kTransportSequenceNumberV2Uri},
+        {"DELAY", RtpExtension::kPlayoutDelayUri},
+        {"COLOR", RtpExtension::kColorSpaceUri},
+    };
+
+    RtpHeaderExtensionMap res;
+    for (const std::string& extension : absl::GetFlag(FLAGS_ext_map)) {
+      std::pair<std::string, std::string> ext = absl::StrSplit(extension, ':');
+      if (auto it = kKnownExtensions.find(ext.first);
+          it != kKnownExtensions.end()) {
+        res.RegisterByUri(RtpHeaderExtensionId(std::stoi(ext.second)),
+                          it->second);
+      } else {
+        RTC_DCHECK_NOTREACHED() << "Unknown extension \"" << ext.first << "\"";
+      }
+    }
+
+    return res;
+  }
+
   void ReplayPackets() {
     enum class Result { kOk, kUnknownSsrc, kParsingFailed };
     int64_t replay_start_ms = -1;
     int num_packets = 0;
     std::map<uint32_t, int> unknown_packets;
-    rtc::Event event(/*manual_reset=*/false, /*initially_signalled=*/false);
+    Event event(/*manual_reset=*/false, /*initially_signaled=*/false);
     uint32_t start_timestamp = absl::GetFlag(FLAGS_start_timestamp);
     uint32_t stop_timestamp = absl::GetFlag(FLAGS_stop_timestamp);
 
-    RtpHeaderExtensionMap extensions;
-    if (absl::GetFlag(FLAGS_transmission_offset_id) != -1) {
-      extensions.RegisterByUri(absl::GetFlag(FLAGS_transmission_offset_id),
-                               RtpExtension::kTimestampOffsetUri);
-    }
-    if (absl::GetFlag(FLAGS_abs_send_time_id) != -1) {
-      extensions.RegisterByUri(absl::GetFlag(FLAGS_abs_send_time_id),
-                               RtpExtension::kAbsSendTimeUri);
-    }
+    RtpHeaderExtensionMap extensions = GetExtensionMapFromFlags();
 
     while (true) {
       int64_t now_ms = CurrentTimeMs();
-      if (replay_start_ms == -1) {
-        replay_start_ms = now_ms;
-      }
-
       test::RtpPacket packet;
       if (!rtp_reader_->NextPacket(&packet)) {
         break;
       }
-      rtc::CopyOnWriteBuffer packet_buffer(
+      CopyOnWriteBuffer packet_buffer(
           packet.original_length > 0 ? packet.original_length : packet.length);
       memcpy(packet_buffer.MutableData(), packet.data, packet.length);
       if (packet.length < packet.original_length) {
@@ -588,11 +638,18 @@ class RtpReplayer final {
                packet.original_length - packet.length);
         packet_buffer.MutableData()[0] &= ~0x20;
       }
+      // Check that the packet is a RTP packet and is valid.
+      if (!IsRtpPacket({packet.data, packet.length})) {
+        continue;
+      }
       RtpPacket header;
-      header.Parse(packet_buffer);
-      if (header.Timestamp() < start_timestamp ||
+      if (!header.Parse(packet_buffer) ||
+          header.Timestamp() < start_timestamp ||
           header.Timestamp() > stop_timestamp) {
         continue;
+      }
+      if (replay_start_ms == -1) {
+        replay_start_ms = now_ms - packet.time_ms;
       }
 
       int64_t deliver_in_ms = replay_start_ms + packet.time_ms - now_ms;
@@ -604,20 +661,21 @@ class RtpReplayer final {
       worker_thread_->PostTask([&]() {
         if (IsRtcpPacket(packet_buffer)) {
           call_->Receiver()->DeliverRtcpPacket(std::move(packet_buffer));
+        } else {
+          RtpPacketReceived received_packet(&extensions,
+                                            Timestamp::Millis(CurrentTimeMs()));
+          if (!received_packet.Parse(std::move(packet_buffer))) {
+            result = Result::kParsingFailed;
+          } else {
+            call_->Receiver()->DeliverRtpPacket(
+                MediaType::VIDEO, received_packet,
+                [&result](const RtpPacketReceived& parsed_packet) -> bool {
+                  result = Result::kUnknownSsrc;
+                  // No point in trying to demux again.
+                  return false;
+                });
+          }
         }
-        RtpPacketReceived received_packet(&extensions,
-                                          Timestamp::Millis(CurrentTimeMs()));
-        if (!received_packet.Parse(std::move(packet_buffer))) {
-          result = Result::kParsingFailed;
-          return;
-        }
-        call_->Receiver()->DeliverRtpPacket(
-            MediaType::VIDEO, received_packet,
-            [&result](const RtpPacketReceived& parsed_packet) -> bool {
-              result = Result::kUnknownSsrc;
-              // No point in trying to demux again.
-              return false;
-            });
         event.Set();
       });
       event.Wait(/*give_up_after=*/TimeDelta::Seconds(10));
@@ -655,26 +713,21 @@ class RtpReplayer final {
     }
   }
 
-  int64_t CurrentTimeMs() {
-    return time_sim_ ? time_sim_->GetClock()->TimeInMilliseconds()
-                     : rtc::TimeMillis();
-  }
+  int64_t CurrentTimeMs() { return env_.clock().CurrentTime().ms(); }
 
   void SleepOrAdvanceTime(int64_t duration_ms) {
     if (time_sim_) {
       time_sim_->AdvanceTime(TimeDelta::Millis(duration_ms));
     } else if (duration_ms > 0) {
-      SleepMs(duration_ms);
+      Thread::SleepMs(duration_ms);
     }
   }
 
   const std::string replay_config_path_;
   const std::string rtp_dump_path_;
-  RtcEventLogNull event_log_;
-  std::unique_ptr<FieldTrialsView> field_trials_;
   std::unique_ptr<GlobalSimulatedTimeController> time_sim_;
-  std::unique_ptr<TaskQueueFactory> task_queue_factory_;
-  std::unique_ptr<rtc::TaskQueue> worker_thread_;
+  Environment env_;
+  std::unique_ptr<TaskQueueBase, TaskQueueDeleter> worker_thread_;
   std::unique_ptr<Call> call_;
   std::unique_ptr<test::RtpFileReader> rtp_reader_;
   std::unique_ptr<StreamState> stream_state_;
@@ -689,6 +742,7 @@ void RtpReplay() {
 }
 
 }  // namespace
+
 }  // namespace webrtc
 
 int main(int argc, char* argv[]) {
@@ -704,14 +758,10 @@ int main(int argc, char* argv[]) {
       ValidateOptionalPayloadType(absl::GetFlag(FLAGS_ulpfec_payload_type)));
   RTC_CHECK(
       ValidateOptionalPayloadType(absl::GetFlag(FLAGS_flexfec_payload_type)));
-  RTC_CHECK(
-      ValidateRtpHeaderExtensionId(absl::GetFlag(FLAGS_abs_send_time_id)));
-  RTC_CHECK(ValidateRtpHeaderExtensionId(
-      absl::GetFlag(FLAGS_transmission_offset_id)));
   RTC_CHECK(ValidateInputFilenameNotEmpty(absl::GetFlag(FLAGS_input_file)));
   RTC_CHECK_GE(absl::GetFlag(FLAGS_extend_run_time_duration), 0);
 
-  rtc::ThreadManager::Instance()->WrapCurrentThread();
+  webrtc::ThreadManager::Instance()->WrapCurrentThread();
   webrtc::test::RunTest(webrtc::RtpReplay);
   return 0;
 }

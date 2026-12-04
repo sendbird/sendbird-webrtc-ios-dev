@@ -11,14 +11,22 @@
 #include "modules/video_coding/nack_requester.h"
 
 #include <algorithm>
-#include <limits>
+#include <cstdint>
+#include <cstdlib>
+#include <vector>
 
+#include "api/field_trials_view.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/task_queue_base.h"
+#include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
+#include "modules/include/module_common_types.h"
 #include "rtc_base/checks.h"
-#include "rtc_base/experiments/field_trial_parser.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/numerics/mod_ops.h"
+#include "rtc_base/numerics/sequence_number_util.h"
+#include "rtc_base/task_utils/repeating_task.h"
+#include "system_wrappers/include/clock.h"
 
 namespace webrtc {
 
@@ -26,23 +34,13 @@ namespace {
 constexpr int kMaxPacketAge = 10'000;
 constexpr int kMaxNackPackets = 1000;
 constexpr TimeDelta kDefaultRtt = TimeDelta::Millis(100);
-constexpr int kMaxNackRetries = 10;
+// Number of times a packet can be nacked before giving up. Nack is sent at most
+// every RTT.
+constexpr int kMaxNackRetries = 100;
 constexpr int kMaxReorderedPackets = 128;
 constexpr int kNumReorderingBuckets = 10;
-constexpr TimeDelta kDefaultSendNackDelay = TimeDelta::Zero();
 
-TimeDelta GetSendNackDelay(const FieldTrialsView& field_trials) {
-  int64_t delay_ms = strtol(
-      field_trials.Lookup("WebRTC-SendNackDelayMs").c_str(), nullptr, 10);
-  if (delay_ms > 0 && delay_ms <= 20) {
-    RTC_LOG(LS_INFO) << "SendNackDelay is set to " << delay_ms;
-    return TimeDelta::Millis(delay_ms);
-  }
-  return kDefaultSendNackDelay;
-}
 }  // namespace
-
-constexpr TimeDelta NackPeriodicProcessor::kUpdateInterval;
 
 NackPeriodicProcessor::NackPeriodicProcessor(TimeDelta update_interval)
     : update_interval_(update_interval) {}
@@ -89,22 +87,6 @@ ScopedNackPeriodicProcessorRegistration::
   processor_->UnregisterNackModule(module_);
 }
 
-NackRequester::NackInfo::NackInfo()
-    : seq_num(0),
-      send_at_seq_num(0),
-      created_at_time(Timestamp::MinusInfinity()),
-      sent_at_time(Timestamp::MinusInfinity()),
-      retries(0) {}
-
-NackRequester::NackInfo::NackInfo(uint16_t seq_num,
-                                  uint16_t send_at_seq_num,
-                                  Timestamp created_at_time)
-    : seq_num(seq_num),
-      send_at_seq_num(send_at_seq_num),
-      created_at_time(created_at_time),
-      sent_at_time(Timestamp::MinusInfinity()),
-      retries(0) {}
-
 NackRequester::NackRequester(TaskQueueBase* current_queue,
                              NackPeriodicProcessor* periodic_processor,
                              Clock* clock,
@@ -119,7 +101,6 @@ NackRequester::NackRequester(TaskQueueBase* current_queue,
       initialized_(false),
       rtt_(kDefaultRtt),
       newest_seq_num_(0),
-      send_nack_delay_(GetSendNackDelay(field_trials)),
       processor_registration_(this, periodic_processor) {
   RTC_DCHECK(clock_);
   RTC_DCHECK(nack_sender_);
@@ -142,14 +123,12 @@ void NackRequester::ProcessNacks() {
   }
 }
 
-int NackRequester::OnReceivedPacket(uint16_t seq_num, bool is_keyframe) {
+int NackRequester::OnReceivedPacket(uint16_t seq_num) {
   RTC_DCHECK_RUN_ON(worker_thread_);
-  return OnReceivedPacket(seq_num, is_keyframe, false);
+  return OnReceivedPacket(seq_num, false);
 }
 
-int NackRequester::OnReceivedPacket(uint16_t seq_num,
-                                    bool is_keyframe,
-                                    bool is_recovered) {
+int NackRequester::OnReceivedPacket(uint16_t seq_num, bool is_recovered) {
   RTC_DCHECK_RUN_ON(worker_thread_);
   // TODO(philipel): When the packet includes information whether it is
   //                 retransmitted or not, use that value instead. For
@@ -159,8 +138,6 @@ int NackRequester::OnReceivedPacket(uint16_t seq_num,
 
   if (!initialized_) {
     newest_seq_num_ = seq_num;
-    if (is_keyframe)
-      keyframe_list_.insert(seq_num);
     initialized_ = true;
     return 0;
   }
@@ -182,15 +159,6 @@ int NackRequester::OnReceivedPacket(uint16_t seq_num,
       UpdateReorderingStatistics(seq_num);
     return nacks_sent_for_packet;
   }
-
-  // Keep track of new keyframes.
-  if (is_keyframe)
-    keyframe_list_.insert(seq_num);
-
-  // And remove old ones so we don't accumulate keyframes.
-  auto it = keyframe_list_.lower_bound(seq_num - kMaxPacketAge);
-  if (it != keyframe_list_.begin())
-    keyframe_list_.erase(keyframe_list_.begin(), it);
 
   if (is_recovered) {
     recovered_list_.insert(seq_num);
@@ -219,39 +187,20 @@ int NackRequester::OnReceivedPacket(uint16_t seq_num,
 }
 
 void NackRequester::ClearUpTo(uint16_t seq_num) {
-  // Called via RtpVideoStreamReceiver2::FrameContinuous on the network thread.
-  worker_thread_->PostTask(SafeTask(task_safety_.flag(), [seq_num, this]() {
-    RTC_DCHECK_RUN_ON(worker_thread_);
-    nack_list_.erase(nack_list_.begin(), nack_list_.lower_bound(seq_num));
-    keyframe_list_.erase(keyframe_list_.begin(),
-                         keyframe_list_.lower_bound(seq_num));
-    recovered_list_.erase(recovered_list_.begin(),
-                          recovered_list_.lower_bound(seq_num));
-  }));
+  // TODO(bugs.webrtc.org/11993): This method is actually called on the worker
+  // thread even though the caller stack to this call passes thread checkers
+  // indicating they belong to the network thread. The inline execution below
+  // needs to be posted to the worker thread if callers migrate to the network
+  // thread.
+  RTC_DCHECK_RUN_ON(worker_thread_);
+  nack_list_.erase(nack_list_.begin(), nack_list_.lower_bound(seq_num));
+  recovered_list_.erase(recovered_list_.begin(),
+                        recovered_list_.lower_bound(seq_num));
 }
 
 void NackRequester::UpdateRtt(int64_t rtt_ms) {
   RTC_DCHECK_RUN_ON(worker_thread_);
   rtt_ = TimeDelta::Millis(rtt_ms);
-}
-
-bool NackRequester::RemovePacketsUntilKeyFrame() {
-  // Called on worker_thread_.
-  while (!keyframe_list_.empty()) {
-    auto it = nack_list_.lower_bound(*keyframe_list_.begin());
-
-    if (it != nack_list_.begin()) {
-      // We have found a keyframe that actually is newer than at least one
-      // packet in the nack list.
-      nack_list_.erase(nack_list_.begin(), it);
-      return true;
-    }
-
-    // If this keyframe is so old it does not remove any packets from the list,
-    // remove it from the list of keyframes and try the next keyframe.
-    keyframe_list_.erase(keyframe_list_.begin());
-  }
-  return false;
 }
 
 void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
@@ -261,32 +210,25 @@ void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
   auto it = nack_list_.lower_bound(seq_num_end - kMaxPacketAge);
   nack_list_.erase(nack_list_.begin(), it);
 
-  // If the nack list is too large, remove packets from the nack list until
-  // the latest first packet of a keyframe. If the list is still too large,
-  // clear it and request a keyframe.
   uint16_t num_new_nacks = ForwardDiff(seq_num_start, seq_num_end);
   if (nack_list_.size() + num_new_nacks > kMaxNackPackets) {
-    while (RemovePacketsUntilKeyFrame() &&
-           nack_list_.size() + num_new_nacks > kMaxNackPackets) {
-    }
-
-    if (nack_list_.size() + num_new_nacks > kMaxNackPackets) {
-      nack_list_.clear();
-      RTC_LOG(LS_WARNING) << "NACK list full, clearing NACK"
-                             " list and requesting keyframe.";
-      keyframe_request_sender_->RequestKeyFrame();
-      return;
-    }
+    nack_list_.clear();
+    RTC_LOG(LS_WARNING) << "NACK list full, clearing NACK"
+                           " list and requesting keyframe.";
+    keyframe_request_sender_->RequestKeyFrame();
+    return;
   }
 
   for (uint16_t seq_num = seq_num_start; seq_num != seq_num_end; ++seq_num) {
     // Do not send nack for packets that are already recovered by FEC or RTX
-    if (recovered_list_.find(seq_num) != recovered_list_.end())
+    if (recovered_list_.contains(seq_num)) {
       continue;
-    NackInfo nack_info(seq_num, seq_num + WaitNumberOfPackets(0.5),
-                       clock_->CurrentTime());
-    RTC_DCHECK(nack_list_.find(seq_num) == nack_list_.end());
-    nack_list_[seq_num] = nack_info;
+    }
+    NackInfo nack_info = {.seq_num = seq_num,
+                          .send_at_seq_num = static_cast<uint16_t>(
+                              seq_num + WaitNumberOfPackets(0.5))};
+    bool inserted = nack_list_.insert({seq_num, nack_info}).second;
+    RTC_DCHECK(inserted);
   }
 }
 
@@ -299,13 +241,12 @@ std::vector<uint16_t> NackRequester::GetNackBatch(NackFilterOptions options) {
   std::vector<uint16_t> nack_batch;
   auto it = nack_list_.begin();
   while (it != nack_list_.end()) {
-    bool delay_timed_out = now - it->second.created_at_time >= send_nack_delay_;
     bool nack_on_rtt_passed = now - it->second.sent_at_time >= rtt_;
     bool nack_on_seq_num_passed =
         it->second.sent_at_time.IsInfinite() &&
         AheadOrAt(newest_seq_num_, it->second.send_at_seq_num);
-    if (delay_timed_out && ((consider_seq_num && nack_on_seq_num_passed) ||
-                            (consider_timestamp && nack_on_rtt_passed))) {
+    if ((consider_seq_num && nack_on_seq_num_passed) ||
+        (consider_timestamp && nack_on_rtt_passed)) {
       nack_batch.emplace_back(it->second.seq_num);
       ++it->second.retries;
       it->second.sent_at_time = now;

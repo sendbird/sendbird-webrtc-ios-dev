@@ -18,47 +18,19 @@
       }
     }
   },
-  'baremetal-pool': {
-    'swarming': {
-      'dimensions': {
-        'pool': 'WebRTC-baremetal'
-      }
-    }
-  },
-  'baremetal-try-pool': {
-    'swarming': {
-      'dimensions': {
-        'pool': 'WebRTC-baremetal-try'
-      }
-    }
-  },
-  'chrome-tester-service-account': {
-    'swarming': {
-      'service_account':
-      'chrome-tester@chops-service-accounts.iam.gserviceaccount.com'
-    }
-  },
   'chromium-tester-service-account': {
+    'fail_if_unused': False,
     'swarming': {
       'service_account':
       'chromium-tester@chops-service-accounts.iam.gserviceaccount.com'
     }
   },
-  'cores-12': {
-    'swarming': {
-      'dimensions': {
-        'cores': '12'
-      }
-    }
-  },
   'fuchsia-gtest-output': {
-    '$mixin_append': {
-      'args': [
-        '--test-launcher-summary-output=${ISOLATED_OUTDIR}/gtest_output.json',
-        '--test-arg=--gtest_output=json:/custom_artifacts/gtest_output.json',
-        '--test-arg=--undefok=test_launcher_summary_output'
-      ]
-    }
+    'args': [
+      '--test-launcher-summary-output=${ISOLATED_OUTDIR}/gtest_output.json',
+      '--test-arg=--gtest_output=json:/custom_artifacts/gtest_output.json',
+      '--test-arg=--undefok=test_launcher_summary_output'
+    ]
   },
   'has_native_resultdb_integration': {
     'resultdb': {
@@ -66,52 +38,20 @@
       'has_native_resultdb_integration': True
     }
   },
-  'ios-device-15.7': {
+  'ios_runtime_cache_17_5': {
     'swarming': {
-      'dimensions': {
-        'os': 'iOS-15.7',
-        'pool': 'chrome.tests'
-      }
+      'named_caches': [{
+        'name': 'runtime_ios_17_5',
+        'path': 'Runtime-ios-17.5'
+      }]
     }
   },
-  'ios-device-perf': {
+  'ios_runtime_cache_18_2': {
     'swarming': {
-      'idempotent': False,
-      'dimensions': {
-        'os': 'iOS-12.4.1',
-        'pool': 'WebRTC',
-        'id': 'build15-a7'
-      }
-    }
-  },
-  'ios_runtime_cache_14_5': {
-    '$mixin_append': {
-      'swarming': {
-        'named_caches': [{
-          'name': 'runtime_ios_14_5',
-          'path': 'Runtime-ios-14.5'
-        }]
-      }
-    }
-  },
-  'ios_runtime_cache_15_5': {
-    '$mixin_append': {
-      'swarming': {
-        'named_caches': [{
-          'name': 'runtime_ios_15_5',
-          'path': 'Runtime-ios-15.5'
-        }]
-      }
-    }
-  },
-  'ios_runtime_cache_16_2': {
-    '$mixin_append': {
-      'swarming': {
-        'named_caches': [{
-          'name': 'runtime_ios_16_2',
-          'path': 'Runtime-ios-16.2'
-        }]
-      }
+      'named_caches': [{
+        'name': 'runtime_ios_18_2',
+        'path': 'Runtime-ios-18.2'
+      }]
     }
   },
   'isolate_profile_data': {
@@ -122,17 +62,11 @@
       'expiration': 10800
     }
   },
-  'linux-bionic': {
+  'linux-jammy': {
+    'fail_if_unused': False,
     'swarming': {
       'dimensions': {
-        'os': 'Ubuntu-18.04'
-      }
-    }
-  },
-  'linux-focal': {
-    'swarming': {
-      'dimensions': {
-        'os': 'Ubuntu-20.04'
+        'os': 'Ubuntu-22.04'
       }
     }
   },
@@ -140,13 +74,6 @@
     'swarming': {
       'dimensions': {
         'cpu': 'arm64-64-Apple_M1'
-      }
-    }
-  },
-  'mac11': {
-    'swarming': {
-      'dimensions': {
-        'os': 'Mac-11'
       }
     }
   },
@@ -158,11 +85,11 @@
       }
     }
   },
-  'mac_12_x64': {
+  'mac_26_arm64': {
     'swarming': {
       'dimensions': {
-        'cpu': 'x86-64',
-        'os': 'Mac-12'
+        'cpu': 'arm64',
+        'os': 'Mac-26'
       }
     }
   },
@@ -174,39 +101,26 @@
         'location':
         '.',
         'revision':
-        'git_revision:723fc1a6c8cdf2631a57851f5610e598db0c1de1'
+        'git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d'
       }]
     }
   },
   'out_dir_arg': {
-    '$mixin_append': {
-      'args': ['--out-dir', '${ISOLATED_OUTDIR}']
-    }
+    'args': ['--out-dir', '${ISOLATED_OUTDIR}']
   },
-  'perf-fuchsia-perf-tests': {
-    'merge': {
-      'script': '//tools_webrtc/perf/process_perf_results.py',
-      'args': ['--test-suite', 'fuchsia_perf_tests']
-    },
-    '$mixin_append': {
-      'args': [
-        '--nologs',
-        '--isolated-script-test-perf-output=${ISOLATED_OUTDIR}/perftest-output.json'
-      ]
-    }
-  },
-  'perf-low-bandwidth-audio-perf-test': {
-    'merge': {
-      'script': '//tools_webrtc/perf/process_perf_results.py',
-      'args': ['--test-suite', 'low_bandwidth_audio_perf_test']
+  'panther_on_14': {
+    'swarming': {
+      'dimensions': {
+        'device_type': 'panther',
+        'device_os': 'AP2A.240705.004',
+        'os': 'Android'
+      }
     }
   },
   'perf-output': {
-    '$mixin_append': {
-      'args': [
-        '--isolated-script-test-perf-output=${ISOLATED_OUTDIR}/perftest-output.pb'
-      ]
-    }
+    'args': [
+      '--isolated-script-test-perf-output=${ISOLATED_OUTDIR}/perftest-output.pb'
+    ]
   },
   'perf-pool': {
     'swarming': {
@@ -226,19 +140,21 @@
       }
     }
   },
+  'perf-video-codec-perf-tests': {
+    'merge': {
+      'script': '//tools_webrtc/perf/process_perf_results.py',
+      'args': ['--test-suite', 'video_codec_perf_tests']
+    }
+  },
   'perf-webrtc-perf-tests': {
     'merge': {
       'script': '//tools_webrtc/perf/process_perf_results.py',
       'args': ['--test-suite', 'webrtc_perf_tests']
     },
-    '$mixin_append': {
-      'args': ['--nologs']
-    }
+    'args': ['--nologs']
   },
   'quick-perf-tests': {
-    '$mixin_append': {
-      'args': ['--force_fieldtrials=WebRTC-QuickPerfTest/Enabled/', '--nologs']
-    }
+    'args': ['--webrtc_quick_perf_test', '--nologs']
   },
   'redfin': {
     'swarming': {
@@ -249,9 +165,7 @@
     }
   },
   'resultdb-gtest-json-format': {
-    '$mixin_append': {
-      'args': ['--gtest_output=json:${ISOLATED_OUTDIR}/gtest_output.json']
-    },
+    'args': ['--gtest_output=json:${ISOLATED_OUTDIR}/gtest_output.json'],
     'resultdb': {
       'result_format': 'gtest_json',
       'result_file': '${ISOLATED_OUTDIR}/gtest_output.json'
@@ -277,10 +191,9 @@
       'shards': 6
     }
   },
-  'timeout-2h': {
+  'shards-8': {
     'swarming': {
-      'hard_timeout': 7200,
-      'io_timeout': 7200
+      'shards': 8
     }
   },
   'timeout-3h': {
@@ -289,18 +202,8 @@
       'io_timeout': 10800
     }
   },
-  'walleye': {
-    'swarming': {
-      'dimensions': {
-        'device_type': 'walleye',
-        'os': 'Android'
-      }
-    }
-  },
   'webrtc-xctest': {
-    '$mixin_append': {
-      'args': ['--xctest']
-    }
+    'args': ['--xctest']
   },
   'win10': {
     'swarming': {
@@ -316,38 +219,31 @@
       }
     }
   },
+  'win11': {
+    'swarming': {
+      'dimensions': {
+        'os': 'Windows-11-22000'
+      }
+    }
+  },
   'x86-64': {
+    'fail_if_unused': False,
     'swarming': {
       'dimensions': {
         'cpu': 'x86-64'
       }
     }
   },
-  'xcode_13_main': {
-    '$mixin_append': {
-      'args': ['--xcode-build-version', '13c100']
-    },
+  'xcode_26_main': {
+    'args': ['--xcode-build-version', '17f42'],
     'swarming': {
       'named_caches': [{
-        'name': 'xcode_ios_13c100',
+        'name': 'xcode_ios_17f42',
         'path': 'Xcode.app'
       }]
     }
   },
-  'xcode_14_main': {
-    '$mixin_append': {
-      'args': ['--xcode-build-version', '14c18']
-    },
-    'swarming': {
-      'named_caches': [{
-        'name': 'xcode_ios_14c18',
-        'path': 'Xcode.app'
-      }]
-    }
-  },
-  'xcode_parallelization': {
-    '$mixin_append': {
-      'args': ['--xcode-parallelization']
-    }
+  'xcodebuild_sim_runner': {
+    'args': ['--xcodebuild-sim-runner']
   }
 }

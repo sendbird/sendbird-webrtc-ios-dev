@@ -10,94 +10,140 @@
 
 #include "media/engine/webrtc_voice_engine.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <map>
 #include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
 #include <utility>
+#include <vector>
 
-#include "absl/memory/memory.h"
 #include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
+#include "api/audio/audio_processing.h"
+#include "api/audio/builtin_audio_processing_builder.h"
+#include "api/audio_codecs/audio_format.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
-#include "api/rtc_event_log/rtc_event_log.h"
+#include "api/audio_options.h"
+#include "api/call/audio_sink.h"
+#include "api/call/transport.h"
+#include "api/crypto/crypto_options.h"
+#include "api/environment/environment.h"
+#include "api/make_ref_counted.h"
+#include "api/media_types.h"
+#include "api/payload_type.h"
+#include "api/priority.h"
+#include "api/ref_count.h"
+#include "api/rtc_error.h"
+#include "api/rtp_header_extension_id.h"
+#include "api/rtp_headers.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/scoped_refptr.h"
-#include "api/task_queue/default_task_queue_factory.h"
-#include "api/transport/field_trial_based_config.h"
+#include "api/transport/bitrate_settings.h"
+#include "api/units/timestamp.h"
+#include "call/audio_receive_stream.h"
+#include "call/audio_send_stream.h"
+#include "call/audio_state.h"
 #include "call/call.h"
-#include "media/base/fake_media_engine.h"
+#include "call/call_config.h"
+#include "call/payload_type_picker.h"
+#include "media/base/audio_source.h"
+#include "media/base/codec.h"
 #include "media/base/fake_network_interface.h"
 #include "media/base/fake_rtp.h"
+#include "media/base/media_channel.h"
+#include "media/base/media_config.h"
 #include "media/base/media_constants.h"
+#include "media/base/media_engine.h"
+#include "media/base/stream_params.h"
 #include "media/engine/fake_webrtc_call.h"
 #include "modules/audio_device/include/mock_audio_device.h"
 #include "modules/audio_mixer/audio_mixer_impl.h"
 #include "modules/audio_processing/include/mock_audio_processing.h"
+#include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
-#include "rtc_base/arraysize.h"
 #include "rtc_base/byte_order.h"
+#include "rtc_base/checks.h"
+#include "rtc_base/copy_on_write_buffer.h"
+#include "rtc_base/dscp.h"
 #include "rtc_base/numerics/safe_conversions.h"
+#include "test/create_test_environment.h"
+#include "test/gmock.h"
 #include "test/gtest.h"
 #include "test/mock_audio_decoder_factory.h"
 #include "test/mock_audio_encoder_factory.h"
-#include "test/scoped_key_value_config.h"
+#include "test/run_loop.h"
 
+namespace webrtc {
+namespace {
 using ::testing::_;
 using ::testing::ContainerEq;
 using ::testing::Contains;
 using ::testing::Field;
 using ::testing::IsEmpty;
+using ::testing::Mock;
 using ::testing::Return;
 using ::testing::ReturnPointee;
 using ::testing::SaveArg;
 using ::testing::StrictMock;
 using ::testing::UnorderedElementsAreArray;
 
-namespace {
-using webrtc::BitrateConstraints;
-
 constexpr uint32_t kMaxUnsignaledRecvStreams = 4;
 
-const cricket::AudioCodec kPcmuCodec(0, "PCMU", 8000, 64000, 1);
-const cricket::AudioCodec kOpusCodec(111, "opus", 48000, 32000, 2);
-const cricket::AudioCodec kG722CodecVoE(9, "G722", 16000, 64000, 1);
-const cricket::AudioCodec kG722CodecSdp(9, "G722", 8000, 64000, 1);
-const cricket::AudioCodec kCn8000Codec(13, "CN", 8000, 0, 1);
-const cricket::AudioCodec kCn16000Codec(105, "CN", 16000, 0, 1);
-const cricket::AudioCodec kRed48000Codec(112, "RED", 48000, 32000, 2);
-const cricket::AudioCodec kTelephoneEventCodec1(106,
-                                                "telephone-event",
-                                                8000,
-                                                0,
-                                                1);
-const cricket::AudioCodec kTelephoneEventCodec2(107,
-                                                "telephone-event",
-                                                32000,
-                                                0,
-                                                1);
+const Codec kPcmuCodec = CreateAudioCodec(0, "PCMU", 8000, 1);
+const Codec kOpusCodec = CreateAudioCodec(111, "opus", 48000, 2);
+const Codec kG722CodecVoE = CreateAudioCodec(9, "G722", 16000, 1);
+const Codec kG722CodecSdp = CreateAudioCodec(9, "G722", 8000, 1);
+const Codec kCn8000Codec = CreateAudioCodec(13, "CN", 8000, 1);
+const Codec kCn16000Codec = CreateAudioCodec(105, "CN", 16000, 1);
+const Codec kRed48000Codec = CreateAudioCodec(112, "RED", 48000, 2);
+const Codec kTelephoneEventCodec1 =
+    CreateAudioCodec(106, "telephone-event", 8000, 1);
+const Codec kTelephoneEventCodec2 =
+    CreateAudioCodec(107, "telephone-event", 32000, 1);
+const Codec kUnknownCodec = CreateAudioCodec(127, "XYZ", 32000, 1);
 
-const uint32_t kSsrc0 = 0;
-const uint32_t kSsrc1 = 1;
-const uint32_t kSsrcX = 0x99;
-const uint32_t kSsrcY = 0x17;
-const uint32_t kSsrcZ = 0x42;
-const uint32_t kSsrcW = 0x02;
-const uint32_t kSsrcs4[] = {11, 200, 30, 44};
+constexpr uint32_t kSsrc0 = 0;
+constexpr uint32_t kSsrc1 = 1;
+constexpr uint32_t kSsrcX = 0x99;
+constexpr uint32_t kSsrcY = 0x17;
+constexpr uint32_t kSsrcZ = 0x42;
+constexpr uint32_t kSsrcs4[] = {11, 200, 30, 44};
 
 constexpr int kRtpHistoryMs = 5000;
 
-constexpr webrtc::AudioProcessing::Config::GainController1::Mode
-    kDefaultAgcMode =
+constexpr AudioProcessing::Config::GainController1::Mode kDefaultAgcMode =
 #if defined(WEBRTC_IOS) || defined(WEBRTC_ANDROID)
-        webrtc::AudioProcessing::Config::GainController1::kFixedDigital;
+    AudioProcessing::Config::GainController1::kFixedDigital;
 #else
-        webrtc::AudioProcessing::Config::GainController1::kAdaptiveAnalog;
+    AudioProcessing::Config::GainController1::kAdaptiveAnalog;
 #endif
 
-constexpr webrtc::AudioProcessing::Config::NoiseSuppression::Level
-    kDefaultNsLevel =
-        webrtc::AudioProcessing::Config::NoiseSuppression::Level::kHigh;
+constexpr AudioProcessing::Config::NoiseSuppression::Level kDefaultNsLevel =
+    AudioProcessing::Config::NoiseSuppression::Level::kHigh;
 
-void AdmSetupExpectations(webrtc::test::MockAudioDeviceModule* adm) {
+// A test RAII helper class for `WebRtcVoiceEngine` which calls Init()
+// in the constructor and Terminate() when it goes out of scope. It's similar to
+// `absl::MakeCleanup()` except that it also issues a call during construction.
+class AutoInitTerminate {
+ public:
+  explicit AutoInitTerminate(WebRtcVoiceEngine& engine) : engine_(engine) {
+    engine_.Init();
+  }
+  ~AutoInitTerminate() { engine_.Terminate(); }
+
+ private:
+  WebRtcVoiceEngine& engine_;
+};
+
+void AdmSetupExpectations(test::MockAudioDeviceModule* adm) {
   RTC_DCHECK(adm);
 
   // Setup.
@@ -106,9 +152,8 @@ void AdmSetupExpectations(webrtc::test::MockAudioDeviceModule* adm) {
 #if defined(WEBRTC_WIN)
   EXPECT_CALL(
       *adm,
-      SetPlayoutDevice(
-          ::testing::Matcher<webrtc::AudioDeviceModule::WindowsDeviceType>(
-              webrtc::AudioDeviceModule::kDefaultCommunicationDevice)))
+      SetPlayoutDevice(::testing::Matcher<AudioDeviceModule::WindowsDeviceType>(
+          AudioDeviceModule::kDefaultCommunicationDevice)))
       .WillOnce(Return(0));
 #else
   EXPECT_CALL(*adm, SetPlayoutDevice(0)).WillOnce(Return(0));
@@ -117,11 +162,10 @@ void AdmSetupExpectations(webrtc::test::MockAudioDeviceModule* adm) {
   EXPECT_CALL(*adm, StereoPlayoutIsAvailable(::testing::_)).WillOnce(Return(0));
   EXPECT_CALL(*adm, SetStereoPlayout(false)).WillOnce(Return(0));
 #if defined(WEBRTC_WIN)
-  EXPECT_CALL(
-      *adm,
-      SetRecordingDevice(
-          ::testing::Matcher<webrtc::AudioDeviceModule::WindowsDeviceType>(
-              webrtc::AudioDeviceModule::kDefaultCommunicationDevice)))
+  EXPECT_CALL(*adm,
+              SetRecordingDevice(
+                  ::testing::Matcher<AudioDeviceModule::WindowsDeviceType>(
+                      AudioDeviceModule::kDefaultCommunicationDevice)))
       .WillOnce(Return(0));
 #else
   EXPECT_CALL(*adm, SetRecordingDevice(0)).WillOnce(Return(0));
@@ -140,59 +184,75 @@ void AdmSetupExpectations(webrtc::test::MockAudioDeviceModule* adm) {
   EXPECT_CALL(*adm, RegisterAudioCallback(nullptr)).WillOnce(Return(0));
   EXPECT_CALL(*adm, Terminate()).WillOnce(Return(0));
 }
-}  // namespace
+
+std::vector<Codec> AddIdToCodecs(PayloadTypePicker& pt_mapper,
+                                 std::vector<Codec>&& codecs_in) {
+  std::vector<Codec> codecs = std::move(codecs_in);
+  for (Codec& codec : codecs) {
+    if (codec.id == Codec::kIdNotSet) {
+      auto id_or_error = pt_mapper.SuggestMapping(codec);
+      EXPECT_TRUE(id_or_error.ok());
+      if (id_or_error.ok()) {
+        codec.id = id_or_error.value();
+      }
+    }
+  }
+  return codecs;
+}
+
+std::vector<Codec> ReceiveCodecsWithId(WebRtcVoiceEngine& engine) {
+  PayloadTypePicker pt_mapper;
+  std::vector<Codec> codecs = engine.LegacyRecvCodecs();
+  return AddIdToCodecs(pt_mapper, std::move(codecs));
+}
 
 // Tests that our stub library "works".
 TEST(WebRtcVoiceEngineTestStubLibrary, StartupShutdown) {
+  Environment env = CreateTestEnvironment();
   for (bool use_null_apm : {false, true}) {
-    std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory =
-        webrtc::CreateDefaultTaskQueueFactory();
-    rtc::scoped_refptr<webrtc::test::MockAudioDeviceModule> adm =
-        webrtc::test::MockAudioDeviceModule::CreateStrict();
+    scoped_refptr<test::MockAudioDeviceModule> adm =
+        test::MockAudioDeviceModule::CreateStrict();
     AdmSetupExpectations(adm.get());
-    rtc::scoped_refptr<StrictMock<webrtc::test::MockAudioProcessing>> apm =
-        use_null_apm ? nullptr
-                     : rtc::make_ref_counted<
-                           StrictMock<webrtc::test::MockAudioProcessing>>();
+    scoped_refptr<StrictMock<test::MockAudioProcessing>> apm =
+        use_null_apm
+            ? nullptr
+            : make_ref_counted<StrictMock<test::MockAudioProcessing>>();
 
-    webrtc::AudioProcessing::Config apm_config;
+    AudioProcessing::Config apm_config;
     if (!use_null_apm) {
       EXPECT_CALL(*apm, GetConfig()).WillRepeatedly(ReturnPointee(&apm_config));
       EXPECT_CALL(*apm, ApplyConfig(_)).WillRepeatedly(SaveArg<0>(&apm_config));
       EXPECT_CALL(*apm, DetachAecDump());
     }
     {
-      webrtc::FieldTrialBasedConfig trials;
-      cricket::WebRtcVoiceEngine engine(
-          task_queue_factory.get(), adm.get(),
-          webrtc::MockAudioEncoderFactory::CreateUnusedFactory(),
-          webrtc::MockAudioDecoderFactory::CreateUnusedFactory(), nullptr, apm,
-          nullptr, trials);
-      engine.Init();
+      WebRtcVoiceEngine engine(env, adm,
+                               MockAudioEncoderFactory::CreateUnusedFactory(),
+                               MockAudioDecoderFactory::CreateUnusedFactory(),
+                               nullptr, apm, nullptr);
+      AutoInitTerminate init_term(engine);
     }
   }
 }
 
-class FakeAudioSink : public webrtc::AudioSinkInterface {
+class FakeAudioSink : public AudioSinkInterface {
  public:
-  void OnData(const Data& audio) override {}
+  void OnData(const Data& /* audio */) override {}
 };
 
-class FakeAudioSource : public cricket::AudioSource {
-  void SetSink(Sink* sink) override {}
+class FakeAudioSource : public AudioSource {
+  void SetSink(Sink* /* sink */) override {}
 };
 
 class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
  public:
-  WebRtcVoiceEngineTestFake()
+  explicit WebRtcVoiceEngineTestFake(absl::string_view field_trials_string = "")
       : use_null_apm_(GetParam()),
-        task_queue_factory_(webrtc::CreateDefaultTaskQueueFactory()),
-        adm_(webrtc::test::MockAudioDeviceModule::CreateStrict()),
+        env_(CreateTestEnvironment({.field_trials = field_trials_string})),
+        adm_(test::MockAudioDeviceModule::CreateStrict()),
         apm_(use_null_apm_
                  ? nullptr
-                 : rtc::make_ref_counted<
-                       StrictMock<webrtc::test::MockAudioProcessing>>()),
-        call_(&field_trials_) {
+                 : make_ref_counted<StrictMock<test::MockAudioProcessing>>()),
+        call_(env_) {
     // AudioDeviceModule.
     AdmSetupExpectations(adm_.get());
 
@@ -209,11 +269,10 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     // TODO(kwiberg): We should use mock factories here, but a bunch of
     // the tests here probe the specific set of codecs provided by the builtin
     // factories. Those tests should probably be moved elsewhere.
-    auto encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
-    auto decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
-    engine_.reset(new cricket::WebRtcVoiceEngine(
-        task_queue_factory_.get(), adm_.get(), encoder_factory, decoder_factory,
-        nullptr, apm_, nullptr, field_trials_));
+    auto encoder_factory = CreateBuiltinAudioEncoderFactory();
+    auto decoder_factory = CreateBuiltinAudioDecoderFactory();
+    engine_ = std::make_unique<WebRtcVoiceEngine>(
+        env_, adm_, encoder_factory, decoder_factory, nullptr, apm_, nullptr);
     engine_->Init();
     send_parameters_.codecs.push_back(kPcmuCodec);
     recv_parameters_.codecs.push_back(kPcmuCodec);
@@ -229,15 +288,15 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     }
   }
 
+  ~WebRtcVoiceEngineTestFake() override { engine_->Terminate(); }
+
   bool SetupChannel() {
-    channel_ = engine_->CreateMediaChannel(
-        cricket::MediaChannel::Role::kBoth, &call_, cricket::MediaConfig(),
-        cricket::AudioOptions(), webrtc::CryptoOptions(),
-        webrtc::AudioCodecPairId::Create());
-    send_channel_ = std::make_unique<cricket::VoiceMediaSendChannel>(channel_);
-    receive_channel_ =
-        std::make_unique<cricket::VoiceMediaReceiveChannel>(channel_);
-    return (channel_ != nullptr);
+    send_channel_ = engine_->CreateSendChannel(env_, &call_, MediaConfig(),
+                                               AudioOptions(), CryptoOptions());
+    receive_channel_ = engine_->CreateReceiveChannel(
+        env_, &call_, MediaConfig(), AudioOptions(), CryptoOptions(), nullptr,
+        [](uint32_t, const RtpPacketInfos&, Timestamp) {});
+    return true;
   }
 
   bool SetupRecvStream() {
@@ -248,10 +307,10 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
   }
 
   bool SetupSendStream() {
-    return SetupSendStream(cricket::StreamParams::CreateLegacy(kSsrcX));
+    return SetupSendStream(StreamParams::CreateLegacy(kSsrcX));
   }
 
-  bool SetupSendStream(const cricket::StreamParams& sp) {
+  bool SetupSendStream(const StreamParams& sp) {
     if (!SetupChannel()) {
       return false;
     }
@@ -261,13 +320,12 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     if (!use_null_apm_) {
       EXPECT_CALL(*apm_, set_output_will_be_muted(false));
     }
-    return channel_->SetAudioSend(kSsrcX, true, nullptr, &fake_source_);
+    return send_channel_->SetAudioSend(kSsrcX, true, nullptr, &fake_source_);
   }
 
   bool AddRecvStream(uint32_t ssrc) {
-    EXPECT_TRUE(channel_);
-    return receive_channel_->AddRecvStream(
-        cricket::StreamParams::CreateLegacy(ssrc));
+    EXPECT_TRUE(receive_channel_);
+    return receive_channel_->AddRecvStream(StreamParams::CreateLegacy(ssrc));
   }
 
   void SetupForMultiSendStream() {
@@ -279,38 +337,36 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     EXPECT_FALSE(call_.GetAudioSendStream(kSsrcX));
   }
 
-  void DeliverPacket(const void* data, int len) {
-    webrtc::RtpPacketReceived packet;
-    packet.Parse(reinterpret_cast<const uint8_t*>(data), len);
+  void DeliverPacket(std::span<const uint8_t> data) {
+    RtpPacketReceived packet;
+    packet.Parse(data);
     receive_channel_->OnPacketReceived(packet);
-    rtc::Thread::Current()->ProcessMessages(0);
+    run_loop_.Flush();
   }
 
-  void TearDown() override { delete channel_; }
-
-  const cricket::FakeAudioSendStream& GetSendStream(uint32_t ssrc) {
+  const FakeAudioSendStream& GetSendStream(uint32_t ssrc) {
     const auto* send_stream = call_.GetAudioSendStream(ssrc);
     EXPECT_TRUE(send_stream);
     return *send_stream;
   }
 
-  const cricket::FakeAudioReceiveStream& GetRecvStream(uint32_t ssrc) {
+  const FakeAudioReceiveStream& GetRecvStream(uint32_t ssrc) {
     const auto* recv_stream = call_.GetAudioReceiveStream(ssrc);
     EXPECT_TRUE(recv_stream);
     return *recv_stream;
   }
 
-  const webrtc::AudioSendStream::Config& GetSendStreamConfig(uint32_t ssrc) {
+  const AudioSendStream::Config& GetSendStreamConfig(uint32_t ssrc) {
     return GetSendStream(ssrc).GetConfig();
   }
 
-  const webrtc::AudioReceiveStreamInterface::Config& GetRecvStreamConfig(
+  const AudioReceiveStreamInterface::Config& GetRecvStreamConfig(
       uint32_t ssrc) {
     return GetRecvStream(ssrc).GetConfig();
   }
 
   void SetSend(bool enable) {
-    ASSERT_TRUE(channel_);
+    ASSERT_TRUE(send_channel_);
     if (enable) {
       EXPECT_CALL(*adm_, RecordingIsInitialized())
           .Times(::testing::AtMost(1))
@@ -322,60 +378,67 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
           .Times(::testing::AtMost(1))
           .WillOnce(Return(0));
     }
-    channel_->SetSend(enable);
+    send_channel_->SetSend(enable);
   }
 
-  void SetSendParameters(const cricket::AudioSendParameters& params) {
-    ASSERT_TRUE(channel_);
-    EXPECT_TRUE(channel_->SetSendParameters(params));
+  void SetSenderParameters(const AudioSenderParameter& params) {
+    ASSERT_TRUE(send_channel_);
+    EXPECT_TRUE(send_channel_->SetSenderParameters(params));
+    if (receive_channel_) {
+      receive_channel_->SetRtcpMode(params.rtcp.reduced_size
+                                        ? RtcpMode::kReducedSize
+                                        : RtcpMode::kCompound);
+      receive_channel_->SetReceiveNackEnabled(
+          send_channel_->SenderNackEnabled());
+      receive_channel_->SetReceiveNonSenderRttEnabled(
+          send_channel_->SenderNonSenderRttEnabled());
+    }
   }
 
   void SetAudioSend(uint32_t ssrc,
                     bool enable,
-                    cricket::AudioSource* source,
-                    const cricket::AudioOptions* options = nullptr) {
-    ASSERT_TRUE(channel_);
+                    AudioSource* source,
+                    const AudioOptions* options = nullptr) {
+    ASSERT_TRUE(send_channel_);
     if (!use_null_apm_) {
       EXPECT_CALL(*apm_, set_output_will_be_muted(!enable));
     }
-    EXPECT_TRUE(channel_->SetAudioSend(ssrc, enable, options, source));
+    EXPECT_TRUE(send_channel_->SetAudioSend(ssrc, enable, options, source));
   }
 
-  void TestInsertDtmf(uint32_t ssrc,
-                      bool caller,
-                      const cricket::AudioCodec& codec) {
+  void TestInsertDtmf(uint32_t ssrc, bool caller, const Codec& codec) {
     EXPECT_TRUE(SetupChannel());
     if (caller) {
       // If this is a caller, local description will be applied and add the
       // send stream.
-      EXPECT_TRUE(send_channel_->AddSendStream(
-          cricket::StreamParams::CreateLegacy(kSsrcX)));
+      EXPECT_TRUE(
+          send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
     }
 
     // Test we can only InsertDtmf when the other side supports telephone-event.
-    SetSendParameters(send_parameters_);
+    SetSenderParameters(send_parameters_);
     SetSend(true);
-    EXPECT_FALSE(channel_->CanInsertDtmf());
-    EXPECT_FALSE(channel_->InsertDtmf(ssrc, 1, 111));
+    EXPECT_FALSE(send_channel_->CanInsertDtmf());
+    EXPECT_FALSE(send_channel_->InsertDtmf(ssrc, 1, 111));
     send_parameters_.codecs.push_back(codec);
-    SetSendParameters(send_parameters_);
-    EXPECT_TRUE(channel_->CanInsertDtmf());
+    SetSenderParameters(send_parameters_);
+    EXPECT_TRUE(send_channel_->CanInsertDtmf());
 
     if (!caller) {
       // If this is callee, there's no active send channel yet.
-      EXPECT_FALSE(channel_->InsertDtmf(ssrc, 2, 123));
-      EXPECT_TRUE(send_channel_->AddSendStream(
-          cricket::StreamParams::CreateLegacy(kSsrcX)));
+      EXPECT_FALSE(send_channel_->InsertDtmf(ssrc, 2, 123));
+      EXPECT_TRUE(
+          send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
     }
 
     // Check we fail if the ssrc is invalid.
-    EXPECT_FALSE(channel_->InsertDtmf(-1, 1, 111));
+    EXPECT_FALSE(send_channel_->InsertDtmf(-1, 1, 111));
 
     // Test send.
-    cricket::FakeAudioSendStream::TelephoneEvent telephone_event =
+    FakeAudioSendStream::TelephoneEvent telephone_event =
         GetSendStream(kSsrcX).GetLatestTelephoneEvent();
     EXPECT_EQ(-1, telephone_event.payload_type);
-    EXPECT_TRUE(channel_->InsertDtmf(ssrc, 2, 123));
+    EXPECT_TRUE(send_channel_->InsertDtmf(ssrc, 2, 123));
     telephone_event = GetSendStream(kSsrcX).GetLatestTelephoneEvent();
     EXPECT_EQ(codec.id, telephone_event.payload_type);
     EXPECT_EQ(codec.clockrate, telephone_event.payload_frequency);
@@ -385,13 +448,13 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
 
   void TestExtmapAllowMixedCaller(bool extmap_allow_mixed) {
     // For a caller, the answer will be applied in set remote description
-    // where SetSendParameters() is called.
+    // where SetSenderParameters() is called.
     EXPECT_TRUE(SetupChannel());
-    EXPECT_TRUE(send_channel_->AddSendStream(
-        cricket::StreamParams::CreateLegacy(kSsrcX)));
+    EXPECT_TRUE(
+        send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
     send_parameters_.extmap_allow_mixed = extmap_allow_mixed;
-    SetSendParameters(send_parameters_);
-    const webrtc::AudioSendStream::Config& config = GetSendStreamConfig(kSsrcX);
+    SetSenderParameters(send_parameters_);
+    const AudioSendStream::Config& config = GetSendStreamConfig(kSsrcX);
     EXPECT_EQ(extmap_allow_mixed, config.rtp.extmap_allow_mixed);
   }
 
@@ -399,11 +462,11 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     // For a callee, the answer will be applied in set local description
     // where SetExtmapAllowMixed() and AddSendStream() are called.
     EXPECT_TRUE(SetupChannel());
-    channel_->SetExtmapAllowMixed(extmap_allow_mixed);
-    EXPECT_TRUE(send_channel_->AddSendStream(
-        cricket::StreamParams::CreateLegacy(kSsrcX)));
+    send_channel_->SetExtmapAllowMixed(extmap_allow_mixed);
+    EXPECT_TRUE(
+        send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
 
-    const webrtc::AudioSendStream::Config& config = GetSendStreamConfig(kSsrcX);
+    const AudioSendStream::Config& config = GetSendStreamConfig(kSsrcX);
     EXPECT_EQ(extmap_allow_mixed, config.rtp.extmap_allow_mixed);
   }
 
@@ -412,36 +475,35 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
   // `max_bitrate` is a parameter to set to SetMaxSendBandwidth().
   // `expected_result` is the expected result from SetMaxSendBandwidth().
   // `expected_bitrate` is the expected audio bitrate afterward.
-  void TestMaxSendBandwidth(const cricket::AudioCodec& codec,
+  void TestMaxSendBandwidth(const Codec& codec,
                             int max_bitrate,
                             bool expected_result,
                             int expected_bitrate) {
-    cricket::AudioSendParameters parameters;
+    AudioSenderParameter parameters;
     parameters.codecs.push_back(codec);
     parameters.max_bandwidth_bps = max_bitrate;
     if (expected_result) {
-      SetSendParameters(parameters);
+      SetSenderParameters(parameters);
     } else {
-      EXPECT_FALSE(channel_->SetSendParameters(parameters));
+      EXPECT_FALSE(send_channel_->SetSenderParameters(parameters));
     }
     EXPECT_EQ(expected_bitrate, GetCodecBitrate(kSsrcX));
   }
 
   // Sets the per-stream maximum bitrate limit for the specified SSRC.
   bool SetMaxBitrateForStream(int32_t ssrc, int bitrate) {
-    webrtc::RtpParameters parameters =
-        send_channel_->GetRtpSendParameters(ssrc);
+    RtpParameters parameters = send_channel_->GetRtpSendParameters(ssrc);
     EXPECT_EQ(1UL, parameters.encodings.size());
 
     parameters.encodings[0].max_bitrate_bps = bitrate;
     return send_channel_->SetRtpSendParameters(ssrc, parameters).ok();
   }
 
-  void SetGlobalMaxBitrate(const cricket::AudioCodec& codec, int bitrate) {
-    cricket::AudioSendParameters send_parameters;
+  void SetGlobalMaxBitrate(const Codec& codec, int bitrate) {
+    AudioSenderParameter send_parameters;
     send_parameters.codecs.push_back(codec);
     send_parameters.max_bandwidth_bps = bitrate;
-    SetSendParameters(send_parameters);
+    SetSenderParameters(send_parameters);
   }
 
   void CheckSendCodecBitrate(int32_t ssrc,
@@ -452,20 +514,23 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     EXPECT_EQ(expected_bitrate, spec->target_bitrate_bps);
   }
 
-  absl::optional<int> GetCodecBitrate(int32_t ssrc) {
-    return GetSendStreamConfig(ssrc).send_codec_spec->target_bitrate_bps;
+  std::optional<int> GetCodecBitrate(int32_t ssrc) {
+    auto spec = GetSendStreamConfig(ssrc).send_codec_spec;
+    if (!spec.has_value()) {
+      return std::nullopt;
+    }
+    return spec->target_bitrate_bps;
   }
 
   int GetMaxBitrate(int32_t ssrc) {
     return GetSendStreamConfig(ssrc).max_bitrate_bps;
   }
 
-  const absl::optional<std::string>& GetAudioNetworkAdaptorConfig(
-      int32_t ssrc) {
+  const std::optional<std::string>& GetAudioNetworkAdaptorConfig(int32_t ssrc) {
     return GetSendStreamConfig(ssrc).audio_network_adaptor_config;
   }
 
-  void SetAndExpectMaxBitrate(const cricket::AudioCodec& codec,
+  void SetAndExpectMaxBitrate(const Codec& codec,
                               int global_max,
                               int stream_max,
                               bool expected_result,
@@ -479,7 +544,7 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
 
     // Verify that reading back the parameters gives results
     // consistent with the Set() result.
-    webrtc::RtpParameters resulting_parameters =
+    RtpParameters resulting_parameters =
         send_channel_->GetRtpSendParameters(kSsrcX);
     EXPECT_EQ(1UL, resulting_parameters.encodings.size());
     EXPECT_EQ(expected_result ? stream_max : -1,
@@ -500,9 +565,9 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     auto& codecs = send_parameters_.codecs;
     codecs.clear();
     codecs.push_back(kOpusCodec);
-    codecs[0].params[cricket::kCodecParamMinBitrate] = min_bitrate_kbps;
-    codecs[0].params[cricket::kCodecParamStartBitrate] = start_bitrate_kbps;
-    codecs[0].params[cricket::kCodecParamMaxBitrate] = max_bitrate_kbps;
+    codecs[0].SetParam(kCodecParamMinBitrate, min_bitrate_kbps);
+    codecs[0].SetParam(kCodecParamStartBitrate, start_bitrate_kbps);
+    codecs[0].SetParam(kCodecParamMaxBitrate, max_bitrate_kbps);
     EXPECT_CALL(*call_.GetMockTransportControllerSend(),
                 SetSdpBitrateParameters(
                     AllOf(Field(&BitrateConstraints::min_bitrate_bps,
@@ -512,7 +577,7 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
                           Field(&BitrateConstraints::max_bitrate_bps,
                                 expected_max_bitrate_bps))));
 
-    SetSendParameters(send_parameters_);
+    SetSenderParameters(send_parameters_);
   }
 
   void TestSetSendRtpHeaderExtensions(const std::string& ext) {
@@ -522,27 +587,27 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     EXPECT_EQ(0u, GetSendStreamConfig(kSsrcX).rtp.extensions.size());
 
     // Ensure unknown extensions won't cause an error.
-    send_parameters_.extensions.push_back(
-        webrtc::RtpExtension("urn:ietf:params:unknownextention", 1));
-    SetSendParameters(send_parameters_);
+    send_parameters_.extensions.push_back(RtpExtension(
+        "urn:ietf:params:unknownextention", RtpHeaderExtensionId(1)));
+    SetSenderParameters(send_parameters_);
     EXPECT_EQ(0u, GetSendStreamConfig(kSsrcX).rtp.extensions.size());
 
     // Ensure extensions stay off with an empty list of headers.
     send_parameters_.extensions.clear();
-    SetSendParameters(send_parameters_);
+    SetSenderParameters(send_parameters_);
     EXPECT_EQ(0u, GetSendStreamConfig(kSsrcX).rtp.extensions.size());
 
     // Ensure extension is set properly.
-    const int id = 1;
-    send_parameters_.extensions.push_back(webrtc::RtpExtension(ext, id));
-    SetSendParameters(send_parameters_);
+    const RtpHeaderExtensionId id(1);
+    send_parameters_.extensions.push_back(RtpExtension(ext, id));
+    SetSenderParameters(send_parameters_);
     EXPECT_EQ(1u, GetSendStreamConfig(kSsrcX).rtp.extensions.size());
     EXPECT_EQ(ext, GetSendStreamConfig(kSsrcX).rtp.extensions[0].uri);
     EXPECT_EQ(id, GetSendStreamConfig(kSsrcX).rtp.extensions[0].id);
 
     // Ensure extension is set properly on new stream.
-    EXPECT_TRUE(send_channel_->AddSendStream(
-        cricket::StreamParams::CreateLegacy(kSsrcY)));
+    EXPECT_TRUE(
+        send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcY)));
     EXPECT_NE(call_.GetAudioSendStream(kSsrcX),
               call_.GetAudioSendStream(kSsrcY));
     EXPECT_EQ(1u, GetSendStreamConfig(kSsrcY).rtp.extensions.size());
@@ -552,7 +617,7 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     // Ensure all extensions go back off with an empty list.
     send_parameters_.codecs.push_back(kPcmuCodec);
     send_parameters_.extensions.clear();
-    SetSendParameters(send_parameters_);
+    SetSenderParameters(send_parameters_);
     EXPECT_EQ(0u, GetSendStreamConfig(kSsrcX).rtp.extensions.size());
     EXPECT_EQ(0u, GetSendStreamConfig(kSsrcY).rtp.extensions.size());
   }
@@ -561,45 +626,52 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     EXPECT_TRUE(SetupRecvStream());
 
     // Ensure extensions are off by default.
-    EXPECT_THAT(channel_->GetRtpReceiveParameters(kSsrcX).header_extensions,
-                IsEmpty());
+    EXPECT_THAT(
+        receive_channel_->GetRtpReceiverParameters(kSsrcX).header_extensions,
+        IsEmpty());
 
     // Ensure unknown extensions won't cause an error.
-    recv_parameters_.extensions.push_back(
-        webrtc::RtpExtension("urn:ietf:params:unknownextention", 1));
-    EXPECT_TRUE(channel_->SetRecvParameters(recv_parameters_));
-    EXPECT_THAT(channel_->GetRtpReceiveParameters(kSsrcX).header_extensions,
-                IsEmpty());
+    recv_parameters_.extensions.push_back(RtpExtension(
+        "urn:ietf:params:unknownextention", RtpHeaderExtensionId(1)));
+    EXPECT_TRUE(receive_channel_->SetReceiverParameters(recv_parameters_));
+    EXPECT_THAT(
+        receive_channel_->GetRtpReceiverParameters(kSsrcX).header_extensions,
+        IsEmpty());
 
     // Ensure extensions stay off with an empty list of headers.
     recv_parameters_.extensions.clear();
-    EXPECT_TRUE(channel_->SetRecvParameters(recv_parameters_));
-    EXPECT_THAT(channel_->GetRtpReceiveParameters(kSsrcX).header_extensions,
-                IsEmpty());
+    EXPECT_TRUE(receive_channel_->SetReceiverParameters(recv_parameters_));
+    EXPECT_THAT(
+        receive_channel_->GetRtpReceiverParameters(kSsrcX).header_extensions,
+        IsEmpty());
 
     // Ensure extension is set properly.
-    const int id = 2;
-    recv_parameters_.extensions.push_back(webrtc::RtpExtension(ext, id));
-    EXPECT_TRUE(channel_->SetRecvParameters(recv_parameters_));
-    EXPECT_EQ(channel_->GetRtpReceiveParameters(kSsrcX).header_extensions,
-              recv_parameters_.extensions);
+    const RtpHeaderExtensionId id(2);
+    recv_parameters_.extensions.push_back(RtpExtension(ext, id));
+    EXPECT_TRUE(receive_channel_->SetReceiverParameters(recv_parameters_));
+    EXPECT_EQ(
+        receive_channel_->GetRtpReceiverParameters(kSsrcX).header_extensions,
+        recv_parameters_.extensions);
 
     // Ensure extension is set properly on new stream.
     EXPECT_TRUE(AddRecvStream(kSsrcY));
-    EXPECT_EQ(channel_->GetRtpReceiveParameters(kSsrcY).header_extensions,
-              recv_parameters_.extensions);
+    EXPECT_EQ(
+        receive_channel_->GetRtpReceiverParameters(kSsrcY).header_extensions,
+        recv_parameters_.extensions);
 
     // Ensure all extensions go back off with an empty list.
     recv_parameters_.extensions.clear();
-    EXPECT_TRUE(channel_->SetRecvParameters(recv_parameters_));
-    EXPECT_THAT(channel_->GetRtpReceiveParameters(kSsrcX).header_extensions,
-                IsEmpty());
-    EXPECT_THAT(channel_->GetRtpReceiveParameters(kSsrcY).header_extensions,
-                IsEmpty());
+    EXPECT_TRUE(receive_channel_->SetReceiverParameters(recv_parameters_));
+    EXPECT_THAT(
+        receive_channel_->GetRtpReceiverParameters(kSsrcX).header_extensions,
+        IsEmpty());
+    EXPECT_THAT(
+        receive_channel_->GetRtpReceiverParameters(kSsrcY).header_extensions,
+        IsEmpty());
   }
 
-  webrtc::AudioSendStream::Stats GetAudioSendStreamStats() const {
-    webrtc::AudioSendStream::Stats stats;
+  AudioSendStream::Stats GetAudioSendStreamStats() const {
+    AudioSendStream::Stats stats;
     stats.local_ssrc = 12;
     stats.payload_bytes_sent = 345;
     stats.header_and_padding_bytes_sent = 56;
@@ -631,8 +703,8 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
       s->SetStats(GetAudioSendStreamStats());
     }
   }
-  void VerifyVoiceSenderInfo(const cricket::VoiceSenderInfo& info,
-                             bool is_sending) {
+  void VerifyVoiceSenderInfo(const VoiceSenderInfo& info,
+                             bool /* is_sending */) {
     const auto stats = GetAudioSendStreamStats();
     EXPECT_EQ(info.ssrc(), stats.local_ssrc);
     EXPECT_EQ(info.payload_bytes_sent, stats.payload_bytes_sent);
@@ -674,13 +746,12 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
               stats.ana_statistics.uplink_packet_loss_fraction);
   }
 
-  webrtc::AudioReceiveStreamInterface::Stats GetAudioReceiveStreamStats()
-      const {
-    webrtc::AudioReceiveStreamInterface::Stats stats;
+  AudioReceiveStreamInterface::Stats GetAudioReceiveStreamStats() const {
+    AudioReceiveStreamInterface::Stats stats;
     stats.remote_ssrc = 123;
-    stats.payload_bytes_rcvd = 456;
-    stats.header_and_padding_bytes_rcvd = 67;
-    stats.packets_rcvd = 768;
+    stats.payload_bytes_received = 456;
+    stats.header_and_padding_bytes_received = 67;
+    stats.packets_received = 768;
     stats.packets_lost = 101;
     stats.codec_name = "codec_name_recv";
     stats.codec_payload_type = 0;
@@ -694,6 +765,7 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     stats.concealment_events = 12;
     stats.jitter_buffer_delay_seconds = 34;
     stats.jitter_buffer_emitted_count = 77;
+    stats.total_processing_delay_seconds = 0.123;
     stats.expand_rate = 5.67f;
     stats.speech_expand_rate = 8.90f;
     stats.secondary_decoded_rate = 1.23f;
@@ -716,23 +788,23 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
       s->SetStats(GetAudioReceiveStreamStats());
     }
   }
-  void VerifyVoiceReceiverInfo(const cricket::VoiceReceiverInfo& info) {
+  void VerifyVoiceReceiverInfo(const VoiceReceiverInfo& info) {
     const auto stats = GetAudioReceiveStreamStats();
     EXPECT_EQ(info.ssrc(), stats.remote_ssrc);
-    EXPECT_EQ(info.payload_bytes_rcvd, stats.payload_bytes_rcvd);
-    EXPECT_EQ(info.header_and_padding_bytes_rcvd,
-              stats.header_and_padding_bytes_rcvd);
-    EXPECT_EQ(rtc::checked_cast<unsigned int>(info.packets_rcvd),
-              stats.packets_rcvd);
+    EXPECT_EQ(info.payload_bytes_received, stats.payload_bytes_received);
+    EXPECT_EQ(info.header_and_padding_bytes_received,
+              stats.header_and_padding_bytes_received);
+    EXPECT_EQ(checked_cast<unsigned int>(info.packets_received),
+              stats.packets_received);
     EXPECT_EQ(info.packets_lost, stats.packets_lost);
     EXPECT_EQ(info.codec_name, stats.codec_name);
     EXPECT_EQ(info.codec_payload_type, stats.codec_payload_type);
-    EXPECT_EQ(rtc::checked_cast<unsigned int>(info.jitter_ms), stats.jitter_ms);
-    EXPECT_EQ(rtc::checked_cast<unsigned int>(info.jitter_buffer_ms),
+    EXPECT_EQ(checked_cast<unsigned int>(info.jitter_ms), stats.jitter_ms);
+    EXPECT_EQ(checked_cast<unsigned int>(info.jitter_buffer_ms),
               stats.jitter_buffer_ms);
-    EXPECT_EQ(rtc::checked_cast<unsigned int>(info.jitter_buffer_preferred_ms),
+    EXPECT_EQ(checked_cast<unsigned int>(info.jitter_buffer_preferred_ms),
               stats.jitter_buffer_preferred_ms);
-    EXPECT_EQ(rtc::checked_cast<unsigned int>(info.delay_estimate_ms),
+    EXPECT_EQ(checked_cast<unsigned int>(info.delay_estimate_ms),
               stats.delay_estimate_ms);
     EXPECT_EQ(info.audio_level, stats.audio_level);
     EXPECT_EQ(info.total_samples_received, stats.total_samples_received);
@@ -742,6 +814,8 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
               stats.jitter_buffer_delay_seconds);
     EXPECT_EQ(info.jitter_buffer_emitted_count,
               stats.jitter_buffer_emitted_count);
+    EXPECT_EQ(info.total_processing_delay_seconds,
+              stats.total_processing_delay_seconds);
     EXPECT_EQ(info.expand_rate, stats.expand_rate);
     EXPECT_EQ(info.speech_expand_rate, stats.speech_expand_rate);
     EXPECT_EQ(info.secondary_decoded_rate, stats.secondary_decoded_rate);
@@ -760,17 +834,17 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
     EXPECT_EQ(info.capture_start_ntp_time_ms, stats.capture_start_ntp_time_ms);
   }
   void VerifyVoiceSendRecvCodecs(
-      const cricket::VoiceMediaSendInfo& send_info,
-      const cricket::VoiceMediaReceiveInfo& receive_info) const {
+      const VoiceMediaSendInfo& send_info,
+      const VoiceMediaReceiveInfo& receive_info) const {
     EXPECT_EQ(send_parameters_.codecs.size(), send_info.send_codecs.size());
-    for (const cricket::AudioCodec& codec : send_parameters_.codecs) {
+    for (const Codec& codec : send_parameters_.codecs) {
       ASSERT_EQ(send_info.send_codecs.count(codec.id), 1U);
       EXPECT_EQ(send_info.send_codecs.find(codec.id)->second,
                 codec.ToCodecParameters());
     }
     EXPECT_EQ(recv_parameters_.codecs.size(),
               receive_info.receive_codecs.size());
-    for (const cricket::AudioCodec& codec : recv_parameters_.codecs) {
+    for (const Codec& codec : recv_parameters_.codecs) {
       ASSERT_EQ(receive_info.receive_codecs.count(codec.id), 1U);
       EXPECT_EQ(receive_info.receive_codecs.find(codec.id)->second,
                 codec.ToCodecParameters());
@@ -789,36 +863,44 @@ class WebRtcVoiceEngineTestFake : public ::testing::TestWithParam<bool> {
   }
 
   void VerifyEchoCancellationSettings(bool enabled) {
-    constexpr bool kDefaultUseAecm =
-#if defined(WEBRTC_ANDROID)
-        true;
-#else
-        false;
-#endif
     EXPECT_EQ(apm_config_.echo_canceller.enabled, enabled);
-    EXPECT_EQ(apm_config_.echo_canceller.mobile_mode, kDefaultUseAecm);
   }
 
   bool IsHighPassFilterEnabled() {
     return apm_config_.high_pass_filter.enabled;
   }
 
+  WebRtcVoiceSendChannel* SendImplFromPointer(
+      VoiceMediaSendChannelInterface* channel) {
+    return static_cast<WebRtcVoiceSendChannel*>(channel);
+  }
+
+  WebRtcVoiceSendChannel* SendImpl() {
+    return SendImplFromPointer(send_channel_.get());
+  }
+  WebRtcVoiceReceiveChannel* ReceiveImpl() {
+    return static_cast<WebRtcVoiceReceiveChannel*>(receive_channel_.get());
+  }
+  std::vector<Codec> SendCodecsWithId() {
+    std::vector<Codec> codecs = engine_->LegacySendCodecs();
+    return AddIdToCodecs(pt_mapper_, std::move(codecs));
+  }
+
  protected:
-  rtc::AutoThread main_thread_;
+  test::RunLoop run_loop_;
   const bool use_null_apm_;
-  webrtc::test::ScopedKeyValueConfig field_trials_;
-  std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory_;
-  rtc::scoped_refptr<webrtc::test::MockAudioDeviceModule> adm_;
-  rtc::scoped_refptr<StrictMock<webrtc::test::MockAudioProcessing>> apm_;
-  cricket::FakeCall call_;
-  std::unique_ptr<cricket::WebRtcVoiceEngine> engine_;
-  cricket::VoiceMediaChannel* channel_ = nullptr;
-  std::unique_ptr<cricket::VoiceMediaSendChannel> send_channel_;
-  std::unique_ptr<cricket::VoiceMediaReceiveChannel> receive_channel_;
-  cricket::AudioSendParameters send_parameters_;
-  cricket::AudioRecvParameters recv_parameters_;
+  const Environment env_;
+  scoped_refptr<test::MockAudioDeviceModule> adm_;
+  scoped_refptr<StrictMock<test::MockAudioProcessing>> apm_;
+  FakeCall call_;
   FakeAudioSource fake_source_;
-  webrtc::AudioProcessing::Config apm_config_;
+  std::unique_ptr<WebRtcVoiceEngine> engine_;
+  std::unique_ptr<VoiceMediaSendChannelInterface> send_channel_;
+  std::unique_ptr<VoiceMediaReceiveChannelInterface> receive_channel_;
+  AudioSenderParameter send_parameters_;
+  AudioReceiverParameters recv_parameters_;
+  AudioProcessing::Config apm_config_;
+  PayloadTypePicker pt_mapper_;
 };
 
 INSTANTIATE_TEST_SUITE_P(TestBothWithAndWithoutNullApm,
@@ -830,58 +912,72 @@ TEST_P(WebRtcVoiceEngineTestFake, CreateMediaChannel) {
   EXPECT_TRUE(SetupChannel());
 }
 
+TEST_P(WebRtcVoiceEngineTestFake, MultipleStartStop) {
+  // Call Start/Stop a few times in a loop. The `engine_` will have already been
+  // started so we'll start by stopping and re-starting.
+  for (int i = 0; i < 10; ++i) {
+    engine_->Terminate();
+    Mock::VerifyAndClearExpectations(adm_.get());
+    AdmSetupExpectations(adm_.get());
+    if (!use_null_apm_) {
+      // AudioProcessing.
+      EXPECT_CALL(*apm_, GetConfig())
+          .WillRepeatedly(ReturnPointee(&apm_config_));
+      EXPECT_CALL(*apm_, ApplyConfig(_))
+          .WillRepeatedly(SaveArg<0>(&apm_config_));
+      EXPECT_CALL(*apm_, DetachAecDump());
+    }
+    engine_->Init();
+  }
+  // SetupChannel should succeed as before.
+  EXPECT_TRUE(SetupChannel());
+}
+
 // Test that we can add a send stream and that it has the correct defaults.
 TEST_P(WebRtcVoiceEngineTestFake, CreateSendStream) {
   EXPECT_TRUE(SetupChannel());
-  EXPECT_TRUE(send_channel_->AddSendStream(
-      cricket::StreamParams::CreateLegacy(kSsrcX)));
-  const webrtc::AudioSendStream::Config& config = GetSendStreamConfig(kSsrcX);
+  EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
+  const AudioSendStream::Config& config = GetSendStreamConfig(kSsrcX);
   EXPECT_EQ(kSsrcX, config.rtp.ssrc);
   EXPECT_EQ("", config.rtp.c_name);
   EXPECT_EQ(0u, config.rtp.extensions.size());
-  EXPECT_EQ(static_cast<cricket::WebRtcVoiceMediaChannel*>(channel_),
-            config.send_transport);
+  EXPECT_EQ(SendImpl()->transport(), config.send_transport);
+}
+
+// Test that a send stream that is added after the MID has been set is created
+// with the MID.
+TEST_P(WebRtcVoiceEngineTestFake, CreateSendStreamWithMid) {
+  EXPECT_TRUE(SetupChannel());
+  send_channel_->SetMid("audio");
+  EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
+  EXPECT_EQ(GetSendStreamConfig(kSsrcX).rtp.mid, "audio");
 }
 
 // Test that we can add a receive stream and that it has the correct defaults.
 TEST_P(WebRtcVoiceEngineTestFake, CreateRecvStream) {
   EXPECT_TRUE(SetupChannel());
   EXPECT_TRUE(AddRecvStream(kSsrcX));
-  const webrtc::AudioReceiveStreamInterface::Config& config =
+  const AudioReceiveStreamInterface::Config& config =
       GetRecvStreamConfig(kSsrcX);
   EXPECT_EQ(kSsrcX, config.rtp.remote_ssrc);
-  EXPECT_EQ(0xFA17FA17, config.rtp.local_ssrc);
-  EXPECT_EQ(static_cast<cricket::WebRtcVoiceMediaChannel*>(channel_),
-            config.rtcp_send_transport);
+  EXPECT_EQ(ReceiveImpl()->transport(), config.rtcp_send_transport);
   EXPECT_EQ("", config.sync_group);
-}
-
-TEST_P(WebRtcVoiceEngineTestFake, OpusSupportsTransportCc) {
-  const std::vector<cricket::AudioCodec>& codecs = engine_->send_codecs();
-  bool opus_found = false;
-  for (const cricket::AudioCodec& codec : codecs) {
-    if (codec.name == "opus") {
-      EXPECT_TRUE(HasTransportCc(codec));
-      opus_found = true;
-    }
-  }
-  EXPECT_TRUE(opus_found);
 }
 
 // Test that we set our inbound codecs properly, including changing PT.
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecs) {
   EXPECT_TRUE(SetupChannel());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kTelephoneEventCodec1);
   parameters.codecs.push_back(kTelephoneEventCodec2);
   parameters.codecs[0].id = 106;  // collide with existing CN 32k
   parameters.codecs[2].id = 126;
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
   EXPECT_TRUE(AddRecvStream(kSsrcX));
   EXPECT_THAT(GetRecvStreamConfig(kSsrcX).decoder_map,
-              (ContainerEq<std::map<int, webrtc::SdpAudioFormat>>(
+              (ContainerEq<std::map<int, SdpAudioFormat>>(
                   {{0, {"PCMU", 8000, 1}},
                    {106, {"OPUS", 48000, 2}},
                    {126, {"telephone-event", 8000, 1}},
@@ -891,46 +987,46 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecs) {
 // Test that we fail to set an unknown inbound codec.
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsUnsupportedCodec) {
   EXPECT_TRUE(SetupChannel());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
-  parameters.codecs.push_back(cricket::AudioCodec(127, "XYZ", 32000, 0, 1));
-  EXPECT_FALSE(channel_->SetRecvParameters(parameters));
+  parameters.codecs.push_back(kUnknownCodec);
+  EXPECT_FALSE(receive_channel_->SetReceiverParameters(parameters));
 }
 
 // Test that we fail if we have duplicate types in the inbound list.
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsDuplicatePayloadType) {
   EXPECT_TRUE(SetupChannel());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kCn16000Codec);
   parameters.codecs[1].id = kOpusCodec.id;
-  EXPECT_FALSE(channel_->SetRecvParameters(parameters));
+  EXPECT_FALSE(receive_channel_->SetReceiverParameters(parameters));
 }
 
 // Test that we can decode OPUS without stereo parameters.
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsWithOpusNoStereo) {
   EXPECT_TRUE(SetupChannel());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kOpusCodec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
   EXPECT_TRUE(AddRecvStream(kSsrcX));
   EXPECT_THAT(GetRecvStreamConfig(kSsrcX).decoder_map,
-              (ContainerEq<std::map<int, webrtc::SdpAudioFormat>>(
+              (ContainerEq<std::map<int, SdpAudioFormat>>(
                   {{0, {"PCMU", 8000, 1}}, {111, {"opus", 48000, 2}}})));
 }
 
 // Test that we can decode OPUS with stereo = 0.
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsWithOpus0Stereo) {
   EXPECT_TRUE(SetupChannel());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[1].params["stereo"] = "0";
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
   EXPECT_TRUE(AddRecvStream(kSsrcX));
   EXPECT_THAT(GetRecvStreamConfig(kSsrcX).decoder_map,
-              (ContainerEq<std::map<int, webrtc::SdpAudioFormat>>(
+              (ContainerEq<std::map<int, SdpAudioFormat>>(
                   {{0, {"PCMU", 8000, 1}},
                    {111, {"opus", 48000, 2, {{"stereo", "0"}}}}})));
 }
@@ -938,14 +1034,14 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsWithOpus0Stereo) {
 // Test that we can decode OPUS with stereo = 1.
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsWithOpus1Stereo) {
   EXPECT_TRUE(SetupChannel());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[1].params["stereo"] = "1";
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
   EXPECT_TRUE(AddRecvStream(kSsrcX));
   EXPECT_THAT(GetRecvStreamConfig(kSsrcX).decoder_map,
-              (ContainerEq<std::map<int, webrtc::SdpAudioFormat>>(
+              (ContainerEq<std::map<int, SdpAudioFormat>>(
                   {{0, {"PCMU", 8000, 1}},
                    {111, {"opus", 48000, 2, {{"stereo", "1"}}}}})));
 }
@@ -953,18 +1049,18 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsWithOpus1Stereo) {
 // Test that changes to recv codecs are applied to all streams.
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsWithMultipleStreams) {
   EXPECT_TRUE(SetupChannel());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kTelephoneEventCodec1);
   parameters.codecs.push_back(kTelephoneEventCodec2);
   parameters.codecs[0].id = 106;  // collide with existing CN 32k
   parameters.codecs[2].id = 126;
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
   for (const auto& ssrc : {kSsrcX, kSsrcY}) {
     EXPECT_TRUE(AddRecvStream(ssrc));
     EXPECT_THAT(GetRecvStreamConfig(ssrc).decoder_map,
-                (ContainerEq<std::map<int, webrtc::SdpAudioFormat>>(
+                (ContainerEq<std::map<int, SdpAudioFormat>>(
                     {{0, {"PCMU", 8000, 1}},
                      {106, {"OPUS", 48000, 2}},
                      {126, {"telephone-event", 8000, 1}},
@@ -974,44 +1070,44 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsWithMultipleStreams) {
 
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsAfterAddingStreams) {
   EXPECT_TRUE(SetupRecvStream());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].id = 106;  // collide with existing CN 32k
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
 
   const auto& dm = GetRecvStreamConfig(kSsrcX).decoder_map;
   ASSERT_EQ(1u, dm.count(106));
-  EXPECT_EQ(webrtc::SdpAudioFormat("opus", 48000, 2), dm.at(106));
+  EXPECT_EQ(SdpAudioFormat("opus", 48000, 2), dm.at(106));
 }
 
 // Test that we can apply the same set of codecs again while playing.
 TEST_P(WebRtcVoiceEngineTestFake, SetRecvCodecsWhilePlaying) {
   EXPECT_TRUE(SetupRecvStream());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn16000Codec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
-  channel_->SetPlayout(true);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
+  receive_channel_->SetReceive(true);
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
 
   // Remapping a payload type to a different codec should fail.
   parameters.codecs[0] = kOpusCodec;
   parameters.codecs[0].id = kPcmuCodec.id;
-  EXPECT_FALSE(channel_->SetRecvParameters(parameters));
+  EXPECT_FALSE(receive_channel_->SetReceiverParameters(parameters));
   EXPECT_TRUE(GetRecvStream(kSsrcX).started());
 }
 
 // Test that we can add a codec while playing.
 TEST_P(WebRtcVoiceEngineTestFake, AddRecvCodecsWhilePlaying) {
   EXPECT_TRUE(SetupRecvStream());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn16000Codec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
-  channel_->SetPlayout(true);
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
+  receive_channel_->SetReceive(true);
 
   parameters.codecs.push_back(kOpusCodec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
   EXPECT_TRUE(GetRecvStream(kSsrcX).started());
 }
 
@@ -1019,24 +1115,24 @@ TEST_P(WebRtcVoiceEngineTestFake, AddRecvCodecsWhilePlaying) {
 // See: https://bugs.chromium.org/p/webrtc/issues/detail?id=5847
 TEST_P(WebRtcVoiceEngineTestFake, ChangeRecvCodecPayloadType) {
   EXPECT_TRUE(SetupRecvStream());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
 
-  ++parameters.codecs[0].id;
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  parameters.codecs[0].id = PayloadType(parameters.codecs[0].id + 1);
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
 }
 
 // Test that we do allow setting Opus/Red by default.
 TEST_P(WebRtcVoiceEngineTestFake, RecvRedDefault) {
   EXPECT_TRUE(SetupRecvStream());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kRed48000Codec);
   parameters.codecs[1].params[""] = "111/111";
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
   EXPECT_THAT(GetRecvStreamConfig(kSsrcX).decoder_map,
-              (ContainerEq<std::map<int, webrtc::SdpAudioFormat>>(
+              (ContainerEq<std::map<int, SdpAudioFormat>>(
                   {{111, {"opus", 48000, 2}},
                    {112, {"red", 48000, 2, {{"", "111/111"}}}}})));
 }
@@ -1084,13 +1180,12 @@ TEST_P(WebRtcVoiceEngineTestFake, SetMaxSendBandwidthFixedRateAsCaller) {
 TEST_P(WebRtcVoiceEngineTestFake, SetMaxSendBandwidthMultiRateAsCallee) {
   EXPECT_TRUE(SetupChannel());
   const int kDesiredBitrate = 128000;
-  cricket::AudioSendParameters parameters;
-  parameters.codecs = engine_->send_codecs();
+  AudioSenderParameter parameters;
+  parameters.codecs = SendCodecsWithId();
   parameters.max_bandwidth_bps = kDesiredBitrate;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
 
-  EXPECT_TRUE(send_channel_->AddSendStream(
-      cricket::StreamParams::CreateLegacy(kSsrcX)));
+  EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
 
   EXPECT_EQ(kDesiredBitrate, GetCodecBitrate(kSsrcX));
 }
@@ -1102,15 +1197,15 @@ TEST_P(WebRtcVoiceEngineTestFake, SetMaxSendBandwidthCbr) {
   EXPECT_TRUE(SetupSendStream());
 
   // PCMU, default bitrate == 64000.
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_EQ(64000, GetCodecBitrate(kSsrcX));
 
   send_parameters_.max_bandwidth_bps = 128000;
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_EQ(64000, GetCodecBitrate(kSsrcX));
 
   send_parameters_.max_bandwidth_bps = 128;
-  EXPECT_FALSE(channel_->SetSendParameters(send_parameters_));
+  EXPECT_FALSE(send_channel_->SetSenderParameters(send_parameters_));
   EXPECT_EQ(64000, GetCodecBitrate(kSsrcX));
 }
 
@@ -1140,11 +1235,11 @@ TEST_P(WebRtcVoiceEngineTestFake, SetMaxBitratePerStream) {
 // fails.
 TEST_P(WebRtcVoiceEngineTestFake, CannotSetMaxBitrateForNonexistentStream) {
   EXPECT_TRUE(SetupChannel());
-  webrtc::RtpParameters nonexistent_parameters =
+  RtpParameters nonexistent_parameters =
       send_channel_->GetRtpSendParameters(kSsrcX);
   EXPECT_EQ(0u, nonexistent_parameters.encodings.size());
 
-  nonexistent_parameters.encodings.push_back(webrtc::RtpEncodingParameters());
+  nonexistent_parameters.encodings.push_back(RtpEncodingParameters());
   EXPECT_FALSE(
       send_channel_->SetRtpSendParameters(kSsrcX, nonexistent_parameters).ok());
 }
@@ -1157,10 +1252,9 @@ TEST_P(WebRtcVoiceEngineTestFake,
   // for each encoding individually.
 
   EXPECT_TRUE(SetupSendStream());
-  webrtc::RtpParameters parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   // Two or more encodings should result in failure.
-  parameters.encodings.push_back(webrtc::RtpEncodingParameters());
+  parameters.encodings.push_back(RtpEncodingParameters());
   EXPECT_FALSE(send_channel_->SetRtpSendParameters(kSsrcX, parameters).ok());
   // Zero encodings should also fail.
   parameters.encodings.clear();
@@ -1170,8 +1264,7 @@ TEST_P(WebRtcVoiceEngineTestFake,
 // Changing the SSRC through RtpParameters is not allowed.
 TEST_P(WebRtcVoiceEngineTestFake, CannotSetSsrcInRtpSendParameters) {
   EXPECT_TRUE(SetupSendStream());
-  webrtc::RtpParameters parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   parameters.encodings[0].ssrc = 0xdeadbeef;
   EXPECT_FALSE(send_channel_->SetRtpSendParameters(kSsrcX, parameters).ok());
 }
@@ -1183,8 +1276,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRtpParametersEncodingsActive) {
   SetSend(true);
   EXPECT_TRUE(GetSendStream(kSsrcX).IsSending());
   // Get current parameters and change "active" to false.
-  webrtc::RtpParameters parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   ASSERT_EQ(1u, parameters.encodings.size());
   ASSERT_TRUE(parameters.encodings[0].active);
   parameters.encodings[0].active = false;
@@ -1194,7 +1286,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRtpParametersEncodingsActive) {
   // Now change it back to active and verify we resume sending.
   // This should occur even when other parameters are updated.
   parameters.encodings[0].active = true;
-  parameters.encodings[0].max_bitrate_bps = absl::optional<int>(6000);
+  parameters.encodings[0].max_bitrate_bps = std::optional<int>(6000);
   EXPECT_TRUE(send_channel_->SetRtpSendParameters(kSsrcX, parameters).ok());
   EXPECT_TRUE(GetSendStream(kSsrcX).IsSending());
 }
@@ -1202,8 +1294,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRtpParametersEncodingsActive) {
 TEST_P(WebRtcVoiceEngineTestFake, SetRtpParametersAdaptivePtime) {
   EXPECT_TRUE(SetupSendStream());
   // Get current parameters and change "adaptive_ptime" to true.
-  webrtc::RtpParameters parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   ASSERT_EQ(1u, parameters.encodings.size());
   ASSERT_FALSE(parameters.encodings[0].adaptive_ptime);
   parameters.encodings[0].adaptive_ptime = true;
@@ -1222,24 +1313,32 @@ TEST_P(WebRtcVoiceEngineTestFake,
   EXPECT_TRUE(SetupSendStream());
   send_parameters_.options.audio_network_adaptor = true;
   send_parameters_.options.audio_network_adaptor_config = {"1234"};
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_EQ(send_parameters_.options.audio_network_adaptor_config,
             GetAudioNetworkAdaptorConfig(kSsrcX));
 
-  webrtc::RtpParameters parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   parameters.encodings[0].adaptive_ptime = false;
   EXPECT_TRUE(send_channel_->SetRtpSendParameters(kSsrcX, parameters).ok());
   EXPECT_EQ(send_parameters_.options.audio_network_adaptor_config,
             GetAudioNetworkAdaptorConfig(kSsrcX));
 }
 
-TEST_P(WebRtcVoiceEngineTestFake, AdaptivePtimeFieldTrial) {
-  webrtc::test::ScopedKeyValueConfig override_field_trials(
-      field_trials_, "WebRTC-Audio-AdaptivePtime/enabled:true/");
+class WebRtcVoiceEngineTestWithAdaptivePtime
+    : public WebRtcVoiceEngineTestFake {
+ public:
+  WebRtcVoiceEngineTestWithAdaptivePtime()
+      : WebRtcVoiceEngineTestFake("WebRTC-Audio-AdaptivePtime/enabled:true/") {}
+};
+
+TEST_P(WebRtcVoiceEngineTestWithAdaptivePtime, AdaptivePtimeFieldTrial) {
   EXPECT_TRUE(SetupSendStream());
   EXPECT_TRUE(GetAudioNetworkAdaptorConfig(kSsrcX));
 }
+
+INSTANTIATE_TEST_SUITE_P(TestBothWithAndWithoutNullApm,
+                         WebRtcVoiceEngineTestWithAdaptivePtime,
+                         ::testing::Values(false, true));
 
 // Test that SetRtpSendParameters configures the correct encoding channel for
 // each SSRC.
@@ -1247,8 +1346,7 @@ TEST_P(WebRtcVoiceEngineTestFake, RtpParametersArePerStream) {
   SetupForMultiSendStream();
   // Create send streams.
   for (uint32_t ssrc : kSsrcs4) {
-    EXPECT_TRUE(send_channel_->AddSendStream(
-        cricket::StreamParams::CreateLegacy(ssrc)));
+    EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(ssrc)));
   }
   // Configure one stream to be limited by the stream config, another to be
   // limited by the global max, and the third one with no per-stream limit
@@ -1273,13 +1371,12 @@ TEST_P(WebRtcVoiceEngineTestFake, RtpParametersArePerStream) {
 // Test that GetRtpSendParameters returns the currently configured codecs.
 TEST_P(WebRtcVoiceEngineTestFake, GetRtpSendParametersCodecs) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
 
-  webrtc::RtpParameters rtp_parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters rtp_parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   ASSERT_EQ(2u, rtp_parameters.codecs.size());
   EXPECT_EQ(kOpusCodec.ToCodecParameters(), rtp_parameters.codecs[0]);
   EXPECT_EQ(kPcmuCodec.ToCodecParameters(), rtp_parameters.codecs[1]);
@@ -1287,12 +1384,11 @@ TEST_P(WebRtcVoiceEngineTestFake, GetRtpSendParametersCodecs) {
 
 // Test that GetRtpSendParameters returns the currently configured RTCP CNAME.
 TEST_P(WebRtcVoiceEngineTestFake, GetRtpSendParametersRtcpCname) {
-  cricket::StreamParams params = cricket::StreamParams::CreateLegacy(kSsrcX);
+  StreamParams params = StreamParams::CreateLegacy(kSsrcX);
   params.cname = "rtcpcname";
   EXPECT_TRUE(SetupSendStream(params));
 
-  webrtc::RtpParameters rtp_parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters rtp_parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   EXPECT_STREQ("rtcpcname", rtp_parameters.rtcp.cname.c_str());
 }
 
@@ -1300,22 +1396,19 @@ TEST_P(WebRtcVoiceEngineTestFake,
        DetectRtpSendParameterHeaderExtensionsChange) {
   EXPECT_TRUE(SetupSendStream());
 
-  webrtc::RtpParameters rtp_parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters rtp_parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   rtp_parameters.header_extensions.emplace_back();
 
   EXPECT_NE(0u, rtp_parameters.header_extensions.size());
 
-  webrtc::RTCError result =
-      send_channel_->SetRtpSendParameters(kSsrcX, rtp_parameters);
-  EXPECT_EQ(webrtc::RTCErrorType::INVALID_MODIFICATION, result.type());
+  RTCError result = send_channel_->SetRtpSendParameters(kSsrcX, rtp_parameters);
+  EXPECT_EQ(RTCErrorType::INVALID_MODIFICATION, result.type());
 }
 
 // Test that GetRtpSendParameters returns an SSRC.
 TEST_P(WebRtcVoiceEngineTestFake, GetRtpSendParametersSsrc) {
   EXPECT_TRUE(SetupSendStream());
-  webrtc::RtpParameters rtp_parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters rtp_parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   ASSERT_EQ(1u, rtp_parameters.encodings.size());
   EXPECT_EQ(kSsrcX, rtp_parameters.encodings[0].ssrc);
 }
@@ -1323,33 +1416,63 @@ TEST_P(WebRtcVoiceEngineTestFake, GetRtpSendParametersSsrc) {
 // Test that if we set/get parameters multiple times, we get the same results.
 TEST_P(WebRtcVoiceEngineTestFake, SetAndGetRtpSendParameters) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
 
-  webrtc::RtpParameters initial_params =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters initial_params = send_channel_->GetRtpSendParameters(kSsrcX);
 
   // We should be able to set the params we just got.
   EXPECT_TRUE(send_channel_->SetRtpSendParameters(kSsrcX, initial_params).ok());
 
   // ... And this shouldn't change the params returned by GetRtpSendParameters.
-  webrtc::RtpParameters new_params =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters new_params = send_channel_->GetRtpSendParameters(kSsrcX);
   EXPECT_EQ(initial_params, send_channel_->GetRtpSendParameters(kSsrcX));
+}
+
+// Test that we remove the codec from RTP parameters if it's not negotiated
+// anymore.
+TEST_P(WebRtcVoiceEngineTestFake,
+       SetSendParametersRemovesSelectedCodecFromRtpParameters) {
+  EXPECT_TRUE(SetupSendStream());
+  AudioSenderParameter parameters;
+  parameters.codecs.push_back(kOpusCodec);
+  parameters.codecs.push_back(kPcmuCodec);
+  SetSenderParameters(parameters);
+
+  RtpParameters initial_params = send_channel_->GetRtpSendParameters(kSsrcX);
+
+  RtpCodec opus_rtp_codec;
+  opus_rtp_codec.name = "opus";
+  opus_rtp_codec.kind = MediaType::AUDIO;
+  opus_rtp_codec.num_channels = 2;
+  opus_rtp_codec.clock_rate = 48000;
+  initial_params.encodings[0].codec = opus_rtp_codec;
+
+  // We should be able to set the params with the opus codec that has been
+  // negotiated.
+  EXPECT_TRUE(send_channel_->SetRtpSendParameters(kSsrcX, initial_params).ok());
+
+  parameters.codecs.clear();
+  parameters.codecs.push_back(kPcmuCodec);
+  SetSenderParameters(parameters);
+
+  // Since Opus is no longer negotiated, the RTP parameters should not have a
+  // forced codec anymore.
+  RtpParameters new_params = send_channel_->GetRtpSendParameters(kSsrcX);
+  EXPECT_EQ(new_params.encodings[0].codec, std::nullopt);
 }
 
 // Test that max_bitrate_bps in send stream config gets updated correctly when
 // SetRtpSendParameters is called.
 TEST_P(WebRtcVoiceEngineTestFake, SetRtpSendParameterUpdatesMaxBitrate) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters send_parameters;
+  AudioSenderParameter send_parameters;
   send_parameters.codecs.push_back(kOpusCodec);
-  SetSendParameters(send_parameters);
+  SetSenderParameters(send_parameters);
 
-  webrtc::RtpParameters rtp_parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters rtp_parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   // Expect empty on parameters.encodings[0].max_bitrate_bps;
   EXPECT_FALSE(rtp_parameters.encodings[0].max_bitrate_bps);
 
@@ -1365,10 +1488,9 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRtpSendParameterUpdatesMaxBitrate) {
 // a value <= 0, setting the parameters returns false.
 TEST_P(WebRtcVoiceEngineTestFake, SetRtpSendParameterInvalidBitratePriority) {
   EXPECT_TRUE(SetupSendStream());
-  webrtc::RtpParameters rtp_parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters rtp_parameters = send_channel_->GetRtpSendParameters(kSsrcX);
   EXPECT_EQ(1UL, rtp_parameters.encodings.size());
-  EXPECT_EQ(webrtc::kDefaultBitratePriority,
+  EXPECT_EQ(kDefaultBitratePriority,
             rtp_parameters.encodings[0].bitrate_priority);
 
   rtp_parameters.encodings[0].bitrate_priority = 0;
@@ -1383,11 +1505,10 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRtpSendParameterInvalidBitratePriority) {
 // SetRtpSendParameters is set for the VoiceMediaChannel.
 TEST_P(WebRtcVoiceEngineTestFake, SetRtpSendParameterUpdatesBitratePriority) {
   EXPECT_TRUE(SetupSendStream());
-  webrtc::RtpParameters rtp_parameters =
-      send_channel_->GetRtpSendParameters(kSsrcX);
+  RtpParameters rtp_parameters = send_channel_->GetRtpSendParameters(kSsrcX);
 
   EXPECT_EQ(1UL, rtp_parameters.encodings.size());
-  EXPECT_EQ(webrtc::kDefaultBitratePriority,
+  EXPECT_EQ(kDefaultBitratePriority,
             rtp_parameters.encodings[0].bitrate_priority);
   double new_bitrate_priority = 2.0;
   rtp_parameters.encodings[0].bitrate_priority = new_bitrate_priority;
@@ -1401,26 +1522,26 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRtpSendParameterUpdatesBitratePriority) {
   EXPECT_EQ(new_bitrate_priority, GetSendStreamConfig(kSsrcX).bitrate_priority);
 }
 
-// Test that GetRtpReceiveParameters returns the currently configured codecs.
+// Test that GetRtpReceiverParameters returns the currently configured codecs.
 TEST_P(WebRtcVoiceEngineTestFake, GetRtpReceiveParametersCodecs) {
   EXPECT_TRUE(SetupRecvStream());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
 
-  webrtc::RtpParameters rtp_parameters =
-      channel_->GetRtpReceiveParameters(kSsrcX);
+  RtpParameters rtp_parameters =
+      receive_channel_->GetRtpReceiverParameters(kSsrcX);
   ASSERT_EQ(2u, rtp_parameters.codecs.size());
   EXPECT_EQ(kOpusCodec.ToCodecParameters(), rtp_parameters.codecs[0]);
   EXPECT_EQ(kPcmuCodec.ToCodecParameters(), rtp_parameters.codecs[1]);
 }
 
-// Test that GetRtpReceiveParameters returns an SSRC.
+// Test that GetRtpReceiverParameters returns an SSRC.
 TEST_P(WebRtcVoiceEngineTestFake, GetRtpReceiveParametersSsrc) {
   EXPECT_TRUE(SetupRecvStream());
-  webrtc::RtpParameters rtp_parameters =
-      channel_->GetRtpReceiveParameters(kSsrcX);
+  RtpParameters rtp_parameters =
+      receive_channel_->GetRtpReceiverParameters(kSsrcX);
   ASSERT_EQ(1u, rtp_parameters.encodings.size());
   EXPECT_EQ(kSsrcX, rtp_parameters.encodings[0].ssrc);
 }
@@ -1428,21 +1549,21 @@ TEST_P(WebRtcVoiceEngineTestFake, GetRtpReceiveParametersSsrc) {
 // Test that if we set/get parameters multiple times, we get the same results.
 TEST_P(WebRtcVoiceEngineTestFake, SetAndGetRtpReceiveParameters) {
   EXPECT_TRUE(SetupRecvStream());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
 
-  webrtc::RtpParameters initial_params =
-      channel_->GetRtpReceiveParameters(kSsrcX);
+  RtpParameters initial_params =
+      receive_channel_->GetRtpReceiverParameters(kSsrcX);
 
   // ... And this shouldn't change the params returned by
-  // GetRtpReceiveParameters.
-  webrtc::RtpParameters new_params = channel_->GetRtpReceiveParameters(kSsrcX);
-  EXPECT_EQ(initial_params, channel_->GetRtpReceiveParameters(kSsrcX));
+  // GetRtpReceiverParameters.
+  RtpParameters new_params = receive_channel_->GetRtpReceiverParameters(kSsrcX);
+  EXPECT_EQ(initial_params, receive_channel_->GetRtpReceiverParameters(kSsrcX));
 }
 
-// Test that GetRtpReceiveParameters returns parameters correctly when SSRCs
+// Test that GetRtpReceiverParameters returns parameters correctly when SSRCs
 // aren't signaled. It should return an empty "RtpEncodingParameters" when
 // configured to receive an unsignaled stream and no packets have been received
 // yet, and start returning the SSRC once a packet has been received.
@@ -1450,88 +1571,89 @@ TEST_P(WebRtcVoiceEngineTestFake, GetRtpReceiveParametersWithUnsignaledSsrc) {
   ASSERT_TRUE(SetupChannel());
   // Call necessary methods to configure receiving a default stream as
   // soon as it arrives.
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
 
   // Call GetDefaultRtpReceiveParameters before configured to receive an
   // unsignaled stream. Should return nothing.
-  EXPECT_EQ(webrtc::RtpParameters(),
-            channel_->GetDefaultRtpReceiveParameters());
+  EXPECT_EQ(RtpParameters(),
+            receive_channel_->GetDefaultRtpReceiveParameters());
 
   // Set a sink for an unsignaled stream.
   std::unique_ptr<FakeAudioSink> fake_sink(new FakeAudioSink());
-  channel_->SetDefaultRawAudioSink(std::move(fake_sink));
+  receive_channel_->SetDefaultRawAudioSink(std::move(fake_sink));
 
   // Call GetDefaultRtpReceiveParameters before the SSRC is known.
-  webrtc::RtpParameters rtp_parameters =
-      channel_->GetDefaultRtpReceiveParameters();
+  RtpParameters rtp_parameters =
+      receive_channel_->GetDefaultRtpReceiveParameters();
   ASSERT_EQ(1u, rtp_parameters.encodings.size());
   EXPECT_FALSE(rtp_parameters.encodings[0].ssrc);
 
   // Receive PCMU packet (SSRC=1).
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
 
   // The `ssrc` member should still be unset.
-  rtp_parameters = channel_->GetDefaultRtpReceiveParameters();
+  rtp_parameters = receive_channel_->GetDefaultRtpReceiveParameters();
   ASSERT_EQ(1u, rtp_parameters.encodings.size());
   EXPECT_FALSE(rtp_parameters.encodings[0].ssrc);
 }
 
 TEST_P(WebRtcVoiceEngineTestFake, OnPacketReceivedIdentifiesExtensions) {
   ASSERT_TRUE(SetupChannel());
-  cricket::AudioRecvParameters parameters = recv_parameters_;
+  AudioReceiverParameters parameters = recv_parameters_;
   parameters.extensions.push_back(
-      RtpExtension(RtpExtension::kAudioLevelUri, /*id=*/1));
-  ASSERT_TRUE(channel_->SetRecvParameters(parameters));
-  webrtc::RtpHeaderExtensionMap extension_map(parameters.extensions);
-  webrtc::RtpPacketReceived reference_packet(&extension_map);
+      RtpExtension(RtpExtension::kAudioLevelUri, RtpHeaderExtensionId(1)));
+  ASSERT_TRUE(receive_channel_->SetReceiverParameters(parameters));
+  run_loop_.Flush();
+  RtpHeaderExtensionMap extension_map(parameters.extensions);
+  RtpPacketReceived reference_packet(&extension_map);
   constexpr uint8_t kAudioLevel = 123;
-  reference_packet.SetExtension<webrtc::AudioLevel>(/*voice_activity=*/true,
-                                                    kAudioLevel);
+  reference_packet.SetExtension<AudioLevelExtension>(
+      AudioLevel(/*voice_activity=*/true, kAudioLevel));
   //  Create a packet without the extension map but with the same content.
-  webrtc::RtpPacketReceived received_packet;
+  RtpPacketReceived received_packet(&extension_map);
   ASSERT_TRUE(received_packet.Parse(reference_packet.Buffer()));
 
   receive_channel_->OnPacketReceived(received_packet);
-  rtc::Thread::Current()->ProcessMessages(0);
+  run_loop_.Flush();
 
-  bool voice_activity;
-  uint8_t audio_level;
-  EXPECT_TRUE(call_.last_received_rtp_packet().GetExtension<webrtc::AudioLevel>(
-      &voice_activity, &audio_level));
-  EXPECT_EQ(audio_level, kAudioLevel);
+  AudioLevel audio_level;
+  EXPECT_TRUE(
+      call_.last_received_rtp_packet().GetExtension<AudioLevelExtension>(
+          &audio_level));
+  EXPECT_EQ(audio_level.level(), kAudioLevel);
 }
 
 // Test that we apply codecs properly.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecs) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn8000Codec);
   parameters.codecs[0].id = 96;
   parameters.codecs[0].bitrate = 22000;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(96, send_codec_spec.payload_type);
   EXPECT_EQ(22000, send_codec_spec.target_bitrate_bps);
   EXPECT_STRCASEEQ("OPUS", send_codec_spec.format.name.c_str());
   EXPECT_NE(send_codec_spec.format.clockrate_hz, 8000);
-  EXPECT_EQ(absl::nullopt, send_codec_spec.cng_payload_type);
-  EXPECT_FALSE(channel_->CanInsertDtmf());
+  EXPECT_EQ(std::nullopt, send_codec_spec.cng_payload_type);
+  EXPECT_FALSE(send_channel_->CanInsertDtmf());
 }
 
 // Test that we use Opus/Red by default when it is
 // listed as the first codec and there is an fmtp line.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsRed) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kRed48000Codec);
   parameters.codecs[0].params[""] = "111/111";
   parameters.codecs.push_back(kOpusCodec);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(111, send_codec_spec.payload_type);
   EXPECT_STRCASEEQ("opus", send_codec_spec.format.name.c_str());
@@ -1542,228 +1664,251 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsRed) {
 // listed as the first codec but there is no fmtp line.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsRedNoFmtp) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kRed48000Codec);
   parameters.codecs.push_back(kOpusCodec);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(111, send_codec_spec.payload_type);
   EXPECT_STRCASEEQ("opus", send_codec_spec.format.name.c_str());
-  EXPECT_EQ(absl::nullopt, send_codec_spec.red_payload_type);
+  EXPECT_EQ(std::nullopt, send_codec_spec.red_payload_type);
 }
 
 // Test that we do not use Opus/Red by default.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsRedDefault) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kRed48000Codec);
   parameters.codecs[1].params[""] = "111/111";
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(111, send_codec_spec.payload_type);
   EXPECT_STRCASEEQ("opus", send_codec_spec.format.name.c_str());
-  EXPECT_EQ(absl::nullopt, send_codec_spec.red_payload_type);
+  EXPECT_EQ(std::nullopt, send_codec_spec.red_payload_type);
 }
 
 // Test that the RED fmtp line must match the payload type.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsRedFmtpMismatch) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kRed48000Codec);
   parameters.codecs[0].params[""] = "8/8";
   parameters.codecs.push_back(kOpusCodec);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(111, send_codec_spec.payload_type);
   EXPECT_STRCASEEQ("opus", send_codec_spec.format.name.c_str());
-  EXPECT_EQ(absl::nullopt, send_codec_spec.red_payload_type);
+  EXPECT_EQ(std::nullopt, send_codec_spec.red_payload_type);
 }
 
 // Test that the RED fmtp line must show 2..32 payloads.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsRedFmtpAmountOfRedundancy) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kRed48000Codec);
   parameters.codecs[0].params[""] = "111";
   parameters.codecs.push_back(kOpusCodec);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(111, send_codec_spec.payload_type);
   EXPECT_STRCASEEQ("opus", send_codec_spec.format.name.c_str());
-  EXPECT_EQ(absl::nullopt, send_codec_spec.red_payload_type);
+  EXPECT_EQ(std::nullopt, send_codec_spec.red_payload_type);
   for (int i = 1; i < 32; i++) {
     parameters.codecs[0].params[""] += "/111";
-    SetSendParameters(parameters);
+    SetSenderParameters(parameters);
     const auto& send_codec_spec2 = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_EQ(111, send_codec_spec2.payload_type);
     EXPECT_STRCASEEQ("opus", send_codec_spec2.format.name.c_str());
     EXPECT_EQ(112, send_codec_spec2.red_payload_type);
   }
   parameters.codecs[0].params[""] += "/111";
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec3 = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(111, send_codec_spec3.payload_type);
   EXPECT_STRCASEEQ("opus", send_codec_spec3.format.name.c_str());
-  EXPECT_EQ(absl::nullopt, send_codec_spec3.red_payload_type);
+  EXPECT_EQ(std::nullopt, send_codec_spec3.red_payload_type);
+}
+
+// Test that we use Opus/Red by default if an unknown codec
+// is before RED and Opus.
+TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecRedWithUnknownCodec) {
+  EXPECT_TRUE(SetupSendStream());
+  AudioSenderParameter parameters;
+  parameters.codecs.push_back(kUnknownCodec);
+  parameters.codecs.push_back(kRed48000Codec);
+  parameters.codecs.back().params[""] = "111/111";
+  parameters.codecs.push_back(kOpusCodec);
+  SetSenderParameters(parameters);
+  const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
+  EXPECT_EQ(111, send_codec_spec.payload_type);
+  EXPECT_STRCASEEQ("opus", send_codec_spec.format.name.c_str());
+  EXPECT_EQ(112, send_codec_spec.red_payload_type);
 }
 
 // Test that WebRtcVoiceEngine reconfigures, rather than recreates its
 // AudioSendStream.
 TEST_P(WebRtcVoiceEngineTestFake, DontRecreateSendStream) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn8000Codec);
   parameters.codecs[0].id = 96;
   parameters.codecs[0].bitrate = 48000;
   const int initial_num = call_.GetNumCreatedSendStreams();
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   EXPECT_EQ(initial_num, call_.GetNumCreatedSendStreams());
   // Calling SetSendCodec again with same codec which is already set.
   // In this case media channel shouldn't send codec to VoE.
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   EXPECT_EQ(initial_num, call_.GetNumCreatedSendStreams());
 }
 
 // TODO(ossu): Revisit if these tests need to be here, now that these kinds of
 // tests should be available in AudioEncoderOpusTest.
 
-// Test that if clockrate is not 48000 for opus, we fail.
+// Test that if clockrate is not 48000 for opus, we do not have a send codec.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusBadClockrate) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
   parameters.codecs[0].clockrate = 50000;
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
+  EXPECT_TRUE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_EQ(send_channel_->GetSendCodec(), std::nullopt);
 }
 
-// Test that if channels=0 for opus, we fail.
+// Test that if channels=0 for opus, we do not have a send codec.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusBad0ChannelsNoStereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
   parameters.codecs[0].channels = 0;
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
+  EXPECT_TRUE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_EQ(send_channel_->GetSendCodec(), std::nullopt);
 }
 
-// Test that if channels=0 for opus, we fail.
+// Test that if channels=0 for opus, we do not have a send codec.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusBad0Channels1Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
   parameters.codecs[0].channels = 0;
   parameters.codecs[0].params["stereo"] = "1";
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
+  EXPECT_TRUE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_EQ(send_channel_->GetSendCodec(), std::nullopt);
 }
 
-// Test that if channel is 1 for opus and there's no stereo, we fail.
+// Test that if channel is 1 for opus and there's no stereo, we do not have a
+// send codec.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpus1ChannelNoStereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
   parameters.codecs[0].channels = 1;
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
+  EXPECT_TRUE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_EQ(send_channel_->GetSendCodec(), std::nullopt);
 }
 
-// Test that if channel is 1 for opus and stereo=0, we fail.
+// Test that if channel is 1 for opus and stereo=0, we do not have a send codec.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusBad1Channel0Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
   parameters.codecs[0].channels = 1;
   parameters.codecs[0].params["stereo"] = "0";
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
+  EXPECT_TRUE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_EQ(send_channel_->GetSendCodec(), std::nullopt);
 }
 
-// Test that if channel is 1 for opus and stereo=1, we fail.
+// Test that if channel is 1 for opus and stereo=1, we do not have a send codec.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusBad1Channel1Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
   parameters.codecs[0].channels = 1;
   parameters.codecs[0].params["stereo"] = "1";
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
+  EXPECT_TRUE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_EQ(send_channel_->GetSendCodec(), std::nullopt);
 }
 
 // Test that with bitrate=0 and no stereo, bitrate is 32000.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGood0BitrateNoStereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 32000);
 }
 
 // Test that with bitrate=0 and stereo=0, bitrate is 32000.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGood0Bitrate0Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
   parameters.codecs[0].params["stereo"] = "0";
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 32000);
 }
 
 // Test that with bitrate=invalid and stereo=0, bitrate is 32000.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGoodXBitrate0Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].params["stereo"] = "0";
   // bitrate that's out of the range between 6000 and 510000 will be clamped.
   parameters.codecs[0].bitrate = 5999;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 6000);
 
   parameters.codecs[0].bitrate = 510001;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 510000);
 }
 
 // Test that with bitrate=0 and stereo=1, bitrate is 64000.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGood0Bitrate1Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 0;
   parameters.codecs[0].params["stereo"] = "1";
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 64000);
 }
 
 // Test that with bitrate=invalid and stereo=1, bitrate is 64000.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGoodXBitrate1Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].params["stereo"] = "1";
   // bitrate that's out of the range between 6000 and 510000 will be clamped.
   parameters.codecs[0].bitrate = 5999;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 6000);
 
   parameters.codecs[0].bitrate = 510001;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 510000);
 }
 
 // Test that with bitrate=N and stereo unset, bitrate is N.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGoodNBitrateNoStereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 96000;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(111, spec.payload_type);
   EXPECT_EQ(96000, spec.target_bitrate_bps);
@@ -1775,32 +1920,32 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGoodNBitrateNoStereo) {
 // Test that with bitrate=N and stereo=0, bitrate is N.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGoodNBitrate0Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 30000;
   parameters.codecs[0].params["stereo"] = "0";
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 30000);
 }
 
 // Test that with bitrate=N and without any parameters, bitrate is N.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGoodNBitrateNoParameters) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 30000;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 30000);
 }
 
 // Test that with bitrate=N and stereo=1, bitrate is N.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecOpusGoodNBitrate1Stereo) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].bitrate = 30000;
   parameters.codecs[0].params["stereo"] = "1";
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   CheckSendCodecBitrate(kSsrcX, "opus", 30000);
 }
 
@@ -1833,35 +1978,34 @@ TEST_P(WebRtcVoiceEngineTestFake, SetMaxSendBandwidthForAudioDoesntAffectBwe) {
                   AllOf(Field(&BitrateConstraints::min_bitrate_bps, 100000),
                         Field(&BitrateConstraints::start_bitrate_bps, -1),
                         Field(&BitrateConstraints::max_bitrate_bps, 200000))));
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
 }
 
 // Test that we can enable NACK with opus as callee.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecEnableNackAsCallee) {
   EXPECT_TRUE(SetupRecvStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
-  parameters.codecs[0].AddFeedbackParam(cricket::FeedbackParam(
-      cricket::kRtcpFbParamNack, cricket::kParamValueEmpty));
+  parameters.codecs[0].AddFeedbackParam(
+      FeedbackParam(kRtcpFbParamNack, kParamValueEmpty));
   EXPECT_EQ(0, GetRecvStreamConfig(kSsrcX).rtp.nack.rtp_history_ms);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   // NACK should be enabled even with no send stream.
   EXPECT_EQ(kRtpHistoryMs, GetRecvStreamConfig(kSsrcX).rtp.nack.rtp_history_ms);
 
-  EXPECT_TRUE(send_channel_->AddSendStream(
-      cricket::StreamParams::CreateLegacy(kSsrcX)));
+  EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
 }
 
 // Test that we can enable NACK on receive streams.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecEnableNackRecvStreams) {
   EXPECT_TRUE(SetupSendStream());
   EXPECT_TRUE(AddRecvStream(kSsrcY));
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
-  parameters.codecs[0].AddFeedbackParam(cricket::FeedbackParam(
-      cricket::kRtcpFbParamNack, cricket::kParamValueEmpty));
+  parameters.codecs[0].AddFeedbackParam(
+      FeedbackParam(kRtcpFbParamNack, kParamValueEmpty));
   EXPECT_EQ(0, GetRecvStreamConfig(kSsrcY).rtp.nack.rtp_history_ms);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   EXPECT_EQ(kRtpHistoryMs, GetRecvStreamConfig(kSsrcY).rtp.nack.rtp_history_ms);
 }
 
@@ -1869,28 +2013,28 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecEnableNackRecvStreams) {
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecDisableNackRecvStreams) {
   EXPECT_TRUE(SetupSendStream());
   EXPECT_TRUE(AddRecvStream(kSsrcY));
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
-  parameters.codecs[0].AddFeedbackParam(cricket::FeedbackParam(
-      cricket::kRtcpFbParamNack, cricket::kParamValueEmpty));
-  SetSendParameters(parameters);
+  parameters.codecs[0].AddFeedbackParam(
+      FeedbackParam(kRtcpFbParamNack, kParamValueEmpty));
+  SetSenderParameters(parameters);
   EXPECT_EQ(kRtpHistoryMs, GetRecvStreamConfig(kSsrcY).rtp.nack.rtp_history_ms);
 
   parameters.codecs.clear();
   parameters.codecs.push_back(kOpusCodec);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   EXPECT_EQ(0, GetRecvStreamConfig(kSsrcY).rtp.nack.rtp_history_ms);
 }
 
 // Test that NACK is enabled on a new receive stream.
 TEST_P(WebRtcVoiceEngineTestFake, AddRecvStreamEnableNack) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kCn16000Codec);
-  parameters.codecs[0].AddFeedbackParam(cricket::FeedbackParam(
-      cricket::kRtcpFbParamNack, cricket::kParamValueEmpty));
-  SetSendParameters(parameters);
+  parameters.codecs[0].AddFeedbackParam(
+      FeedbackParam(kRtcpFbParamNack, kParamValueEmpty));
+  SetSenderParameters(parameters);
 
   EXPECT_TRUE(AddRecvStream(kSsrcY));
   EXPECT_EQ(kRtpHistoryMs, GetRecvStreamConfig(kSsrcY).rtp.nack.rtp_history_ms);
@@ -1898,31 +2042,89 @@ TEST_P(WebRtcVoiceEngineTestFake, AddRecvStreamEnableNack) {
   EXPECT_EQ(kRtpHistoryMs, GetRecvStreamConfig(kSsrcZ).rtp.nack.rtp_history_ms);
 }
 
+// Test that we can enable RTCP reduced size mode with opus as callee.
+TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecEnableRtcpReducedSizeAsCallee) {
+  EXPECT_TRUE(SetupRecvStream());
+  AudioSenderParameter parameters;
+  parameters.codecs.push_back(kOpusCodec);
+  parameters.rtcp.reduced_size = true;
+  EXPECT_EQ(RtcpMode::kCompound, GetRecvStreamConfig(kSsrcX).rtp.rtcp_mode);
+  SetSenderParameters(parameters);
+  // Reduced size mode should be enabled even with no send stream.
+  EXPECT_EQ(RtcpMode::kReducedSize, GetRecvStreamConfig(kSsrcX).rtp.rtcp_mode);
+
+  EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
+}
+
+// Test that we can enable RTCP reduced size mode on receive streams.
+TEST_P(WebRtcVoiceEngineTestFake,
+       SetSendCodecEnableRtcpReducedSizeRecvStreams) {
+  EXPECT_TRUE(SetupSendStream());
+  EXPECT_TRUE(AddRecvStream(kSsrcY));
+  AudioSenderParameter parameters;
+  parameters.codecs.push_back(kOpusCodec);
+  parameters.rtcp.reduced_size = true;
+  EXPECT_EQ(RtcpMode::kCompound, GetRecvStreamConfig(kSsrcY).rtp.rtcp_mode);
+  SetSenderParameters(parameters);
+  EXPECT_EQ(RtcpMode::kReducedSize, GetRecvStreamConfig(kSsrcY).rtp.rtcp_mode);
+}
+
+// Test that we can disable RTCP reduced size mode on receive streams.
+TEST_P(WebRtcVoiceEngineTestFake,
+       SetSendCodecDisableRtcpReducedSizeRecvStreams) {
+  EXPECT_TRUE(SetupSendStream());
+  EXPECT_TRUE(AddRecvStream(kSsrcY));
+  AudioSenderParameter parameters;
+  parameters.codecs.push_back(kOpusCodec);
+  parameters.rtcp.reduced_size = true;
+  SetSenderParameters(parameters);
+  EXPECT_EQ(RtcpMode::kReducedSize, GetRecvStreamConfig(kSsrcY).rtp.rtcp_mode);
+
+  parameters.rtcp.reduced_size = false;
+  SetSenderParameters(parameters);
+  EXPECT_EQ(RtcpMode::kCompound, GetRecvStreamConfig(kSsrcY).rtp.rtcp_mode);
+}
+
+// Test that RTCP reduced size mode is enabled on a new receive stream.
+TEST_P(WebRtcVoiceEngineTestFake, AddRecvStreamEnableRtcpReducedSize) {
+  EXPECT_TRUE(SetupSendStream());
+  AudioSenderParameter parameters;
+  parameters.codecs.push_back(kOpusCodec);
+  parameters.codecs.push_back(kCn16000Codec);
+  parameters.rtcp.reduced_size = true;
+  SetSenderParameters(parameters);
+
+  EXPECT_TRUE(AddRecvStream(kSsrcY));
+  EXPECT_EQ(RtcpMode::kReducedSize, GetRecvStreamConfig(kSsrcY).rtp.rtcp_mode);
+  EXPECT_TRUE(AddRecvStream(kSsrcZ));
+  EXPECT_EQ(RtcpMode::kReducedSize, GetRecvStreamConfig(kSsrcZ).rtp.rtcp_mode);
+}
+
 // Test that we can switch back and forth between Opus and PCMU with CN.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsOpusPcmuSwitching) {
   EXPECT_TRUE(SetupSendStream());
 
-  cricket::AudioSendParameters opus_parameters;
+  AudioSenderParameter opus_parameters;
   opus_parameters.codecs.push_back(kOpusCodec);
-  SetSendParameters(opus_parameters);
+  SetSenderParameters(opus_parameters);
   {
     const auto& spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_EQ(111, spec.payload_type);
     EXPECT_STRCASEEQ("opus", spec.format.name.c_str());
   }
 
-  cricket::AudioSendParameters pcmu_parameters;
+  AudioSenderParameter pcmu_parameters;
   pcmu_parameters.codecs.push_back(kPcmuCodec);
   pcmu_parameters.codecs.push_back(kCn16000Codec);
   pcmu_parameters.codecs.push_back(kOpusCodec);
-  SetSendParameters(pcmu_parameters);
+  SetSenderParameters(pcmu_parameters);
   {
     const auto& spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_EQ(0, spec.payload_type);
     EXPECT_STRCASEEQ("PCMU", spec.format.name.c_str());
   }
 
-  SetSendParameters(opus_parameters);
+  SetSenderParameters(opus_parameters);
   {
     const auto& spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_EQ(111, spec.payload_type);
@@ -1933,9 +2135,9 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsOpusPcmuSwitching) {
 // Test that we handle various ways of specifying bitrate.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsBitrate) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kPcmuCodec);
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   {
     const auto& spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_EQ(0, spec.payload_type);
@@ -1944,7 +2146,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsBitrate) {
   }
 
   parameters.codecs[0].bitrate = 0;  // bitrate == default
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   {
     const auto& spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_EQ(0, spec.payload_type);
@@ -1954,7 +2156,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsBitrate) {
 
   parameters.codecs[0] = kOpusCodec;
   parameters.codecs[0].bitrate = 0;  // bitrate == default
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   {
     const auto& spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_EQ(111, spec.payload_type);
@@ -1963,78 +2165,79 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsBitrate) {
   }
 }
 
-// Test that we fail if no codecs are specified.
+// Test that we do not fail if no codecs are specified.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsNoCodecs) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
+  AudioSenderParameter parameters;
+  EXPECT_TRUE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_EQ(send_channel_->GetSendCodec(), std::nullopt);
 }
 
 // Test that we can set send codecs even with telephone-event codec as the first
 // one on the list.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsDTMFOnTop) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kTelephoneEventCodec1);
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs[0].id = 98;  // DTMF
   parameters.codecs[1].id = 96;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(96, spec.payload_type);
   EXPECT_STRCASEEQ("OPUS", spec.format.name.c_str());
   SetSend(true);
-  EXPECT_TRUE(channel_->CanInsertDtmf());
+  EXPECT_TRUE(send_channel_->CanInsertDtmf());
 }
 
 // Test that CanInsertDtmf() is governed by the send flag
 TEST_P(WebRtcVoiceEngineTestFake, DTMFControlledBySendFlag) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kTelephoneEventCodec1);
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs[0].id = 98;  // DTMF
   parameters.codecs[1].id = 96;
-  SetSendParameters(parameters);
-  EXPECT_FALSE(channel_->CanInsertDtmf());
+  SetSenderParameters(parameters);
+  EXPECT_FALSE(send_channel_->CanInsertDtmf());
   SetSend(true);
-  EXPECT_TRUE(channel_->CanInsertDtmf());
+  EXPECT_TRUE(send_channel_->CanInsertDtmf());
   SetSend(false);
-  EXPECT_FALSE(channel_->CanInsertDtmf());
+  EXPECT_FALSE(send_channel_->CanInsertDtmf());
 }
 
 // Test that payload type range is limited for telephone-event codec.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsDTMFPayloadTypeOutOfRange) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kTelephoneEventCodec2);
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs[0].id = 0;  // DTMF
   parameters.codecs[1].id = 96;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   SetSend(true);
-  EXPECT_TRUE(channel_->CanInsertDtmf());
+  EXPECT_TRUE(send_channel_->CanInsertDtmf());
   parameters.codecs[0].id = 128;  // DTMF
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
-  EXPECT_FALSE(channel_->CanInsertDtmf());
+  EXPECT_FALSE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_FALSE(send_channel_->CanInsertDtmf());
   parameters.codecs[0].id = 127;
-  SetSendParameters(parameters);
-  EXPECT_TRUE(channel_->CanInsertDtmf());
+  SetSenderParameters(parameters);
+  EXPECT_TRUE(send_channel_->CanInsertDtmf());
   parameters.codecs[0].id = -1;  // DTMF
-  EXPECT_FALSE(channel_->SetSendParameters(parameters));
-  EXPECT_FALSE(channel_->CanInsertDtmf());
+  EXPECT_FALSE(send_channel_->SetSenderParameters(parameters));
+  EXPECT_FALSE(send_channel_->CanInsertDtmf());
 }
 
 // Test that we can set send codecs even with CN codec as the first
 // one on the list.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNOnTop) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kCn8000Codec);
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs[0].id = 98;  // narrowband CN
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(0, send_codec_spec.payload_type);
   EXPECT_STRCASEEQ("PCMU", send_codec_spec.format.name.c_str());
@@ -2044,7 +2247,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNOnTop) {
 // Test that we set VAD and DTMF types correctly as caller.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNandDTMFAsCaller) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn16000Codec);
   parameters.codecs.push_back(kCn8000Codec);
@@ -2052,20 +2255,20 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNandDTMFAsCaller) {
   parameters.codecs[0].id = 96;
   parameters.codecs[2].id = 97;  // narrowband CN
   parameters.codecs[3].id = 98;  // DTMF
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(96, send_codec_spec.payload_type);
   EXPECT_STRCASEEQ("PCMU", send_codec_spec.format.name.c_str());
   EXPECT_EQ(1u, send_codec_spec.format.num_channels);
   EXPECT_EQ(97, send_codec_spec.cng_payload_type);
   SetSend(true);
-  EXPECT_TRUE(channel_->CanInsertDtmf());
+  EXPECT_TRUE(send_channel_->CanInsertDtmf());
 }
 
 // Test that we set VAD and DTMF types correctly as callee.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNandDTMFAsCallee) {
   EXPECT_TRUE(SetupChannel());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn16000Codec);
   parameters.codecs.push_back(kCn8000Codec);
@@ -2073,9 +2276,8 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNandDTMFAsCallee) {
   parameters.codecs[0].id = 96;
   parameters.codecs[2].id = 97;  // narrowband CN
   parameters.codecs[3].id = 98;  // DTMF
-  SetSendParameters(parameters);
-  EXPECT_TRUE(send_channel_->AddSendStream(
-      cricket::StreamParams::CreateLegacy(kSsrcX)));
+  SetSenderParameters(parameters);
+  EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
 
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(96, send_codec_spec.payload_type);
@@ -2083,27 +2285,27 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNandDTMFAsCallee) {
   EXPECT_EQ(1u, send_codec_spec.format.num_channels);
   EXPECT_EQ(97, send_codec_spec.cng_payload_type);
   SetSend(true);
-  EXPECT_TRUE(channel_->CanInsertDtmf());
+  EXPECT_TRUE(send_channel_->CanInsertDtmf());
 }
 
 // Test that we only apply VAD if we have a CN codec that matches the
 // send codec clockrate.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNNoMatch) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   // Set PCMU(8K) and CN(16K). VAD should not be activated.
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn16000Codec);
   parameters.codecs[1].id = 97;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   {
     const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_STRCASEEQ("PCMU", send_codec_spec.format.name.c_str());
-    EXPECT_EQ(absl::nullopt, send_codec_spec.cng_payload_type);
+    EXPECT_EQ(std::nullopt, send_codec_spec.cng_payload_type);
   }
   // Set PCMU(8K) and CN(8K). VAD should be activated.
   parameters.codecs[1] = kCn8000Codec;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   {
     const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_STRCASEEQ("PCMU", send_codec_spec.format.name.c_str());
@@ -2112,18 +2314,18 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCNNoMatch) {
   }
   // Set OPUS(48K) and CN(8K). VAD should not be activated.
   parameters.codecs[0] = kOpusCodec;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   {
     const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
     EXPECT_STRCASEEQ("OPUS", send_codec_spec.format.name.c_str());
-    EXPECT_EQ(absl::nullopt, send_codec_spec.cng_payload_type);
+    EXPECT_EQ(std::nullopt, send_codec_spec.cng_payload_type);
   }
 }
 
 // Test that we perform case-insensitive matching of codec names.
 TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCaseInsensitive) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn16000Codec);
   parameters.codecs.push_back(kCn8000Codec);
@@ -2132,72 +2334,57 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsCaseInsensitive) {
   parameters.codecs[0].id = 96;
   parameters.codecs[2].id = 97;  // narrowband CN
   parameters.codecs[3].id = 98;  // DTMF
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   const auto& send_codec_spec = *GetSendStreamConfig(kSsrcX).send_codec_spec;
   EXPECT_EQ(96, send_codec_spec.payload_type);
   EXPECT_STRCASEEQ("PCMU", send_codec_spec.format.name.c_str());
   EXPECT_EQ(1u, send_codec_spec.format.num_channels);
   EXPECT_EQ(97, send_codec_spec.cng_payload_type);
   SetSend(true);
-  EXPECT_TRUE(channel_->CanInsertDtmf());
+  EXPECT_TRUE(send_channel_->CanInsertDtmf());
 }
 
 TEST_P(WebRtcVoiceEngineTestFake,
        SupportsTransportSequenceNumberHeaderExtension) {
-  const std::vector<webrtc::RtpExtension> header_extensions =
-      GetDefaultEnabledRtpHeaderExtensions(*engine_);
-  EXPECT_THAT(header_extensions,
-              Contains(::testing::Field(
-                  "uri", &RtpExtension::uri,
-                  webrtc::RtpExtension::kTransportSequenceNumberUri)));
+  const std::vector<RtpHeaderExtensionCapability> header_extensions =
+      GetDefaultEnabledRtpHeaderCapabilities(*engine_,
+                                             /* field_trials= */ nullptr);
+  EXPECT_THAT(
+      header_extensions,
+      Contains(::testing::Field("uri", &RtpHeaderExtensionCapability::uri,
+                                RtpExtension::kTransportSequenceNumberUri)));
 }
 
 // Test support for audio level header extension.
 TEST_P(WebRtcVoiceEngineTestFake, SendAudioLevelHeaderExtensions) {
-  TestSetSendRtpHeaderExtensions(webrtc::RtpExtension::kAudioLevelUri);
+  TestSetSendRtpHeaderExtensions(RtpExtension::kAudioLevelUri);
 }
 TEST_P(WebRtcVoiceEngineTestFake, RecvAudioLevelHeaderExtensions) {
-  TestSetRecvRtpHeaderExtensions(webrtc::RtpExtension::kAudioLevelUri);
+  TestSetRecvRtpHeaderExtensions(RtpExtension::kAudioLevelUri);
 }
 
 // Test support for transport sequence number header extension.
 TEST_P(WebRtcVoiceEngineTestFake, SendTransportSequenceNumberHeaderExtensions) {
-  TestSetSendRtpHeaderExtensions(
-      webrtc::RtpExtension::kTransportSequenceNumberUri);
+  TestSetSendRtpHeaderExtensions(RtpExtension::kTransportSequenceNumberUri);
 }
 TEST_P(WebRtcVoiceEngineTestFake, RecvTransportSequenceNumberHeaderExtensions) {
-  TestSetRecvRtpHeaderExtensions(
-      webrtc::RtpExtension::kTransportSequenceNumberUri);
+  TestSetRecvRtpHeaderExtensions(RtpExtension::kTransportSequenceNumberUri);
 }
 
 // Test that we can create a channel and start sending on it.
 TEST_P(WebRtcVoiceEngineTestFake, Send) {
   EXPECT_TRUE(SetupSendStream());
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   SetSend(true);
   EXPECT_TRUE(GetSendStream(kSsrcX).IsSending());
   SetSend(false);
   EXPECT_FALSE(GetSendStream(kSsrcX).IsSending());
 }
 
-// Test that a channel will send if and only if it has a source and is enabled
-// for sending.
-TEST_P(WebRtcVoiceEngineTestFake, SendStateWithAndWithoutSource) {
-  EXPECT_TRUE(SetupSendStream());
-  SetSendParameters(send_parameters_);
-  SetAudioSend(kSsrcX, true, nullptr);
-  SetSend(true);
-  EXPECT_FALSE(GetSendStream(kSsrcX).IsSending());
-  SetAudioSend(kSsrcX, true, &fake_source_);
-  EXPECT_TRUE(GetSendStream(kSsrcX).IsSending());
-  SetAudioSend(kSsrcX, true, nullptr);
-  EXPECT_FALSE(GetSendStream(kSsrcX).IsSending());
-}
-
 // Test that a channel is muted/unmuted.
 TEST_P(WebRtcVoiceEngineTestFake, SendStateMuteUnmute) {
   EXPECT_TRUE(SetupSendStream());
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_FALSE(GetSendStream(kSsrcX).muted());
   SetAudioSend(kSsrcX, true, nullptr);
   EXPECT_FALSE(GetSendStream(kSsrcX).muted());
@@ -2205,7 +2392,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SendStateMuteUnmute) {
   EXPECT_TRUE(GetSendStream(kSsrcX).muted());
 }
 
-// Test that SetSendParameters() does not alter a stream's send state.
+// Test that SetSenderParameters() does not alter a stream's send state.
 TEST_P(WebRtcVoiceEngineTestFake, SendStateWhenStreamsAreRecreated) {
   EXPECT_TRUE(SetupSendStream());
   EXPECT_FALSE(GetSendStream(kSsrcX).IsSending());
@@ -2216,8 +2403,8 @@ TEST_P(WebRtcVoiceEngineTestFake, SendStateWhenStreamsAreRecreated) {
 
   // Changing RTP header extensions will recreate the AudioSendStream.
   send_parameters_.extensions.push_back(
-      webrtc::RtpExtension(webrtc::RtpExtension::kAudioLevelUri, 12));
-  SetSendParameters(send_parameters_);
+      RtpExtension(RtpExtension::kAudioLevelUri, RtpHeaderExtensionId(12)));
+  SetSenderParameters(send_parameters_);
   EXPECT_TRUE(GetSendStream(kSsrcX).IsSending());
 
   // Turn off sending.
@@ -2226,17 +2413,17 @@ TEST_P(WebRtcVoiceEngineTestFake, SendStateWhenStreamsAreRecreated) {
 
   // Changing RTP header extensions will recreate the AudioSendStream.
   send_parameters_.extensions.clear();
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_FALSE(GetSendStream(kSsrcX).IsSending());
 }
 
 // Test that we can create a channel and start playing out on it.
 TEST_P(WebRtcVoiceEngineTestFake, Playout) {
   EXPECT_TRUE(SetupRecvStream());
-  EXPECT_TRUE(channel_->SetRecvParameters(recv_parameters_));
-  channel_->SetPlayout(true);
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(recv_parameters_));
+  receive_channel_->SetReceive(true);
   EXPECT_TRUE(GetRecvStream(kSsrcX).started());
-  channel_->SetPlayout(false);
+  receive_channel_->SetReceive(false);
   EXPECT_FALSE(GetRecvStream(kSsrcX).started());
 }
 
@@ -2248,13 +2435,12 @@ TEST_P(WebRtcVoiceEngineTestFake, CreateAndDeleteMultipleSendStreams) {
   SetSend(true);
 
   for (uint32_t ssrc : kSsrcs4) {
-    EXPECT_TRUE(send_channel_->AddSendStream(
-        cricket::StreamParams::CreateLegacy(ssrc)));
+    EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(ssrc)));
     SetAudioSend(ssrc, true, &fake_source_);
     // Verify that we are in a sending state for all the created streams.
     EXPECT_TRUE(GetSendStream(ssrc).IsSending());
   }
-  EXPECT_EQ(arraysize(kSsrcs4), call_.GetAudioSendStreams().size());
+  EXPECT_EQ(std::size(kSsrcs4), call_.GetAudioSendStreams().size());
 
   // Delete the send streams.
   for (uint32_t ssrc : kSsrcs4) {
@@ -2271,16 +2457,15 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsWithMultipleSendStreams) {
 
   // Create send streams.
   for (uint32_t ssrc : kSsrcs4) {
-    EXPECT_TRUE(send_channel_->AddSendStream(
-        cricket::StreamParams::CreateLegacy(ssrc)));
+    EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(ssrc)));
   }
 
-  cricket::AudioSendParameters parameters;
+  AudioSenderParameter parameters;
   // Set PCMU and CN(8K). VAD should be activated.
   parameters.codecs.push_back(kPcmuCodec);
   parameters.codecs.push_back(kCn8000Codec);
   parameters.codecs[1].id = 97;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
 
   // Verify PCMU and VAD are corrected configured on all send channels.
   for (uint32_t ssrc : kSsrcs4) {
@@ -2295,13 +2480,13 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendCodecsWithMultipleSendStreams) {
   // Change to PCMU(8K) and CN(16K).
   parameters.codecs[0] = kPcmuCodec;
   parameters.codecs[1] = kCn16000Codec;
-  SetSendParameters(parameters);
+  SetSenderParameters(parameters);
   for (uint32_t ssrc : kSsrcs4) {
     ASSERT_TRUE(call_.GetAudioSendStream(ssrc) != nullptr);
     const auto& send_codec_spec =
         *call_.GetAudioSendStream(ssrc)->GetConfig().send_codec_spec;
     EXPECT_STRCASEEQ("PCMU", send_codec_spec.format.name.c_str());
-    EXPECT_EQ(absl::nullopt, send_codec_spec.cng_payload_type);
+    EXPECT_EQ(std::nullopt, send_codec_spec.cng_payload_type);
   }
 }
 
@@ -2311,8 +2496,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendWithMultipleSendStreams) {
 
   // Create the send channels and they should be a "not sending" date.
   for (uint32_t ssrc : kSsrcs4) {
-    EXPECT_TRUE(send_channel_->AddSendStream(
-        cricket::StreamParams::CreateLegacy(ssrc)));
+    EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(ssrc)));
     SetAudioSend(ssrc, true, &fake_source_);
     EXPECT_FALSE(GetSendStream(ssrc).IsSending());
   }
@@ -2338,8 +2522,7 @@ TEST_P(WebRtcVoiceEngineTestFake, GetStatsWithMultipleSendStreams) {
 
   // Create send streams.
   for (uint32_t ssrc : kSsrcs4) {
-    EXPECT_TRUE(send_channel_->AddSendStream(
-        cricket::StreamParams::CreateLegacy(ssrc)));
+    EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(ssrc)));
   }
 
   // Create a receive stream to check that none of the send streams end up in
@@ -2347,23 +2530,22 @@ TEST_P(WebRtcVoiceEngineTestFake, GetStatsWithMultipleSendStreams) {
   EXPECT_TRUE(AddRecvStream(kSsrcY));
 
   // We need send codec to be set to get all stats.
-  SetSendParameters(send_parameters_);
-  EXPECT_TRUE(channel_->SetRecvParameters(recv_parameters_));
+  SetSenderParameters(send_parameters_);
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(recv_parameters_));
   SetAudioSendStreamStats();
   SetAudioReceiveStreamStats();
 
   // Check stats for the added streams.
   {
     EXPECT_CALL(*adm_, GetPlayoutUnderrunCount()).WillOnce(Return(0));
-    cricket::VoiceMediaSendInfo send_info;
-    cricket::VoiceMediaReceiveInfo receive_info;
-    EXPECT_EQ(true, channel_->GetSendStats(&send_info));
-    EXPECT_EQ(true, channel_->GetReceiveStats(
+    VoiceMediaSendInfo send_info;
+    VoiceMediaReceiveInfo receive_info;
+    EXPECT_EQ(true, send_channel_->GetStats(&send_info));
+    EXPECT_EQ(true, receive_channel_->GetStats(
                         &receive_info, /*get_and_clear_legacy_stats=*/true));
 
     // We have added 4 send streams. We should see empty stats for all.
-    EXPECT_EQ(static_cast<size_t>(arraysize(kSsrcs4)),
-              send_info.senders.size());
+    EXPECT_EQ(std::size(kSsrcs4), send_info.senders.size());
     for (const auto& sender : send_info.senders) {
       VerifyVoiceSenderInfo(sender, false);
     }
@@ -2376,31 +2558,29 @@ TEST_P(WebRtcVoiceEngineTestFake, GetStatsWithMultipleSendStreams) {
 
   // Remove the kSsrcY stream. No receiver stats.
   {
-    cricket::VoiceMediaReceiveInfo receive_info;
-    cricket::VoiceMediaSendInfo send_info;
+    VoiceMediaReceiveInfo receive_info;
+    VoiceMediaSendInfo send_info;
     EXPECT_TRUE(receive_channel_->RemoveRecvStream(kSsrcY));
     EXPECT_CALL(*adm_, GetPlayoutUnderrunCount()).WillOnce(Return(0));
-    EXPECT_EQ(true, channel_->GetSendStats(&send_info));
-    EXPECT_EQ(true, channel_->GetReceiveStats(
+    EXPECT_EQ(true, send_channel_->GetStats(&send_info));
+    EXPECT_EQ(true, receive_channel_->GetStats(
                         &receive_info, /*get_and_clear_legacy_stats=*/true));
-    EXPECT_EQ(static_cast<size_t>(arraysize(kSsrcs4)),
-              send_info.senders.size());
+    EXPECT_EQ(std::size(kSsrcs4), send_info.senders.size());
     EXPECT_EQ(0u, receive_info.receivers.size());
   }
 
   // Deliver a new packet - a default receive stream should be created and we
   // should see stats again.
   {
-    cricket::VoiceMediaSendInfo send_info;
-    cricket::VoiceMediaReceiveInfo receive_info;
-    DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+    VoiceMediaSendInfo send_info;
+    VoiceMediaReceiveInfo receive_info;
+    DeliverPacket(kPcmuFrame);
     SetAudioReceiveStreamStats();
     EXPECT_CALL(*adm_, GetPlayoutUnderrunCount()).WillOnce(Return(0));
-    EXPECT_EQ(true, channel_->GetSendStats(&send_info));
-    EXPECT_EQ(true, channel_->GetReceiveStats(
+    EXPECT_EQ(true, send_channel_->GetStats(&send_info));
+    EXPECT_EQ(true, receive_channel_->GetStats(
                         &receive_info, /*get_and_clear_legacy_stats=*/true));
-    EXPECT_EQ(static_cast<size_t>(arraysize(kSsrcs4)),
-              send_info.senders.size());
+    EXPECT_EQ(std::size(kSsrcs4), send_info.senders.size());
     EXPECT_EQ(1u, receive_info.receivers.size());
     VerifyVoiceReceiverInfo(receive_info.receivers[0]);
     VerifyVoiceSendRecvCodecs(send_info, receive_info);
@@ -2413,8 +2593,8 @@ TEST_P(WebRtcVoiceEngineTestFake, PlayoutWithMultipleStreams) {
   EXPECT_TRUE(SetupSendStream());
 
   // Start playout without a receive stream.
-  SetSendParameters(send_parameters_);
-  channel_->SetPlayout(true);
+  SetSenderParameters(send_parameters_);
+  receive_channel_->SetReceive(true);
 
   // Adding another stream should enable playout on the new stream only.
   EXPECT_TRUE(AddRecvStream(kSsrcY));
@@ -2434,12 +2614,12 @@ TEST_P(WebRtcVoiceEngineTestFake, PlayoutWithMultipleStreams) {
   EXPECT_FALSE(GetSendStream(kSsrcX).IsSending());
 
   // Stop playout.
-  channel_->SetPlayout(false);
+  receive_channel_->SetReceive(false);
   EXPECT_FALSE(GetRecvStream(kSsrcY).started());
   EXPECT_FALSE(GetRecvStream(kSsrcZ).started());
 
   // Restart playout and make sure recv streams are played out.
-  channel_->SetPlayout(true);
+  receive_channel_->SetReceive(true);
   EXPECT_TRUE(GetRecvStream(kSsrcY).started());
   EXPECT_TRUE(GetRecvStream(kSsrcZ).started());
 
@@ -2452,7 +2632,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetAudioNetworkAdaptorViaOptions) {
   EXPECT_TRUE(SetupSendStream());
   send_parameters_.options.audio_network_adaptor = true;
   send_parameters_.options.audio_network_adaptor_config = {"1234"};
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_EQ(send_parameters_.options.audio_network_adaptor_config,
             GetAudioNetworkAdaptorConfig(kSsrcX));
 }
@@ -2461,25 +2641,25 @@ TEST_P(WebRtcVoiceEngineTestFake, AudioSendResetAudioNetworkAdaptor) {
   EXPECT_TRUE(SetupSendStream());
   send_parameters_.options.audio_network_adaptor = true;
   send_parameters_.options.audio_network_adaptor_config = {"1234"};
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_EQ(send_parameters_.options.audio_network_adaptor_config,
             GetAudioNetworkAdaptorConfig(kSsrcX));
-  cricket::AudioOptions options;
+  AudioOptions options;
   options.audio_network_adaptor = false;
   SetAudioSend(kSsrcX, true, nullptr, &options);
-  EXPECT_EQ(absl::nullopt, GetAudioNetworkAdaptorConfig(kSsrcX));
+  EXPECT_EQ(std::nullopt, GetAudioNetworkAdaptorConfig(kSsrcX));
 }
 
 TEST_P(WebRtcVoiceEngineTestFake, AudioNetworkAdaptorNotGetOverridden) {
   EXPECT_TRUE(SetupSendStream());
   send_parameters_.options.audio_network_adaptor = true;
   send_parameters_.options.audio_network_adaptor_config = {"1234"};
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_EQ(send_parameters_.options.audio_network_adaptor_config,
             GetAudioNetworkAdaptorConfig(kSsrcX));
   const int initial_num = call_.GetNumCreatedSendStreams();
-  cricket::AudioOptions options;
-  options.audio_network_adaptor = absl::nullopt;
+  AudioOptions options;
+  options.audio_network_adaptor = std::nullopt;
   // Unvalued `options.audio_network_adaptor` should not reset audio network
   // adaptor.
   SetAudioSend(kSsrcX, true, nullptr, &options);
@@ -2502,17 +2682,17 @@ TEST_P(WebRtcVoiceEngineTestFake, GetStats) {
   // SetupSendStream adds a send stream with kSsrcX, so the receive
   // stream has to use a different SSRC.
   EXPECT_TRUE(AddRecvStream(kSsrcY));
-  SetSendParameters(send_parameters_);
-  EXPECT_TRUE(channel_->SetRecvParameters(recv_parameters_));
+  SetSenderParameters(send_parameters_);
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(recv_parameters_));
   SetAudioSendStreamStats();
 
   // Check stats for the added streams.
   {
     EXPECT_CALL(*adm_, GetPlayoutUnderrunCount()).WillOnce(Return(0));
-    cricket::VoiceMediaSendInfo send_info;
-    cricket::VoiceMediaReceiveInfo receive_info;
-    EXPECT_EQ(true, channel_->GetSendStats(&send_info));
-    EXPECT_EQ(true, channel_->GetReceiveStats(
+    VoiceMediaSendInfo send_info;
+    VoiceMediaReceiveInfo receive_info;
+    EXPECT_EQ(true, send_channel_->GetStats(&send_info));
+    EXPECT_EQ(true, receive_channel_->GetStats(
                         &receive_info, /*get_and_clear_legacy_stats=*/true));
 
     // We have added one send stream. We should see the stats we've set.
@@ -2527,11 +2707,11 @@ TEST_P(WebRtcVoiceEngineTestFake, GetStats) {
   {
     SetSend(true);
     EXPECT_CALL(*adm_, GetPlayoutUnderrunCount()).WillOnce(Return(0));
-    cricket::VoiceMediaSendInfo send_info;
-    cricket::VoiceMediaReceiveInfo receive_info;
+    VoiceMediaSendInfo send_info;
+    VoiceMediaReceiveInfo receive_info;
     SetAudioReceiveStreamStats();
-    EXPECT_EQ(true, channel_->GetSendStats(&send_info));
-    EXPECT_EQ(true, channel_->GetReceiveStats(
+    EXPECT_EQ(true, send_channel_->GetStats(&send_info));
+    EXPECT_EQ(true, receive_channel_->GetStats(
                         &receive_info, /*get_and_clear_legacy_stats=*/true));
     VerifyVoiceSenderInfo(send_info.senders[0], true);
     VerifyVoiceSendRecvCodecs(send_info, receive_info);
@@ -2541,10 +2721,10 @@ TEST_P(WebRtcVoiceEngineTestFake, GetStats) {
   {
     EXPECT_TRUE(receive_channel_->RemoveRecvStream(kSsrcY));
     EXPECT_CALL(*adm_, GetPlayoutUnderrunCount()).WillOnce(Return(0));
-    cricket::VoiceMediaSendInfo send_info;
-    cricket::VoiceMediaReceiveInfo receive_info;
-    EXPECT_EQ(true, channel_->GetSendStats(&send_info));
-    EXPECT_EQ(true, channel_->GetReceiveStats(
+    VoiceMediaSendInfo send_info;
+    VoiceMediaReceiveInfo receive_info;
+    EXPECT_EQ(true, send_channel_->GetStats(&send_info));
+    EXPECT_EQ(true, receive_channel_->GetStats(
                         &receive_info, /*get_and_clear_legacy_stats=*/true));
     EXPECT_EQ(1u, send_info.senders.size());
     EXPECT_EQ(0u, receive_info.receivers.size());
@@ -2553,13 +2733,13 @@ TEST_P(WebRtcVoiceEngineTestFake, GetStats) {
   // Deliver a new packet - a default receive stream should be created and we
   // should see stats again.
   {
-    DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+    DeliverPacket(kPcmuFrame);
     SetAudioReceiveStreamStats();
     EXPECT_CALL(*adm_, GetPlayoutUnderrunCount()).WillOnce(Return(0));
-    cricket::VoiceMediaSendInfo send_info;
-    cricket::VoiceMediaReceiveInfo receive_info;
-    EXPECT_EQ(true, channel_->GetSendStats(&send_info));
-    EXPECT_EQ(true, channel_->GetReceiveStats(
+    VoiceMediaSendInfo send_info;
+    VoiceMediaReceiveInfo receive_info;
+    EXPECT_EQ(true, send_channel_->GetStats(&send_info));
+    EXPECT_EQ(true, receive_channel_->GetStats(
                         &receive_info, /*get_and_clear_legacy_stats=*/true));
     EXPECT_EQ(1u, send_info.senders.size());
     EXPECT_EQ(1u, receive_info.receivers.size());
@@ -2574,7 +2754,6 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendSsrcWithMultipleStreams) {
   EXPECT_TRUE(SetupSendStream());
   EXPECT_TRUE(call_.GetAudioSendStream(kSsrcX));
   EXPECT_TRUE(AddRecvStream(kSsrcY));
-  EXPECT_EQ(kSsrcX, GetRecvStreamConfig(kSsrcY).rtp.local_ssrc);
 }
 
 // Test that the local SSRC is the same on sending and receiving channels if the
@@ -2582,20 +2761,17 @@ TEST_P(WebRtcVoiceEngineTestFake, SetSendSsrcWithMultipleStreams) {
 TEST_P(WebRtcVoiceEngineTestFake, SetSendSsrcAfterCreatingReceiveChannel) {
   EXPECT_TRUE(SetupChannel());
   EXPECT_TRUE(AddRecvStream(kSsrcY));
-  EXPECT_TRUE(send_channel_->AddSendStream(
-      cricket::StreamParams::CreateLegacy(kSsrcX)));
+  EXPECT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
   EXPECT_TRUE(call_.GetAudioSendStream(kSsrcX));
-  EXPECT_EQ(kSsrcX, GetRecvStreamConfig(kSsrcY).rtp.local_ssrc);
 }
 
 // Test that we can properly receive packets.
 TEST_P(WebRtcVoiceEngineTestFake, Recv) {
   EXPECT_TRUE(SetupChannel());
   EXPECT_TRUE(AddRecvStream(1));
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
 
-  EXPECT_TRUE(
-      GetRecvStream(1).VerifyLastPacket(kPcmuFrame, sizeof(kPcmuFrame)));
+  EXPECT_TRUE(GetRecvStream(1).VerifyLastPacket(kPcmuFrame));
 }
 
 // Test that we can properly receive packets on multiple streams.
@@ -2608,42 +2784,42 @@ TEST_P(WebRtcVoiceEngineTestFake, RecvWithMultipleStreams) {
   EXPECT_TRUE(AddRecvStream(ssrc2));
   EXPECT_TRUE(AddRecvStream(ssrc3));
   // Create packets with the right SSRCs.
-  unsigned char packets[4][sizeof(kPcmuFrame)];
-  for (size_t i = 0; i < arraysize(packets); ++i) {
+  uint8_t packets[4][sizeof(kPcmuFrame)];
+  for (size_t i = 0; i < std::size(packets); ++i) {
     memcpy(packets[i], kPcmuFrame, sizeof(kPcmuFrame));
-    rtc::SetBE32(packets[i] + 8, static_cast<uint32_t>(i));
+    SetBE32(std::span<uint8_t>(packets[i] + 8, 4), static_cast<uint32_t>(i));
   }
 
-  const cricket::FakeAudioReceiveStream& s1 = GetRecvStream(ssrc1);
-  const cricket::FakeAudioReceiveStream& s2 = GetRecvStream(ssrc2);
-  const cricket::FakeAudioReceiveStream& s3 = GetRecvStream(ssrc3);
+  const FakeAudioReceiveStream& s1 = GetRecvStream(ssrc1);
+  const FakeAudioReceiveStream& s2 = GetRecvStream(ssrc2);
+  const FakeAudioReceiveStream& s3 = GetRecvStream(ssrc3);
 
   EXPECT_EQ(s1.received_packets(), 0);
   EXPECT_EQ(s2.received_packets(), 0);
   EXPECT_EQ(s3.received_packets(), 0);
 
-  DeliverPacket(packets[0], sizeof(packets[0]));
+  DeliverPacket(packets[0]);
   EXPECT_EQ(s1.received_packets(), 0);
   EXPECT_EQ(s2.received_packets(), 0);
   EXPECT_EQ(s3.received_packets(), 0);
 
-  DeliverPacket(packets[1], sizeof(packets[1]));
+  DeliverPacket(packets[1]);
   EXPECT_EQ(s1.received_packets(), 1);
-  EXPECT_TRUE(s1.VerifyLastPacket(packets[1], sizeof(packets[1])));
+  EXPECT_TRUE(s1.VerifyLastPacket(packets[1]));
   EXPECT_EQ(s2.received_packets(), 0);
   EXPECT_EQ(s3.received_packets(), 0);
 
-  DeliverPacket(packets[2], sizeof(packets[2]));
+  DeliverPacket(packets[2]);
   EXPECT_EQ(s1.received_packets(), 1);
   EXPECT_EQ(s2.received_packets(), 1);
-  EXPECT_TRUE(s2.VerifyLastPacket(packets[2], sizeof(packets[2])));
+  EXPECT_TRUE(s2.VerifyLastPacket(packets[2]));
   EXPECT_EQ(s3.received_packets(), 0);
 
-  DeliverPacket(packets[3], sizeof(packets[3]));
+  DeliverPacket(packets[3]);
   EXPECT_EQ(s1.received_packets(), 1);
   EXPECT_EQ(s2.received_packets(), 1);
   EXPECT_EQ(s3.received_packets(), 1);
-  EXPECT_TRUE(s3.VerifyLastPacket(packets[3], sizeof(packets[3])));
+  EXPECT_TRUE(s3.VerifyLastPacket(packets[3]));
 
   EXPECT_TRUE(receive_channel_->RemoveRecvStream(ssrc3));
   EXPECT_TRUE(receive_channel_->RemoveRecvStream(ssrc2));
@@ -2655,11 +2831,10 @@ TEST_P(WebRtcVoiceEngineTestFake, RecvUnsignaled) {
   EXPECT_TRUE(SetupChannel());
   EXPECT_EQ(0u, call_.GetAudioReceiveStreams().size());
 
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
 
   EXPECT_EQ(1u, call_.GetAudioReceiveStreams().size());
-  EXPECT_TRUE(
-      GetRecvStream(kSsrc1).VerifyLastPacket(kPcmuFrame, sizeof(kPcmuFrame)));
+  EXPECT_TRUE(GetRecvStream(kSsrc1).VerifyLastPacket(kPcmuFrame));
 }
 
 // Tests that when we add a stream without SSRCs, but contains a stream_id
@@ -2668,18 +2843,16 @@ TEST_P(WebRtcVoiceEngineTestFake, RecvUnsignaled) {
 TEST_P(WebRtcVoiceEngineTestFake, RecvUnsignaledSsrcWithSignaledStreamId) {
   const char kSyncLabel[] = "sync_label";
   EXPECT_TRUE(SetupChannel());
-  cricket::StreamParams unsignaled_stream;
+  StreamParams unsignaled_stream;
   unsignaled_stream.set_stream_ids({kSyncLabel});
   ASSERT_TRUE(receive_channel_->AddRecvStream(unsignaled_stream));
   // The stream shouldn't have been created at this point because it doesn't
   // have any SSRCs.
   EXPECT_EQ(0u, call_.GetAudioReceiveStreams().size());
-
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
 
   EXPECT_EQ(1u, call_.GetAudioReceiveStreams().size());
-  EXPECT_TRUE(
-      GetRecvStream(kSsrc1).VerifyLastPacket(kPcmuFrame, sizeof(kPcmuFrame)));
+  EXPECT_TRUE(GetRecvStream(kSsrc1).VerifyLastPacket(kPcmuFrame));
   EXPECT_EQ(kSyncLabel, GetRecvStream(kSsrc1).GetConfig().sync_group);
 
   // Remset the unsignaled stream to clear the cached parameters. If a new
@@ -2687,11 +2860,10 @@ TEST_P(WebRtcVoiceEngineTestFake, RecvUnsignaledSsrcWithSignaledStreamId) {
   receive_channel_->ResetUnsignaledRecvStream();
   receive_channel_->RemoveRecvStream(kSsrc1);
 
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
 
   EXPECT_EQ(1u, call_.GetAudioReceiveStreams().size());
-  EXPECT_TRUE(
-      GetRecvStream(kSsrc1).VerifyLastPacket(kPcmuFrame, sizeof(kPcmuFrame)));
+  EXPECT_TRUE(GetRecvStream(kSsrc1).VerifyLastPacket(kPcmuFrame));
   EXPECT_TRUE(GetRecvStream(kSsrc1).GetConfig().sync_group.empty());
 }
 
@@ -2702,12 +2874,12 @@ TEST_P(WebRtcVoiceEngineTestFake,
   ASSERT_TRUE(call_.GetAudioReceiveStreams().empty());
 
   // Deliver a couple packets with unsignaled SSRCs.
-  unsigned char packet[sizeof(kPcmuFrame)];
+  uint8_t packet[sizeof(kPcmuFrame)];
   memcpy(packet, kPcmuFrame, sizeof(kPcmuFrame));
-  rtc::SetBE32(&packet[8], 0x1234);
-  DeliverPacket(packet, sizeof(packet));
-  rtc::SetBE32(&packet[8], 0x5678);
-  DeliverPacket(packet, sizeof(packet));
+  SetBE32(std::span<uint8_t>(&packet[8], 4), 0x1234);
+  DeliverPacket(packet);
+  SetBE32(std::span<uint8_t>(&packet[8], 4), 0x5678);
+  DeliverPacket(packet);
 
   // Verify that the receive streams were created.
   const auto& receivers1 = call_.GetAudioReceiveStreams();
@@ -2719,38 +2891,60 @@ TEST_P(WebRtcVoiceEngineTestFake,
   EXPECT_EQ(0u, receivers2.size());
 }
 
+TEST_P(WebRtcVoiceEngineTestFake, GetUnsignaledSsrcs) {
+  ASSERT_TRUE(SetupChannel());
+  // No receive streams to start with.
+  ASSERT_TRUE(call_.GetAudioReceiveStreams().empty());
+  EXPECT_TRUE(receive_channel_->GetUnsignaledSsrcs().empty());
+
+  // Deliver a couple packets with unsignaled SSRCs.
+  uint8_t packet[sizeof(kPcmuFrame)];
+  memcpy(packet, kPcmuFrame, sizeof(kPcmuFrame));
+  SetBE32(std::span<uint8_t>(&packet[8], 4), 0x1234);
+  DeliverPacket(packet);
+  SetBE32(std::span<uint8_t>(&packet[8], 4), 0x5678);
+  DeliverPacket(packet);
+
+  EXPECT_THAT(receive_channel_->GetUnsignaledSsrcs(),
+              testing::ElementsAre(0x1234, 0x5678));
+
+  // Should remove all default streams.
+  receive_channel_->ResetUnsignaledRecvStream();
+  EXPECT_TRUE(receive_channel_->GetUnsignaledSsrcs().empty());
+}
+
 // Test that receiving N unsignaled stream works (streams will be created), and
 // that packets are forwarded to them all.
 TEST_P(WebRtcVoiceEngineTestFake, RecvMultipleUnsignaled) {
   EXPECT_TRUE(SetupChannel());
-  unsigned char packet[sizeof(kPcmuFrame)];
+  uint8_t packet[sizeof(kPcmuFrame)];
   memcpy(packet, kPcmuFrame, sizeof(kPcmuFrame));
 
   // Note that SSRC = 0 is not supported.
   for (uint32_t ssrc = 1; ssrc < (1 + kMaxUnsignaledRecvStreams); ++ssrc) {
-    rtc::SetBE32(&packet[8], ssrc);
-    DeliverPacket(packet, sizeof(packet));
+    SetBE32(std::span<uint8_t>(&packet[8], 4), ssrc);
+    DeliverPacket(packet);
 
     // Verify we have one new stream for each loop iteration.
     EXPECT_EQ(ssrc, call_.GetAudioReceiveStreams().size());
     EXPECT_EQ(1, GetRecvStream(ssrc).received_packets());
-    EXPECT_TRUE(GetRecvStream(ssrc).VerifyLastPacket(packet, sizeof(packet)));
+    EXPECT_TRUE(GetRecvStream(ssrc).VerifyLastPacket(packet));
   }
 
   // Sending on the same SSRCs again should not create new streams.
   for (uint32_t ssrc = 1; ssrc < (1 + kMaxUnsignaledRecvStreams); ++ssrc) {
-    rtc::SetBE32(&packet[8], ssrc);
-    DeliverPacket(packet, sizeof(packet));
+    SetBE32(std::span<uint8_t>(&packet[8], 4), ssrc);
+    DeliverPacket(packet);
 
     EXPECT_EQ(kMaxUnsignaledRecvStreams, call_.GetAudioReceiveStreams().size());
     EXPECT_EQ(2, GetRecvStream(ssrc).received_packets());
-    EXPECT_TRUE(GetRecvStream(ssrc).VerifyLastPacket(packet, sizeof(packet)));
+    EXPECT_TRUE(GetRecvStream(ssrc).VerifyLastPacket(packet));
   }
 
   // Send on another SSRC, the oldest unsignaled stream (SSRC=1) is replaced.
   constexpr uint32_t kAnotherSsrc = 667;
-  rtc::SetBE32(&packet[8], kAnotherSsrc);
-  DeliverPacket(packet, sizeof(packet));
+  SetBE32(std::span<uint8_t>(&packet[8], 4), kAnotherSsrc);
+  DeliverPacket(packet);
 
   const auto& streams = call_.GetAudioReceiveStreams();
   EXPECT_EQ(kMaxUnsignaledRecvStreams, streams.size());
@@ -2769,32 +2963,30 @@ TEST_P(WebRtcVoiceEngineTestFake, RecvMultipleUnsignaled) {
 // added, and that this stream will get any packets for unknown SSRCs.
 TEST_P(WebRtcVoiceEngineTestFake, RecvUnsignaledAfterSignaled) {
   EXPECT_TRUE(SetupChannel());
-  unsigned char packet[sizeof(kPcmuFrame)];
+  uint8_t packet[sizeof(kPcmuFrame)];
   memcpy(packet, kPcmuFrame, sizeof(kPcmuFrame));
 
   // Add a known stream, send packet and verify we got it.
   const uint32_t signaled_ssrc = 1;
-  rtc::SetBE32(&packet[8], signaled_ssrc);
+  SetBE32(std::span<uint8_t>(&packet[8], 4), signaled_ssrc);
   EXPECT_TRUE(AddRecvStream(signaled_ssrc));
-  DeliverPacket(packet, sizeof(packet));
-  EXPECT_TRUE(
-      GetRecvStream(signaled_ssrc).VerifyLastPacket(packet, sizeof(packet)));
+  DeliverPacket(packet);
+  EXPECT_TRUE(GetRecvStream(signaled_ssrc).VerifyLastPacket(packet));
   EXPECT_EQ(1u, call_.GetAudioReceiveStreams().size());
 
   // Note that the first unknown SSRC cannot be 0, because we only support
   // creating receive streams for SSRC!=0.
   const uint32_t unsignaled_ssrc = 7011;
-  rtc::SetBE32(&packet[8], unsignaled_ssrc);
-  DeliverPacket(packet, sizeof(packet));
-  EXPECT_TRUE(
-      GetRecvStream(unsignaled_ssrc).VerifyLastPacket(packet, sizeof(packet)));
+  SetBE32(std::span<uint8_t>(&packet[8], 4), unsignaled_ssrc);
+  DeliverPacket(packet);
+  EXPECT_TRUE(GetRecvStream(unsignaled_ssrc).VerifyLastPacket(packet));
   EXPECT_EQ(2u, call_.GetAudioReceiveStreams().size());
 
-  DeliverPacket(packet, sizeof(packet));
+  DeliverPacket(packet);
   EXPECT_EQ(2, GetRecvStream(unsignaled_ssrc).received_packets());
 
-  rtc::SetBE32(&packet[8], signaled_ssrc);
-  DeliverPacket(packet, sizeof(packet));
+  SetBE32(std::span<uint8_t>(&packet[8], 4), signaled_ssrc);
+  DeliverPacket(packet);
   EXPECT_EQ(2, GetRecvStream(signaled_ssrc).received_packets());
   EXPECT_EQ(2u, call_.GetAudioReceiveStreams().size());
 }
@@ -2806,10 +2998,9 @@ TEST_P(WebRtcVoiceEngineTestFake, AddRecvStreamAfterUnsignaled_NoRecreate) {
   EXPECT_TRUE(SetupChannel());
 
   // Spawn unsignaled stream with SSRC=1.
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
   EXPECT_EQ(1u, call_.GetAudioReceiveStreams().size());
-  EXPECT_TRUE(
-      GetRecvStream(1).VerifyLastPacket(kPcmuFrame, sizeof(kPcmuFrame)));
+  EXPECT_TRUE(GetRecvStream(1).VerifyLastPacket(kPcmuFrame));
 
   // Verify that the underlying stream object in Call is not recreated when a
   // stream with SSRC=1 is added.
@@ -2825,10 +3016,9 @@ TEST_P(WebRtcVoiceEngineTestFake, AddRecvStreamAfterUnsignaled_Updates) {
   EXPECT_TRUE(SetupChannel());
 
   // Spawn unsignaled stream with SSRC=1.
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
   EXPECT_EQ(1u, call_.GetAudioReceiveStreams().size());
-  EXPECT_TRUE(
-      GetRecvStream(1).VerifyLastPacket(kPcmuFrame, sizeof(kPcmuFrame)));
+  EXPECT_TRUE(GetRecvStream(1).VerifyLastPacket(kPcmuFrame));
 
   // Verify that the underlying stream object in Call gets updated when a
   // stream with SSRC=1 is added, and which has changed stream parameters.
@@ -2839,7 +3029,7 @@ TEST_P(WebRtcVoiceEngineTestFake, AddRecvStreamAfterUnsignaled_Updates) {
 
   const std::string new_stream_id("stream_id");
   int audio_receive_stream_id = streams.front()->id();
-  cricket::StreamParams stream_params;
+  StreamParams stream_params;
   stream_params.ssrcs.push_back(1);
   stream_params.set_stream_ids({new_stream_id});
 
@@ -2862,13 +3052,13 @@ TEST_P(WebRtcVoiceEngineTestFake, AddRecvStream) {
 // those previously passed into SetRecvCodecs.
 TEST_P(WebRtcVoiceEngineTestFake, AddRecvStreamUnsupportedCodec) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.codecs.push_back(kOpusCodec);
   parameters.codecs.push_back(kPcmuCodec);
-  EXPECT_TRUE(channel_->SetRecvParameters(parameters));
+  EXPECT_TRUE(receive_channel_->SetReceiverParameters(parameters));
   EXPECT_TRUE(AddRecvStream(kSsrcX));
   EXPECT_THAT(GetRecvStreamConfig(kSsrcX).decoder_map,
-              (ContainerEq<std::map<int, webrtc::SdpAudioFormat>>(
+              (ContainerEq<std::map<int, SdpAudioFormat>>(
                   {{0, {"PCMU", 8000, 1}}, {111, {"OPUS", 48000, 2}}})));
 }
 
@@ -2876,14 +3066,14 @@ TEST_P(WebRtcVoiceEngineTestFake, AddRecvStreamUnsupportedCodec) {
 // not explicitly removed.
 TEST_P(WebRtcVoiceEngineTestFake, StreamCleanup) {
   EXPECT_TRUE(SetupSendStream());
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   EXPECT_TRUE(AddRecvStream(1));
   EXPECT_TRUE(AddRecvStream(2));
 
   EXPECT_EQ(1u, call_.GetAudioSendStreams().size());
   EXPECT_EQ(2u, call_.GetAudioReceiveStreams().size());
-  delete channel_;
-  channel_ = NULL;
+  send_channel_.reset();
+  receive_channel_.reset();
   EXPECT_EQ(0u, call_.GetAudioSendStreams().size());
   EXPECT_EQ(0u, call_.GetAudioReceiveStreams().size());
 }
@@ -2933,109 +3123,16 @@ TEST_P(WebRtcVoiceEngineTestFake, SetExtmapAllowMixedDisabledAsCallee) {
   TestExtmapAllowMixedCallee(/*extmap_allow_mixed=*/false);
 }
 
-TEST_P(WebRtcVoiceEngineTestFake, SetAudioOptions) {
-  EXPECT_TRUE(SetupSendStream());
-  EXPECT_TRUE(AddRecvStream(kSsrcY));
-  EXPECT_CALL(*adm_, BuiltInAECIsAvailable())
-      .Times(8)
-      .WillRepeatedly(Return(false));
-  EXPECT_CALL(*adm_, BuiltInAGCIsAvailable())
-      .Times(4)
-      .WillRepeatedly(Return(false));
-  EXPECT_CALL(*adm_, BuiltInNSIsAvailable())
-      .Times(2)
-      .WillRepeatedly(Return(false));
-
-  EXPECT_EQ(200u, GetRecvStreamConfig(kSsrcY).jitter_buffer_max_packets);
-  EXPECT_FALSE(GetRecvStreamConfig(kSsrcY).jitter_buffer_fast_accelerate);
-
-  // Nothing set in AudioOptions, so everything should be as default.
-  send_parameters_.options = cricket::AudioOptions();
-  SetSendParameters(send_parameters_);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_TRUE(IsHighPassFilterEnabled());
-  }
-  EXPECT_EQ(200u, GetRecvStreamConfig(kSsrcY).jitter_buffer_max_packets);
-  EXPECT_FALSE(GetRecvStreamConfig(kSsrcY).jitter_buffer_fast_accelerate);
-
-  // Turn echo cancellation off
-  send_parameters_.options.echo_cancellation = false;
-  SetSendParameters(send_parameters_);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/false);
-  }
-
-  // Turn echo cancellation back on, with settings, and make sure
-  // nothing else changed.
-  send_parameters_.options.echo_cancellation = true;
-  SetSendParameters(send_parameters_);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-  }
-
-  // Turn off echo cancellation and delay agnostic aec.
-  send_parameters_.options.echo_cancellation = false;
-  SetSendParameters(send_parameters_);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/false);
-  }
-
-  // Restore AEC to be on to work with the following tests.
-  send_parameters_.options.echo_cancellation = true;
-  SetSendParameters(send_parameters_);
-
-  // Turn off AGC
-  send_parameters_.options.auto_gain_control = false;
-  SetSendParameters(send_parameters_);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_FALSE(apm_config_.gain_controller1.enabled);
-  }
-
-  // Turn AGC back on
-  send_parameters_.options.auto_gain_control = true;
-  SetSendParameters(send_parameters_);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_TRUE(apm_config_.gain_controller1.enabled);
-  }
-
-  // Turn off other options.
-  send_parameters_.options.noise_suppression = false;
-  send_parameters_.options.highpass_filter = false;
-  send_parameters_.options.stereo_swapping = true;
-  SetSendParameters(send_parameters_);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_FALSE(IsHighPassFilterEnabled());
-    EXPECT_TRUE(apm_config_.gain_controller1.enabled);
-    EXPECT_FALSE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-  }
-
-  // Set options again to ensure it has no impact.
-  SetSendParameters(send_parameters_);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_TRUE(apm_config_.gain_controller1.enabled);
-    EXPECT_FALSE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-  }
-}
-
 TEST_P(WebRtcVoiceEngineTestFake, InitRecordingOnSend) {
   EXPECT_CALL(*adm_, RecordingIsInitialized()).WillOnce(Return(false));
   EXPECT_CALL(*adm_, Recording()).WillOnce(Return(false));
   EXPECT_CALL(*adm_, InitRecording()).Times(1);
 
-  std::unique_ptr<cricket::VoiceMediaChannel> channel(
-      engine_->CreateMediaChannel(
-          cricket::MediaChannel::Role::kBoth, &call_, cricket::MediaConfig(),
-          cricket::AudioOptions(), webrtc::CryptoOptions(),
-          webrtc::AudioCodecPairId::Create()));
+  std::unique_ptr<VoiceMediaSendChannelInterface> send_channel(
+      engine_->CreateSendChannel(env_, &call_, MediaConfig(), AudioOptions(),
+                                 CryptoOptions()));
 
-  channel->SetSend(true);
+  send_channel->SetSend(true);
 }
 
 TEST_P(WebRtcVoiceEngineTestFake, SkipInitRecordingOnSend) {
@@ -3043,218 +3140,78 @@ TEST_P(WebRtcVoiceEngineTestFake, SkipInitRecordingOnSend) {
   EXPECT_CALL(*adm_, Recording()).Times(0);
   EXPECT_CALL(*adm_, InitRecording()).Times(0);
 
-  cricket::AudioOptions options;
+  AudioOptions options;
   options.init_recording_on_send = false;
 
-  std::unique_ptr<cricket::VoiceMediaChannel> channel(
-      engine_->CreateMediaChannel(cricket::MediaChannel::Role::kBoth, &call_,
-                                  cricket::MediaConfig(), options,
-                                  webrtc::CryptoOptions(),
-                                  webrtc::AudioCodecPairId::Create()));
+  std::unique_ptr<VoiceMediaSendChannelInterface> send_channel(
+      engine_->CreateSendChannel(env_, &call_, MediaConfig(), options,
+                                 CryptoOptions()));
 
-  channel->SetSend(true);
-}
-
-TEST_P(WebRtcVoiceEngineTestFake, SetOptionOverridesViaChannels) {
-  EXPECT_TRUE(SetupSendStream());
-  EXPECT_CALL(*adm_, BuiltInAECIsAvailable())
-      .Times(use_null_apm_ ? 4 : 8)
-      .WillRepeatedly(Return(false));
-  EXPECT_CALL(*adm_, BuiltInAGCIsAvailable())
-      .Times(use_null_apm_ ? 7 : 8)
-      .WillRepeatedly(Return(false));
-  EXPECT_CALL(*adm_, BuiltInNSIsAvailable())
-      .Times(use_null_apm_ ? 5 : 8)
-      .WillRepeatedly(Return(false));
-  EXPECT_CALL(*adm_, RecordingIsInitialized())
-      .Times(2)
-      .WillRepeatedly(Return(false));
-
-  EXPECT_CALL(*adm_, Recording()).Times(2).WillRepeatedly(Return(false));
-  EXPECT_CALL(*adm_, InitRecording()).Times(2).WillRepeatedly(Return(0));
-
-  std::unique_ptr<cricket::WebRtcVoiceMediaChannel> channel1(
-      static_cast<cricket::WebRtcVoiceMediaChannel*>(
-          engine_->CreateMediaChannel(
-              cricket::MediaChannel::Role::kBoth, &call_,
-              cricket::MediaConfig(), cricket::AudioOptions(),
-              webrtc::CryptoOptions(), webrtc::AudioCodecPairId::Create())));
-  std::unique_ptr<cricket::WebRtcVoiceMediaChannel> channel2(
-      static_cast<cricket::WebRtcVoiceMediaChannel*>(
-          engine_->CreateMediaChannel(
-              cricket::MediaChannel::Role::kBoth, &call_,
-              cricket::MediaConfig(), cricket::AudioOptions(),
-              webrtc::CryptoOptions(), webrtc::AudioCodecPairId::Create())));
-
-  // Have to add a stream to make SetSend work.
-  cricket::StreamParams stream1;
-  stream1.ssrcs.push_back(1);
-  channel1->AddSendStream(stream1);
-  cricket::StreamParams stream2;
-  stream2.ssrcs.push_back(2);
-  channel2->AddSendStream(stream2);
-
-  // AEC and AGC and NS
-  cricket::AudioSendParameters parameters_options_all = send_parameters_;
-  parameters_options_all.options.echo_cancellation = true;
-  parameters_options_all.options.auto_gain_control = true;
-  parameters_options_all.options.noise_suppression = true;
-  EXPECT_TRUE(channel1->SetSendParameters(parameters_options_all));
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    VerifyGainControlEnabledCorrectly();
-    EXPECT_TRUE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-    EXPECT_EQ(parameters_options_all.options, channel1->options());
-    EXPECT_TRUE(channel2->SetSendParameters(parameters_options_all));
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    VerifyGainControlEnabledCorrectly();
-    EXPECT_EQ(parameters_options_all.options, channel2->options());
-  }
-
-  // unset NS
-  cricket::AudioSendParameters parameters_options_no_ns = send_parameters_;
-  parameters_options_no_ns.options.noise_suppression = false;
-  EXPECT_TRUE(channel1->SetSendParameters(parameters_options_no_ns));
-  cricket::AudioOptions expected_options = parameters_options_all.options;
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_FALSE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-    VerifyGainControlEnabledCorrectly();
-    expected_options.echo_cancellation = true;
-    expected_options.auto_gain_control = true;
-    expected_options.noise_suppression = false;
-    EXPECT_EQ(expected_options, channel1->options());
-  }
-
-  // unset AGC
-  cricket::AudioSendParameters parameters_options_no_agc = send_parameters_;
-  parameters_options_no_agc.options.auto_gain_control = false;
-  EXPECT_TRUE(channel2->SetSendParameters(parameters_options_no_agc));
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_FALSE(apm_config_.gain_controller1.enabled);
-    EXPECT_TRUE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-    expected_options.echo_cancellation = true;
-    expected_options.auto_gain_control = false;
-    expected_options.noise_suppression = true;
-    EXPECT_EQ(expected_options, channel2->options());
-  }
-
-  EXPECT_TRUE(channel_->SetSendParameters(parameters_options_all));
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    VerifyGainControlEnabledCorrectly();
-    EXPECT_TRUE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-  }
-
-  channel1->SetSend(true);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    VerifyGainControlEnabledCorrectly();
-    EXPECT_FALSE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-  }
-
-  channel2->SetSend(true);
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_FALSE(apm_config_.gain_controller1.enabled);
-    EXPECT_TRUE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-  }
-
-  // Make sure settings take effect while we are sending.
-  cricket::AudioSendParameters parameters_options_no_agc_nor_ns =
-      send_parameters_;
-  parameters_options_no_agc_nor_ns.options.auto_gain_control = false;
-  parameters_options_no_agc_nor_ns.options.noise_suppression = false;
-  EXPECT_TRUE(channel2->SetSendParameters(parameters_options_no_agc_nor_ns));
-  if (!use_null_apm_) {
-    VerifyEchoCancellationSettings(/*enabled=*/true);
-    EXPECT_FALSE(apm_config_.gain_controller1.enabled);
-    EXPECT_FALSE(apm_config_.noise_suppression.enabled);
-    EXPECT_EQ(apm_config_.noise_suppression.level, kDefaultNsLevel);
-    expected_options.echo_cancellation = true;
-    expected_options.auto_gain_control = false;
-    expected_options.noise_suppression = false;
-    EXPECT_EQ(expected_options, channel2->options());
-  }
+  send_channel->SetSend(true);
 }
 
 // This test verifies DSCP settings are properly applied on voice media channel.
 TEST_P(WebRtcVoiceEngineTestFake, TestSetDscpOptions) {
   EXPECT_TRUE(SetupSendStream());
-  cricket::FakeNetworkInterface network_interface;
-  cricket::MediaConfig config;
-  std::unique_ptr<cricket::WebRtcVoiceMediaChannel> channel;
-  webrtc::RtpParameters parameters;
+  FakeNetworkInterface network_interface(env_);
+  MediaConfig config;
+  std::unique_ptr<VoiceMediaSendChannelInterface> channel;
+  RtpParameters parameters;
 
-  channel.reset(static_cast<cricket::WebRtcVoiceMediaChannel*>(
-      engine_->CreateMediaChannel(cricket::MediaChannel::Role::kBoth, &call_,
-                                  config, cricket::AudioOptions(),
-                                  webrtc::CryptoOptions(),
-                                  webrtc::AudioCodecPairId::Create())));
+  channel = engine_->CreateSendChannel(env_, &call_, config, AudioOptions(),
+                                       CryptoOptions());
   channel->SetInterface(&network_interface);
   // Default value when DSCP is disabled should be DSCP_DEFAULT.
-  EXPECT_EQ(rtc::DSCP_DEFAULT, network_interface.dscp());
+  EXPECT_EQ(DSCP_DEFAULT, network_interface.dscp());
   channel->SetInterface(nullptr);
 
   config.enable_dscp = true;
-  channel.reset(static_cast<cricket::WebRtcVoiceMediaChannel*>(
-      engine_->CreateMediaChannel(cricket::MediaChannel::Role::kBoth, &call_,
-                                  config, cricket::AudioOptions(),
-                                  webrtc::CryptoOptions(),
-                                  webrtc::AudioCodecPairId::Create())));
+  channel = engine_->CreateSendChannel(env_, &call_, config, AudioOptions(),
+                                       CryptoOptions());
   channel->SetInterface(&network_interface);
-  EXPECT_EQ(rtc::DSCP_DEFAULT, network_interface.dscp());
+  EXPECT_EQ(DSCP_DEFAULT, network_interface.dscp());
 
   // Create a send stream to configure
-  EXPECT_TRUE(
-      channel->AddSendStream(cricket::StreamParams::CreateLegacy(kSsrcZ)));
+  EXPECT_TRUE(channel->AddSendStream(StreamParams::CreateLegacy(kSsrcZ)));
   parameters = channel->GetRtpSendParameters(kSsrcZ);
   ASSERT_FALSE(parameters.encodings.empty());
 
   // Various priorities map to various dscp values.
-  parameters.encodings[0].network_priority = webrtc::Priority::kHigh;
+  parameters.encodings[0].network_priority = Priority::kHigh;
   ASSERT_TRUE(channel->SetRtpSendParameters(kSsrcZ, parameters, nullptr).ok());
-  EXPECT_EQ(rtc::DSCP_EF, network_interface.dscp());
-  parameters.encodings[0].network_priority = webrtc::Priority::kVeryLow;
+  EXPECT_EQ(DSCP_EF, network_interface.dscp());
+  parameters.encodings[0].network_priority = Priority::kVeryLow;
   ASSERT_TRUE(channel->SetRtpSendParameters(kSsrcZ, parameters, nullptr).ok());
-  EXPECT_EQ(rtc::DSCP_CS1, network_interface.dscp());
+  EXPECT_EQ(DSCP_CS1, network_interface.dscp());
 
   // Packets should also self-identify their dscp in PacketOptions.
   const uint8_t kData[10] = {0};
-  EXPECT_TRUE(channel->SendRtcp(kData, sizeof(kData)));
-  EXPECT_EQ(rtc::DSCP_CS1, network_interface.options().dscp);
+  EXPECT_TRUE(SendImplFromPointer(channel.get())
+                  ->transport()
+                  ->SendRtcp(kData, /*packet_options=*/{}));
+  EXPECT_EQ(DSCP_CS1, network_interface.options().dscp);
   channel->SetInterface(nullptr);
 
   // Verify that setting the option to false resets the
   // DiffServCodePoint.
   config.enable_dscp = false;
-  channel.reset(static_cast<cricket::WebRtcVoiceMediaChannel*>(
-      engine_->CreateMediaChannel(cricket::MediaChannel::Role::kBoth, &call_,
-                                  config, cricket::AudioOptions(),
-                                  webrtc::CryptoOptions(),
-                                  webrtc::AudioCodecPairId::Create())));
+  channel = engine_->CreateSendChannel(env_, &call_, config, AudioOptions(),
+                                       CryptoOptions());
   channel->SetInterface(&network_interface);
   // Default value when DSCP is disabled should be DSCP_DEFAULT.
-  EXPECT_EQ(rtc::DSCP_DEFAULT, network_interface.dscp());
+  EXPECT_EQ(DSCP_DEFAULT, network_interface.dscp());
 
   channel->SetInterface(nullptr);
 }
 
 TEST_P(WebRtcVoiceEngineTestFake, SetOutputVolume) {
   EXPECT_TRUE(SetupChannel());
-  EXPECT_FALSE(channel_->SetOutputVolume(kSsrcY, 0.5));
-  cricket::StreamParams stream;
+  EXPECT_FALSE(receive_channel_->SetOutputVolume(kSsrcY, 0.5));
+  StreamParams stream;
   stream.ssrcs.push_back(kSsrcY);
   EXPECT_TRUE(receive_channel_->AddRecvStream(stream));
   EXPECT_DOUBLE_EQ(1, GetRecvStream(kSsrcY).gain());
-  EXPECT_TRUE(channel_->SetOutputVolume(kSsrcY, 3));
+  EXPECT_TRUE(receive_channel_->SetOutputVolume(kSsrcY, 3));
   EXPECT_DOUBLE_EQ(3, GetRecvStream(kSsrcY).gain());
 }
 
@@ -3262,30 +3219,30 @@ TEST_P(WebRtcVoiceEngineTestFake, SetOutputVolumeUnsignaledRecvStream) {
   EXPECT_TRUE(SetupChannel());
 
   // Spawn an unsignaled stream by sending a packet - gain should be 1.
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
   EXPECT_DOUBLE_EQ(1, GetRecvStream(kSsrc1).gain());
 
   // Should remember the volume "2" which will be set on new unsignaled streams,
   // and also set the gain to 2 on existing unsignaled streams.
-  EXPECT_TRUE(channel_->SetDefaultOutputVolume(2));
+  EXPECT_TRUE(receive_channel_->SetDefaultOutputVolume(2));
   EXPECT_DOUBLE_EQ(2, GetRecvStream(kSsrc1).gain());
 
   // Spawn an unsignaled stream by sending a packet - gain should be 2.
-  unsigned char pcmuFrame2[sizeof(kPcmuFrame)];
+  uint8_t pcmuFrame2[sizeof(kPcmuFrame)];
   memcpy(pcmuFrame2, kPcmuFrame, sizeof(kPcmuFrame));
-  rtc::SetBE32(&pcmuFrame2[8], kSsrcX);
-  DeliverPacket(pcmuFrame2, sizeof(pcmuFrame2));
+  SetBE32(std::span<uint8_t>(&pcmuFrame2[8], 4), kSsrcX);
+  DeliverPacket(pcmuFrame2);
   EXPECT_DOUBLE_EQ(2, GetRecvStream(kSsrcX).gain());
 
   // Setting gain for all unsignaled streams.
-  EXPECT_TRUE(channel_->SetDefaultOutputVolume(3));
+  EXPECT_TRUE(receive_channel_->SetDefaultOutputVolume(3));
   if (kMaxUnsignaledRecvStreams > 1) {
     EXPECT_DOUBLE_EQ(3, GetRecvStream(kSsrc1).gain());
   }
   EXPECT_DOUBLE_EQ(3, GetRecvStream(kSsrcX).gain());
 
   // Setting gain on an individual stream affects only that.
-  EXPECT_TRUE(channel_->SetOutputVolume(kSsrcX, 4));
+  EXPECT_TRUE(receive_channel_->SetOutputVolume(kSsrcX, 4));
   if (kMaxUnsignaledRecvStreams > 1) {
     EXPECT_DOUBLE_EQ(3, GetRecvStream(kSsrc1).gain());
   }
@@ -3298,7 +3255,7 @@ TEST_P(WebRtcVoiceEngineTestFake, BaseMinimumPlayoutDelayMs) {
   EXPECT_FALSE(
       receive_channel_->GetBaseMinimumPlayoutDelayMs(kSsrcY).has_value());
 
-  cricket::StreamParams stream;
+  StreamParams stream;
   stream.ssrcs.push_back(kSsrcY);
   EXPECT_TRUE(receive_channel_->AddRecvStream(stream));
   EXPECT_EQ(0, GetRecvStream(kSsrcY).base_mininum_playout_delay_ms());
@@ -3312,7 +3269,7 @@ TEST_P(WebRtcVoiceEngineTestFake,
   EXPECT_TRUE(SetupChannel());
 
   // Spawn an unsignaled stream by sending a packet - delay should be 0.
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
   EXPECT_EQ(
       0, receive_channel_->GetBaseMinimumPlayoutDelayMs(kSsrc1).value_or(-1));
   // Check that it doesn't provide default values for unknown ssrc.
@@ -3333,10 +3290,10 @@ TEST_P(WebRtcVoiceEngineTestFake,
       receive_channel_->GetBaseMinimumPlayoutDelayMs(kSsrcY).has_value());
 
   // Spawn an unsignaled stream by sending a packet - delay should be 100.
-  unsigned char pcmuFrame2[sizeof(kPcmuFrame)];
+  uint8_t pcmuFrame2[sizeof(kPcmuFrame)];
   memcpy(pcmuFrame2, kPcmuFrame, sizeof(kPcmuFrame));
-  rtc::SetBE32(&pcmuFrame2[8], kSsrcX);
-  DeliverPacket(pcmuFrame2, sizeof(pcmuFrame2));
+  SetBE32(std::span<uint8_t>(&pcmuFrame2[8], 4), kSsrcX);
+  DeliverPacket(pcmuFrame2);
   EXPECT_EQ(
       100, receive_channel_->GetBaseMinimumPlayoutDelayMs(kSsrcX).value_or(-1));
 
@@ -3371,7 +3328,7 @@ TEST_P(WebRtcVoiceEngineTestFake, SetsSyncGroupFromStreamId) {
   const std::string kStreamId = "AvSyncLabel";
 
   EXPECT_TRUE(SetupSendStream());
-  cricket::StreamParams sp = cricket::StreamParams::CreateLegacy(kAudioSsrc);
+  StreamParams sp = StreamParams::CreateLegacy(kAudioSsrc);
   sp.set_stream_ids({kStreamId});
   // Creating two channels to make sure that sync label is set properly for both
   // the default voice channel and following ones.
@@ -3388,6 +3345,27 @@ TEST_P(WebRtcVoiceEngineTestFake, SetsSyncGroupFromStreamId) {
       << "SyncGroup should be set based on stream id";
 }
 
+// Enabling Sframe before a send stream is added is propagated to the stream
+// config at construction.
+TEST_P(WebRtcVoiceEngineTestFake, EnableSframePropagatesToSendStreamConfig) {
+  ASSERT_TRUE(SetupChannel());
+  send_channel_->EnableSframe();
+
+  ASSERT_TRUE(send_channel_->AddSendStream(StreamParams::CreateLegacy(kSsrcX)));
+
+  EXPECT_TRUE(GetSendStreamConfig(kSsrcX).sframe_options.required);
+}
+
+// Enabling Sframe on an existing send stream reconfigures it in place.
+TEST_P(WebRtcVoiceEngineTestFake, EnableSframeReconfiguresExistingSendStream) {
+  ASSERT_TRUE(SetupSendStream());
+  ASSERT_FALSE(GetSendStreamConfig(kSsrcX).sframe_options.required);
+
+  send_channel_->EnableSframe();
+
+  EXPECT_TRUE(GetSendStreamConfig(kSsrcX).sframe_options.required);
+}
+
 // TODO(solenberg): Remove, once recv streams are configured through Call.
 //                  (This is then covered by TestSetRecvRtpHeaderExtensions.)
 TEST_P(WebRtcVoiceEngineTestFake, ConfiguresAudioReceiveStreamRtpExtensions) {
@@ -3398,37 +3376,44 @@ TEST_P(WebRtcVoiceEngineTestFake, ConfiguresAudioReceiveStreamRtpExtensions) {
   ssrcs.push_back(224);
 
   EXPECT_TRUE(SetupSendStream());
-  SetSendParameters(send_parameters_);
+  SetSenderParameters(send_parameters_);
   for (uint32_t ssrc : ssrcs) {
-    EXPECT_TRUE(receive_channel_->AddRecvStream(
-        cricket::StreamParams::CreateLegacy(ssrc)));
+    EXPECT_TRUE(
+        receive_channel_->AddRecvStream(StreamParams::CreateLegacy(ssrc)));
   }
 
   EXPECT_EQ(2u, call_.GetAudioReceiveStreams().size());
   for (uint32_t ssrc : ssrcs) {
     EXPECT_THAT(
-        receive_channel_->GetRtpReceiveParameters(ssrc).header_extensions,
+        receive_channel_->GetRtpReceiverParameters(ssrc).header_extensions,
         IsEmpty());
   }
 
   // Set up receive extensions.
-  const std::vector<webrtc::RtpExtension> header_extensions =
-      GetDefaultEnabledRtpHeaderExtensions(*engine_);
-  cricket::AudioRecvParameters recv_parameters;
+  const auto header_extensions_caps =
+      GetDefaultEnabledRtpHeaderCapabilities(*engine_,
+                                             /* field_trials= */ nullptr);
+  std::vector<RtpExtension> header_extensions;
+  for (const auto& cap : header_extensions_caps) {
+    header_extensions.emplace_back(
+        cap.uri, cap.preferred_id.value_or(RtpHeaderExtensionId::NotSet()),
+        cap.preferred_encrypt);
+  }
+  AudioReceiverParameters recv_parameters;
   recv_parameters.extensions = header_extensions;
-  channel_->SetRecvParameters(recv_parameters);
+  receive_channel_->SetReceiverParameters(recv_parameters);
   EXPECT_EQ(2u, call_.GetAudioReceiveStreams().size());
   for (uint32_t ssrc : ssrcs) {
     EXPECT_THAT(
-        receive_channel_->GetRtpReceiveParameters(ssrc).header_extensions,
+        receive_channel_->GetRtpReceiverParameters(ssrc).header_extensions,
         testing::UnorderedElementsAreArray(header_extensions));
   }
 
   // Disable receive extensions.
-  channel_->SetRecvParameters(cricket::AudioRecvParameters());
+  receive_channel_->SetReceiverParameters(AudioReceiverParameters());
   for (uint32_t ssrc : ssrcs) {
     EXPECT_THAT(
-        receive_channel_->GetRtpReceiveParameters(ssrc).header_extensions,
+        receive_channel_->GetRtpReceiverParameters(ssrc).header_extensions,
         IsEmpty());
   }
 }
@@ -3436,58 +3421,28 @@ TEST_P(WebRtcVoiceEngineTestFake, ConfiguresAudioReceiveStreamRtpExtensions) {
 TEST_P(WebRtcVoiceEngineTestFake, DeliverAudioPacket_Call) {
   // Test that packets are forwarded to the Call when configured accordingly.
   const uint32_t kAudioSsrc = 1;
-  rtc::CopyOnWriteBuffer kPcmuPacket(kPcmuFrame, sizeof(kPcmuFrame));
-  static const unsigned char kRtcp[] = {
+  CopyOnWriteBuffer kPcmuPacket(kPcmuFrame);
+  static const uint8_t kRtcp[] = {
       0x80, 0xc9, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
       0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-  rtc::CopyOnWriteBuffer kRtcpPacket(kRtcp, sizeof(kRtcp));
+  CopyOnWriteBuffer kRtcpPacket(kRtcp);
 
   EXPECT_TRUE(SetupSendStream());
-  cricket::WebRtcVoiceMediaChannel* media_channel =
-      static_cast<cricket::WebRtcVoiceMediaChannel*>(channel_);
-  SetSendParameters(send_parameters_);
-  EXPECT_TRUE(media_channel->AddRecvStream(
-      cricket::StreamParams::CreateLegacy(kAudioSsrc)));
+  VoiceMediaReceiveChannelInterface* media_channel = ReceiveImpl();
+  SetSenderParameters(send_parameters_);
+  EXPECT_TRUE(
+      media_channel->AddRecvStream(StreamParams::CreateLegacy(kAudioSsrc)));
 
   EXPECT_EQ(1u, call_.GetAudioReceiveStreams().size());
-  const cricket::FakeAudioReceiveStream* s =
-      call_.GetAudioReceiveStream(kAudioSsrc);
+  const FakeAudioReceiveStream* s = call_.GetAudioReceiveStream(kAudioSsrc);
   EXPECT_EQ(0, s->received_packets());
-  webrtc::RtpPacketReceived parsed_packet;
+  RtpPacketReceived parsed_packet;
   RTC_CHECK(parsed_packet.Parse(kPcmuPacket));
   receive_channel_->OnPacketReceived(parsed_packet);
-  rtc::Thread::Current()->ProcessMessages(0);
+  run_loop_.Flush();
 
   EXPECT_EQ(1, s->received_packets());
-}
-
-// All receive channels should be associated with the first send channel,
-// since they do not send RTCP SR.
-TEST_P(WebRtcVoiceEngineTestFake, AssociateFirstSendChannel_SendCreatedFirst) {
-  EXPECT_TRUE(SetupSendStream());
-  EXPECT_TRUE(AddRecvStream(kSsrcY));
-  EXPECT_EQ(kSsrcX, GetRecvStreamConfig(kSsrcY).rtp.local_ssrc);
-  EXPECT_TRUE(send_channel_->AddSendStream(
-      cricket::StreamParams::CreateLegacy(kSsrcZ)));
-  EXPECT_EQ(kSsrcX, GetRecvStreamConfig(kSsrcY).rtp.local_ssrc);
-  EXPECT_TRUE(AddRecvStream(kSsrcW));
-  EXPECT_EQ(kSsrcX, GetRecvStreamConfig(kSsrcW).rtp.local_ssrc);
-}
-
-TEST_P(WebRtcVoiceEngineTestFake, AssociateFirstSendChannel_RecvCreatedFirst) {
-  EXPECT_TRUE(SetupRecvStream());
-  EXPECT_EQ(0xFA17FA17u, GetRecvStreamConfig(kSsrcX).rtp.local_ssrc);
-  EXPECT_TRUE(send_channel_->AddSendStream(
-      cricket::StreamParams::CreateLegacy(kSsrcY)));
-  EXPECT_EQ(kSsrcY, GetRecvStreamConfig(kSsrcX).rtp.local_ssrc);
-  EXPECT_TRUE(AddRecvStream(kSsrcZ));
-  EXPECT_EQ(kSsrcY, GetRecvStreamConfig(kSsrcZ).rtp.local_ssrc);
-  EXPECT_TRUE(send_channel_->AddSendStream(
-      cricket::StreamParams::CreateLegacy(kSsrcW)));
-
-  EXPECT_EQ(kSsrcY, GetRecvStreamConfig(kSsrcX).rtp.local_ssrc);
-  EXPECT_EQ(kSsrcY, GetRecvStreamConfig(kSsrcZ).rtp.local_ssrc);
 }
 
 TEST_P(WebRtcVoiceEngineTestFake, SetRawAudioSink) {
@@ -3496,16 +3451,16 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRawAudioSink) {
   std::unique_ptr<FakeAudioSink> fake_sink_2(new FakeAudioSink());
 
   // Setting the sink before a recv stream exists should do nothing.
-  channel_->SetRawAudioSink(kSsrcX, std::move(fake_sink_1));
+  receive_channel_->SetRawAudioSink(kSsrcX, std::move(fake_sink_1));
   EXPECT_TRUE(AddRecvStream(kSsrcX));
   EXPECT_EQ(nullptr, GetRecvStream(kSsrcX).sink());
 
   // Now try actually setting the sink.
-  channel_->SetRawAudioSink(kSsrcX, std::move(fake_sink_2));
+  receive_channel_->SetRawAudioSink(kSsrcX, std::move(fake_sink_2));
   EXPECT_NE(nullptr, GetRecvStream(kSsrcX).sink());
 
   // Now try resetting it.
-  channel_->SetRawAudioSink(kSsrcX, nullptr);
+  receive_channel_->SetRawAudioSink(kSsrcX, nullptr);
   EXPECT_EQ(nullptr, GetRecvStream(kSsrcX).sink());
 }
 
@@ -3517,53 +3472,53 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRawAudioSinkUnsignaledRecvStream) {
   std::unique_ptr<FakeAudioSink> fake_sink_4(new FakeAudioSink());
 
   // Should be able to set a default sink even when no stream exists.
-  channel_->SetDefaultRawAudioSink(std::move(fake_sink_1));
+  receive_channel_->SetDefaultRawAudioSink(std::move(fake_sink_1));
 
   // Spawn an unsignaled stream by sending a packet - it should be assigned the
   // default sink.
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
   EXPECT_NE(nullptr, GetRecvStream(kSsrc1).sink());
 
   // Try resetting the default sink.
-  channel_->SetDefaultRawAudioSink(nullptr);
+  receive_channel_->SetDefaultRawAudioSink(nullptr);
   EXPECT_EQ(nullptr, GetRecvStream(kSsrc1).sink());
 
   // Try setting the default sink while the default stream exists.
-  channel_->SetDefaultRawAudioSink(std::move(fake_sink_2));
+  receive_channel_->SetDefaultRawAudioSink(std::move(fake_sink_2));
   EXPECT_NE(nullptr, GetRecvStream(kSsrc1).sink());
 
   // If we remove and add a default stream, it should get the same sink.
   EXPECT_TRUE(receive_channel_->RemoveRecvStream(kSsrc1));
-  DeliverPacket(kPcmuFrame, sizeof(kPcmuFrame));
+  DeliverPacket(kPcmuFrame);
   EXPECT_NE(nullptr, GetRecvStream(kSsrc1).sink());
 
   // Spawn another unsignaled stream - it should be assigned the default sink
   // and the previous unsignaled stream should lose it.
-  unsigned char pcmuFrame2[sizeof(kPcmuFrame)];
+  uint8_t pcmuFrame2[sizeof(kPcmuFrame)];
   memcpy(pcmuFrame2, kPcmuFrame, sizeof(kPcmuFrame));
-  rtc::SetBE32(&pcmuFrame2[8], kSsrcX);
-  DeliverPacket(pcmuFrame2, sizeof(pcmuFrame2));
+  SetBE32(std::span<uint8_t>(&pcmuFrame2[8], 4), kSsrcX);
+  DeliverPacket(pcmuFrame2);
   if (kMaxUnsignaledRecvStreams > 1) {
     EXPECT_EQ(nullptr, GetRecvStream(kSsrc1).sink());
   }
   EXPECT_NE(nullptr, GetRecvStream(kSsrcX).sink());
 
   // Reset the default sink - the second unsignaled stream should lose it.
-  channel_->SetDefaultRawAudioSink(nullptr);
+  receive_channel_->SetDefaultRawAudioSink(nullptr);
   if (kMaxUnsignaledRecvStreams > 1) {
     EXPECT_EQ(nullptr, GetRecvStream(kSsrc1).sink());
   }
   EXPECT_EQ(nullptr, GetRecvStream(kSsrcX).sink());
 
   // Try setting the default sink while two streams exists.
-  channel_->SetDefaultRawAudioSink(std::move(fake_sink_3));
+  receive_channel_->SetDefaultRawAudioSink(std::move(fake_sink_3));
   if (kMaxUnsignaledRecvStreams > 1) {
     EXPECT_EQ(nullptr, GetRecvStream(kSsrc1).sink());
   }
   EXPECT_NE(nullptr, GetRecvStream(kSsrcX).sink());
 
   // Try setting the sink for the first unsignaled stream using its known SSRC.
-  channel_->SetRawAudioSink(kSsrc1, std::move(fake_sink_4));
+  receive_channel_->SetRawAudioSink(kSsrc1, std::move(fake_sink_4));
   if (kMaxUnsignaledRecvStreams > 1) {
     EXPECT_NE(nullptr, GetRecvStream(kSsrc1).sink());
   }
@@ -3578,140 +3533,141 @@ TEST_P(WebRtcVoiceEngineTestFake, SetRawAudioSinkUnsignaledRecvStream) {
 TEST_P(WebRtcVoiceEngineTestFake, OnReadyToSendSignalsNetworkState) {
   EXPECT_TRUE(SetupChannel());
 
-  EXPECT_EQ(webrtc::kNetworkUp,
-            call_.GetNetworkState(webrtc::MediaType::AUDIO));
-  EXPECT_EQ(webrtc::kNetworkUp,
-            call_.GetNetworkState(webrtc::MediaType::VIDEO));
+  EXPECT_EQ(kNetworkUp, call_.GetNetworkState(MediaType::AUDIO));
+  EXPECT_EQ(kNetworkUp, call_.GetNetworkState(MediaType::VIDEO));
 
   send_channel_->OnReadyToSend(false);
-  EXPECT_EQ(webrtc::kNetworkDown,
-            call_.GetNetworkState(webrtc::MediaType::AUDIO));
-  EXPECT_EQ(webrtc::kNetworkUp,
-            call_.GetNetworkState(webrtc::MediaType::VIDEO));
+  EXPECT_EQ(kNetworkDown, call_.GetNetworkState(MediaType::AUDIO));
+  EXPECT_EQ(kNetworkUp, call_.GetNetworkState(MediaType::VIDEO));
 
   send_channel_->OnReadyToSend(true);
-  EXPECT_EQ(webrtc::kNetworkUp,
-            call_.GetNetworkState(webrtc::MediaType::AUDIO));
-  EXPECT_EQ(webrtc::kNetworkUp,
-            call_.GetNetworkState(webrtc::MediaType::VIDEO));
+  EXPECT_EQ(kNetworkUp, call_.GetNetworkState(MediaType::AUDIO));
+  EXPECT_EQ(kNetworkUp, call_.GetNetworkState(MediaType::VIDEO));
+}
+
+// Test that when an unsignaled stream is promoted to a signaled stream,
+// its ProxySink doesn't hold a dangling raw pointer if the default sink
+// is subsequently destroyed.
+TEST_P(WebRtcVoiceEngineTestFake,
+       ProxySinkSurvivesUnsignaledToSignaledPromotion) {
+  EXPECT_TRUE(SetupChannel());
+  std::unique_ptr<FakeAudioSink> fake_sink(new FakeAudioSink());
+
+  // Set the default sink.
+  receive_channel_->SetDefaultRawAudioSink(std::move(fake_sink));
+
+  // Deliver an RTP packet to create an unsignaled stream.
+  DeliverPacket(kPcmuFrame);
+  const AudioSinkInterface* proxy_sink = GetRecvStream(kSsrc1).sink();
+  EXPECT_NE(nullptr, proxy_sink);
+
+  // Promote the unsignaled stream to a signaled stream.
+  StreamParams sp = StreamParams::CreateLegacy(kSsrc1);
+  EXPECT_TRUE(receive_channel_->AddRecvStream(sp));
+
+  // The proxy sink should be removed from the stream upon promotion.
+  EXPECT_EQ(nullptr, GetRecvStream(kSsrc1).sink());
+
+  // Destroy the original sink by passing nullptr.
+  receive_channel_->SetDefaultRawAudioSink(nullptr);
+
+  // Note: calling proxy_sink->OnData would crash here if the proxy_sink
+  // would still be attached to the stream and hold a dangling pointer to
+  // default_sink_. But we've verified that it's detached, so that won't happen.
 }
 
 // Test that playout is still started after changing parameters
 TEST_P(WebRtcVoiceEngineTestFake, PreservePlayoutWhenRecreateRecvStream) {
   SetupRecvStream();
-  channel_->SetPlayout(true);
+  receive_channel_->SetReceive(true);
   EXPECT_TRUE(GetRecvStream(kSsrcX).started());
 
   // Changing RTP header extensions will recreate the
   // AudioReceiveStreamInterface.
-  cricket::AudioRecvParameters parameters;
+  AudioReceiverParameters parameters;
   parameters.extensions.push_back(
-      webrtc::RtpExtension(webrtc::RtpExtension::kAudioLevelUri, 12));
-  channel_->SetRecvParameters(parameters);
+      RtpExtension(RtpExtension::kAudioLevelUri, RtpHeaderExtensionId(12)));
+  receive_channel_->SetReceiverParameters(parameters);
 
   EXPECT_TRUE(GetRecvStream(kSsrcX).started());
 }
 
-// Tests when GetSources is called with non-existing ssrc, it will return an
-// empty list of RtpSource without crashing.
-TEST_P(WebRtcVoiceEngineTestFake, GetSourcesWithNonExistingSsrc) {
-  // Setup an recv stream with `kSsrcX`.
-  SetupRecvStream();
-  cricket::WebRtcVoiceMediaChannel* media_channel =
-      static_cast<cricket::WebRtcVoiceMediaChannel*>(channel_);
-  // Call GetSources with `kSsrcY` which doesn't exist.
-  std::vector<webrtc::RtpSource> sources = media_channel->GetSources(kSsrcY);
-  EXPECT_EQ(0u, sources.size());
-}
-
 // Tests that the library initializes and shuts down properly.
 TEST(WebRtcVoiceEngineTest, StartupShutdown) {
-  rtc::AutoThread main_thread;
+  test::RunLoop run_loop;
   for (bool use_null_apm : {false, true}) {
     // If the VoiceEngine wants to gather available codecs early, that's fine
     // but we never want it to create a decoder at this stage.
-    std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory =
-        webrtc::CreateDefaultTaskQueueFactory();
-    rtc::scoped_refptr<webrtc::test::MockAudioDeviceModule> adm =
-        webrtc::test::MockAudioDeviceModule::CreateNice();
-    rtc::scoped_refptr<webrtc::AudioProcessing> apm =
-        use_null_apm ? nullptr : webrtc::AudioProcessingBuilder().Create();
-    webrtc::FieldTrialBasedConfig field_trials;
-    cricket::WebRtcVoiceEngine engine(
-        task_queue_factory.get(), adm.get(),
-        webrtc::MockAudioEncoderFactory::CreateUnusedFactory(),
-        webrtc::MockAudioDecoderFactory::CreateUnusedFactory(), nullptr, apm,
-        nullptr, field_trials);
-    engine.Init();
-    webrtc::RtcEventLogNull event_log;
-    webrtc::Call::Config call_config(&event_log);
-    call_config.trials = &field_trials;
-    call_config.task_queue_factory = task_queue_factory.get();
-    auto call = absl::WrapUnique(webrtc::Call::Create(call_config));
-    cricket::VoiceMediaChannel* channel = engine.CreateMediaChannel(
-        cricket::MediaChannel::Role::kBoth, call.get(), cricket::MediaConfig(),
-        cricket::AudioOptions(), webrtc::CryptoOptions(),
-        webrtc::AudioCodecPairId::Create());
-    EXPECT_TRUE(channel != nullptr);
-    delete channel;
+    Environment env = CreateTestEnvironment();
+    scoped_refptr<test::MockAudioDeviceModule> adm =
+        test::MockAudioDeviceModule::CreateNice();
+    scoped_refptr<AudioProcessing> apm =
+        use_null_apm ? nullptr : BuiltinAudioProcessingBuilder().Build(env);
+    WebRtcVoiceEngine engine(
+        env, adm, MockAudioEncoderFactory::CreateUnusedFactory(),
+        MockAudioDecoderFactory::CreateUnusedFactory(), nullptr, apm, nullptr);
+    AutoInitTerminate init_term(engine);
+    std::unique_ptr<Call> call =
+        Call::Create(CallConfig::CreateSingleThreaded(env));
+    std::unique_ptr<VoiceMediaSendChannelInterface> send_channel =
+        engine.CreateSendChannel(env, call.get(), MediaConfig(), AudioOptions(),
+                                 CryptoOptions());
+    EXPECT_TRUE(send_channel);
+    std::unique_ptr<VoiceMediaReceiveChannelInterface> receive_channel =
+        engine.CreateReceiveChannel(
+            env, call.get(), MediaConfig(), AudioOptions(), CryptoOptions(),
+            nullptr, [](uint32_t, const RtpPacketInfos&, Timestamp) {});
+    EXPECT_TRUE(receive_channel);
   }
 }
 
 // Tests that reference counting on the external ADM is correct.
 TEST(WebRtcVoiceEngineTest, StartupShutdownWithExternalADM) {
-  rtc::AutoThread main_thread;
+  test::RunLoop run_loop;
   for (bool use_null_apm : {false, true}) {
-    std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory =
-        webrtc::CreateDefaultTaskQueueFactory();
-    auto adm = rtc::make_ref_counted<
-        ::testing::NiceMock<webrtc::test::MockAudioDeviceModule>>();
+    Environment env = CreateTestEnvironment();
+    auto adm =
+        make_ref_counted<::testing::NiceMock<test::MockAudioDeviceModule>>();
     {
-      rtc::scoped_refptr<webrtc::AudioProcessing> apm =
-          use_null_apm ? nullptr : webrtc::AudioProcessingBuilder().Create();
-      webrtc::FieldTrialBasedConfig field_trials;
-      cricket::WebRtcVoiceEngine engine(
-          task_queue_factory.get(), adm.get(),
-          webrtc::MockAudioEncoderFactory::CreateUnusedFactory(),
-          webrtc::MockAudioDecoderFactory::CreateUnusedFactory(), nullptr, apm,
-          nullptr, field_trials);
-      engine.Init();
-      webrtc::RtcEventLogNull event_log;
-      webrtc::Call::Config call_config(&event_log);
-      call_config.trials = &field_trials;
-      call_config.task_queue_factory = task_queue_factory.get();
-      auto call = absl::WrapUnique(webrtc::Call::Create(call_config));
-      cricket::VoiceMediaChannel* channel = engine.CreateMediaChannel(
-          cricket::MediaChannel::Role::kBoth, call.get(),
-          cricket::MediaConfig(), cricket::AudioOptions(),
-          webrtc::CryptoOptions(), webrtc::AudioCodecPairId::Create());
-      EXPECT_TRUE(channel != nullptr);
-      delete channel;
+      scoped_refptr<AudioProcessing> apm =
+          use_null_apm ? nullptr : BuiltinAudioProcessingBuilder().Build(env);
+      WebRtcVoiceEngine engine(env, adm,
+                               MockAudioEncoderFactory::CreateUnusedFactory(),
+                               MockAudioDecoderFactory::CreateUnusedFactory(),
+                               nullptr, apm, nullptr);
+      AutoInitTerminate init_term(engine);
+      std::unique_ptr<Call> call =
+          Call::Create(CallConfig::CreateSingleThreaded(env));
+      std::unique_ptr<VoiceMediaSendChannelInterface> send_channel =
+          engine.CreateSendChannel(env, call.get(), MediaConfig(),
+                                   AudioOptions(), CryptoOptions());
+      EXPECT_TRUE(send_channel);
+      std::unique_ptr<VoiceMediaReceiveChannelInterface> receive_channel =
+          engine.CreateReceiveChannel(
+              env, call.get(), MediaConfig(), AudioOptions(), CryptoOptions(),
+              nullptr, [](uint32_t, const RtpPacketInfos&, Timestamp) {});
+      EXPECT_TRUE(receive_channel);
     }
     // The engine/channel should have dropped their references.
-    EXPECT_EQ(adm.release()->Release(),
-              rtc::RefCountReleaseStatus::kDroppedLastRef);
+    EXPECT_EQ(adm.release()->Release(), RefCountReleaseStatus::kDroppedLastRef);
   }
 }
 
 // Verify the payload id of common audio codecs, including CN and G722.
 TEST(WebRtcVoiceEngineTest, HasCorrectPayloadTypeMapping) {
+  Environment env = CreateTestEnvironment();
   for (bool use_null_apm : {false, true}) {
-    std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory =
-        webrtc::CreateDefaultTaskQueueFactory();
     // TODO(ossu): Why are the payload types of codecs with non-static payload
     // type assignments checked here? It shouldn't really matter.
-    rtc::scoped_refptr<webrtc::test::MockAudioDeviceModule> adm =
-        webrtc::test::MockAudioDeviceModule::CreateNice();
-    rtc::scoped_refptr<webrtc::AudioProcessing> apm =
-        use_null_apm ? nullptr : webrtc::AudioProcessingBuilder().Create();
-    webrtc::FieldTrialBasedConfig field_trials;
-    cricket::WebRtcVoiceEngine engine(
-        task_queue_factory.get(), adm.get(),
-        webrtc::MockAudioEncoderFactory::CreateUnusedFactory(),
-        webrtc::MockAudioDecoderFactory::CreateUnusedFactory(), nullptr, apm,
-        nullptr, field_trials);
-    engine.Init();
-    for (const cricket::AudioCodec& codec : engine.send_codecs()) {
+    scoped_refptr<test::MockAudioDeviceModule> adm =
+        test::MockAudioDeviceModule::CreateNice();
+    scoped_refptr<AudioProcessing> apm =
+        use_null_apm ? nullptr : BuiltinAudioProcessingBuilder().Build(env);
+    WebRtcVoiceEngine engine(
+        env, adm, MockAudioEncoderFactory::CreateUnusedFactory(),
+        MockAudioDecoderFactory::CreateUnusedFactory(), nullptr, apm, nullptr);
+    AutoInitTerminate init_term(engine);
+    for (const Codec& codec : engine.LegacySendCodecs()) {
       auto is_codec = [&codec](const char* name, int clockrate = 0) {
         return absl::EqualsIgnoreCase(codec.name, name) &&
                (clockrate == 0 || codec.clockrate == clockrate);
@@ -3746,183 +3702,150 @@ TEST(WebRtcVoiceEngineTest, HasCorrectPayloadTypeMapping) {
 
 // Tests that VoE supports at least 32 channels
 TEST(WebRtcVoiceEngineTest, Has32Channels) {
-  rtc::AutoThread main_thread;
+  test::RunLoop run_loop;
   for (bool use_null_apm : {false, true}) {
-    std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory =
-        webrtc::CreateDefaultTaskQueueFactory();
-    rtc::scoped_refptr<webrtc::test::MockAudioDeviceModule> adm =
-        webrtc::test::MockAudioDeviceModule::CreateNice();
-    rtc::scoped_refptr<webrtc::AudioProcessing> apm =
-        use_null_apm ? nullptr : webrtc::AudioProcessingBuilder().Create();
-    webrtc::FieldTrialBasedConfig field_trials;
-    cricket::WebRtcVoiceEngine engine(
-        task_queue_factory.get(), adm.get(),
-        webrtc::MockAudioEncoderFactory::CreateUnusedFactory(),
-        webrtc::MockAudioDecoderFactory::CreateUnusedFactory(), nullptr, apm,
-        nullptr, field_trials);
-    engine.Init();
-    webrtc::RtcEventLogNull event_log;
-    webrtc::Call::Config call_config(&event_log);
-    call_config.trials = &field_trials;
-    call_config.task_queue_factory = task_queue_factory.get();
-    auto call = absl::WrapUnique(webrtc::Call::Create(call_config));
+    Environment env = CreateTestEnvironment();
+    scoped_refptr<test::MockAudioDeviceModule> adm =
+        test::MockAudioDeviceModule::CreateNice();
+    scoped_refptr<AudioProcessing> apm =
+        use_null_apm ? nullptr : BuiltinAudioProcessingBuilder().Build(env);
+    WebRtcVoiceEngine engine(
+        env, adm, MockAudioEncoderFactory::CreateUnusedFactory(),
+        MockAudioDecoderFactory::CreateUnusedFactory(), nullptr, apm, nullptr);
+    AutoInitTerminate init_term(engine);
+    std::unique_ptr<Call> call =
+        Call::Create(CallConfig::CreateSingleThreaded(env));
 
-    cricket::VoiceMediaChannel* channels[32];
-    size_t num_channels = 0;
-    while (num_channels < arraysize(channels)) {
-      cricket::VoiceMediaChannel* channel = engine.CreateMediaChannel(
-          cricket::MediaChannel::Role::kBoth, call.get(),
-          cricket::MediaConfig(), cricket::AudioOptions(),
-          webrtc::CryptoOptions(), webrtc::AudioCodecPairId::Create());
+    std::vector<std::unique_ptr<VoiceMediaSendChannelInterface>> channels;
+    while (channels.size() < 32) {
+      std::unique_ptr<VoiceMediaSendChannelInterface> channel =
+          engine.CreateSendChannel(env, call.get(), MediaConfig(),
+                                   AudioOptions(), CryptoOptions());
       if (!channel)
         break;
-      channels[num_channels++] = channel;
+      channels.emplace_back(std::move(channel));
     }
 
-    size_t expected = arraysize(channels);
-    EXPECT_EQ(expected, num_channels);
-
-    while (num_channels > 0) {
-      delete channels[--num_channels];
-    }
+    EXPECT_EQ(channels.size(), 32u);
   }
 }
 
 // Test that we set our preferred codecs properly.
 TEST(WebRtcVoiceEngineTest, SetRecvCodecs) {
-  rtc::AutoThread main_thread;
+  test::RunLoop run_loop;
   for (bool use_null_apm : {false, true}) {
-    std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory =
-        webrtc::CreateDefaultTaskQueueFactory();
+    Environment env = CreateTestEnvironment();
     // TODO(ossu): I'm not sure of the intent of this test. It's either:
     // - Check that our builtin codecs are usable by Channel.
     // - The codecs provided by the engine is usable by Channel.
     // It does not check that the codecs in the RecvParameters are actually
     // what we sent in - though it's probably reasonable to expect so, if
-    // SetRecvParameters returns true.
+    // SetReceiverParameters returns true.
     // I think it will become clear once audio decoder injection is completed.
-    rtc::scoped_refptr<webrtc::test::MockAudioDeviceModule> adm =
-        webrtc::test::MockAudioDeviceModule::CreateNice();
-    rtc::scoped_refptr<webrtc::AudioProcessing> apm =
-        use_null_apm ? nullptr : webrtc::AudioProcessingBuilder().Create();
-    webrtc::FieldTrialBasedConfig field_trials;
-    cricket::WebRtcVoiceEngine engine(
-        task_queue_factory.get(), adm.get(),
-        webrtc::MockAudioEncoderFactory::CreateUnusedFactory(),
-        webrtc::CreateBuiltinAudioDecoderFactory(), nullptr, apm, nullptr,
-        field_trials);
-    engine.Init();
-    webrtc::RtcEventLogNull event_log;
-    webrtc::Call::Config call_config(&event_log);
-    call_config.trials = &field_trials;
-    call_config.task_queue_factory = task_queue_factory.get();
-    auto call = absl::WrapUnique(webrtc::Call::Create(call_config));
-    cricket::WebRtcVoiceMediaChannel channel(
-        cricket::MediaChannel::Role::kReceive, &engine, cricket::MediaConfig(),
-        cricket::AudioOptions(), webrtc::CryptoOptions(), call.get(),
-        webrtc::AudioCodecPairId::Create());
-    cricket::AudioRecvParameters parameters;
-    parameters.codecs = engine.recv_codecs();
-    EXPECT_TRUE(channel.SetRecvParameters(parameters));
+    scoped_refptr<test::MockAudioDeviceModule> adm =
+        test::MockAudioDeviceModule::CreateNice();
+    scoped_refptr<AudioProcessing> apm =
+        use_null_apm ? nullptr : BuiltinAudioProcessingBuilder().Build(env);
+    WebRtcVoiceEngine engine(
+        env, adm, MockAudioEncoderFactory::CreateUnusedFactory(),
+        CreateBuiltinAudioDecoderFactory(), nullptr, apm, nullptr);
+    AutoInitTerminate init_term(engine);
+    std::unique_ptr<Call> call =
+        Call::Create(CallConfig::CreateSingleThreaded(env));
+    WebRtcVoiceReceiveChannel channel(
+        env, &engine, MediaConfig(), AudioOptions(), CryptoOptions(),
+        call.get(), nullptr, [](uint32_t, const RtpPacketInfos&, Timestamp) {});
+    AudioReceiverParameters parameters;
+    parameters.codecs = ReceiveCodecsWithId(engine);
+    EXPECT_TRUE(channel.SetReceiverParameters(parameters));
   }
 }
 
 TEST(WebRtcVoiceEngineTest, SetRtpSendParametersMaxBitrate) {
-  rtc::AutoThread main_thread;
-  std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory =
-      webrtc::CreateDefaultTaskQueueFactory();
-  rtc::scoped_refptr<webrtc::test::MockAudioDeviceModule> adm =
-      webrtc::test::MockAudioDeviceModule::CreateNice();
-  webrtc::FieldTrialBasedConfig field_trials;
+  test::RunLoop run_loop;
+  Environment env = CreateTestEnvironment();
+  scoped_refptr<test::MockAudioDeviceModule> adm =
+      test::MockAudioDeviceModule::CreateNice();
   FakeAudioSource source;
-  cricket::WebRtcVoiceEngine engine(task_queue_factory.get(), adm.get(),
-                                    webrtc::CreateBuiltinAudioEncoderFactory(),
-                                    webrtc::CreateBuiltinAudioDecoderFactory(),
-                                    nullptr, nullptr, nullptr, field_trials);
-  engine.Init();
-  webrtc::RtcEventLogNull event_log;
-  webrtc::Call::Config call_config(&event_log);
-  call_config.trials = &field_trials;
-  call_config.task_queue_factory = task_queue_factory.get();
+  WebRtcVoiceEngine engine(env, adm, CreateBuiltinAudioEncoderFactory(),
+                           CreateBuiltinAudioDecoderFactory(), nullptr, nullptr,
+                           nullptr);
+  AutoInitTerminate init_term(engine);
+  CallConfig call_config = CallConfig::CreateSingleThreaded(env);
   {
-    webrtc::AudioState::Config config;
-    config.audio_mixer = webrtc::AudioMixerImpl::Create();
-    config.audio_device_module =
-        webrtc::test::MockAudioDeviceModule::CreateNice();
-    call_config.audio_state = webrtc::AudioState::Create(config);
+    AudioState::Config config;
+    config.audio_mixer = AudioMixerImpl::Create();
+    config.audio_device_module = test::MockAudioDeviceModule::CreateNice();
+    call_config.audio_state = AudioState::Create(config);
   }
-  auto call = absl::WrapUnique(webrtc::Call::Create(call_config));
-  cricket::WebRtcVoiceMediaChannel channel(
-      cricket::MediaChannel::Role::kSend, &engine, cricket::MediaConfig(),
-      cricket::AudioOptions(), webrtc::CryptoOptions(), call.get(),
-      webrtc::AudioCodecPairId::Create());
+  std::unique_ptr<Call> call = Call::Create(std::move(call_config));
+  WebRtcVoiceSendChannel channel(env, &engine, MediaConfig(), AudioOptions(),
+                                 CryptoOptions(), call.get());
   {
-    cricket::AudioSendParameters params;
-    params.codecs.push_back(cricket::AudioCodec(1, "opus", 48000, 32000, 2));
-    params.extensions.push_back(webrtc::RtpExtension(
-        webrtc::RtpExtension::kTransportSequenceNumberUri, 1));
-    EXPECT_TRUE(channel.SetSendParameters(params));
+    AudioSenderParameter params;
+    params.codecs.push_back(CreateAudioCodec(1, "opus", 48000, 2));
+    params.extensions.push_back(RtpExtension(
+        RtpExtension::kTransportSequenceNumberUri, RtpHeaderExtensionId(1)));
+    EXPECT_TRUE(channel.SetSenderParameters(params));
   }
   constexpr int kSsrc = 1234;
   {
-    cricket::StreamParams params;
+    StreamParams params;
     params.add_ssrc(kSsrc);
     channel.AddSendStream(params);
   }
   channel.SetAudioSend(kSsrc, true, nullptr, &source);
   channel.SetSend(true);
-  webrtc::RtpParameters params = channel.GetRtpSendParameters(kSsrc);
+  RtpParameters params = channel.GetRtpSendParameters(kSsrc);
   for (int max_bitrate : {-10, -1, 0, 10000}) {
     params.encodings[0].max_bitrate_bps = max_bitrate;
     channel.SetRtpSendParameters(
-        kSsrc, params, [](webrtc::RTCError error) { EXPECT_TRUE(error.ok()); });
+        kSsrc, params, [](RTCError error) { EXPECT_TRUE(error.ok()); });
   }
 }
 
 TEST(WebRtcVoiceEngineTest, CollectRecvCodecs) {
+  Environment env = CreateTestEnvironment();
   for (bool use_null_apm : {false, true}) {
-    std::vector<webrtc::AudioCodecSpec> specs;
-    webrtc::AudioCodecSpec spec1{{"codec1", 48000, 2, {{"param1", "value1"}}},
-                                 {48000, 2, 16000, 10000, 20000}};
+    std::vector<AudioCodecSpec> specs;
+    AudioCodecSpec spec1 = {
+        .format = {"codec1", 48000, 2, {{"param1", "value1"}}},
+        .info = {48000, 2, 16000, 10000, 20000},
+    };
     spec1.info.allow_comfort_noise = false;
     spec1.info.supports_network_adaption = true;
     specs.push_back(spec1);
-    webrtc::AudioCodecSpec spec2{{"codec2", 32000, 1}, {32000, 1, 32000}};
-    spec2.info.allow_comfort_noise = false;
+    AudioCodecSpec spec2 = {
+        .format = {"codec2", 48000, 2, {{"param1", "value1"}}},
+        .info = {48000, 2, 16000, 10000, 20000}};
+    // We do not support 48khz CN.
+    spec2.info.allow_comfort_noise = true;
     specs.push_back(spec2);
-    specs.push_back(webrtc::AudioCodecSpec{
-        {"codec3", 16000, 1, {{"param1", "value1b"}, {"param2", "value2"}}},
-        {16000, 1, 13300}});
-    specs.push_back(
-        webrtc::AudioCodecSpec{{"codec4", 8000, 1}, {8000, 1, 64000}});
-    specs.push_back(
-        webrtc::AudioCodecSpec{{"codec5", 8000, 2}, {8000, 1, 64000}});
+    specs.push_back({.format = {"codec3", 8000, 1}, .info = {8000, 1, 64000}});
+    specs.push_back({.format = {"codec4", 8000, 2}, .info = {8000, 1, 64000}});
 
-    std::unique_ptr<webrtc::TaskQueueFactory> task_queue_factory =
-        webrtc::CreateDefaultTaskQueueFactory();
-    rtc::scoped_refptr<webrtc::MockAudioEncoderFactory> unused_encoder_factory =
-        webrtc::MockAudioEncoderFactory::CreateUnusedFactory();
-    rtc::scoped_refptr<webrtc::MockAudioDecoderFactory> mock_decoder_factory =
-        rtc::make_ref_counted<webrtc::MockAudioDecoderFactory>();
+    scoped_refptr<MockAudioEncoderFactory> unused_encoder_factory =
+        MockAudioEncoderFactory::CreateUnusedFactory();
+    scoped_refptr<MockAudioDecoderFactory> mock_decoder_factory =
+        make_ref_counted<MockAudioDecoderFactory>();
     EXPECT_CALL(*mock_decoder_factory.get(), GetSupportedDecoders())
         .WillOnce(Return(specs));
-    rtc::scoped_refptr<webrtc::test::MockAudioDeviceModule> adm =
-        webrtc::test::MockAudioDeviceModule::CreateNice();
+    scoped_refptr<test::MockAudioDeviceModule> adm =
+        test::MockAudioDeviceModule::CreateNice();
 
-    rtc::scoped_refptr<webrtc::AudioProcessing> apm =
-        use_null_apm ? nullptr : webrtc::AudioProcessingBuilder().Create();
-    webrtc::FieldTrialBasedConfig field_trials;
-    cricket::WebRtcVoiceEngine engine(
-        task_queue_factory.get(), adm.get(), unused_encoder_factory,
-        mock_decoder_factory, nullptr, apm, nullptr, field_trials);
-    engine.Init();
-    auto codecs = engine.recv_codecs();
-    EXPECT_EQ(11u, codecs.size());
+    scoped_refptr<AudioProcessing> apm =
+        use_null_apm ? nullptr : BuiltinAudioProcessingBuilder().Build(env);
+    WebRtcVoiceEngine engine(env, adm, unused_encoder_factory,
+                             mock_decoder_factory, nullptr, apm, nullptr);
+    AutoInitTerminate init_term(engine);
+    auto codecs = engine.LegacyRecvCodecs();
+    EXPECT_EQ(7u, codecs.size());
 
     // Rather than just ASSERTing that there are enough codecs, ensure that we
     // can check the actual values safely, to provide better test results.
-    auto get_codec = [&codecs](size_t index) -> const cricket::AudioCodec& {
-      static const cricket::AudioCodec missing_codec(0, "<missing>", 0, 0, 0);
+    auto get_codec = [&codecs](size_t index) -> const Codec& {
+      static const Codec missing_codec =
+          CreateAudioCodec(0, "<missing>", kDefaultAudioClockRateHz, 0);
       if (codecs.size() > index)
         return codecs[index];
       return missing_codec;
@@ -3938,13 +3861,13 @@ TEST(WebRtcVoiceEngineTest, CollectRecvCodecs) {
 
     // Find the index of a codec, or -1 if not found, so that we can easily
     // check supplementary codecs are ordered after the general codecs.
-    auto find_codec = [&codecs](const webrtc::SdpAudioFormat& format) -> int {
+    auto find_codec = [&codecs](const SdpAudioFormat& format) -> int {
       for (size_t i = 0; i != codecs.size(); ++i) {
-        const cricket::AudioCodec& codec = codecs[i];
+        const Codec& codec = codecs[i];
         if (absl::EqualsIgnoreCase(codec.name, format.name) &&
             codec.clockrate == format.clockrate_hz &&
             codec.channels == format.num_channels) {
-          return rtc::checked_cast<int>(i);
+          return checked_cast<int>(i);
         }
       }
       return -1;
@@ -3955,11 +3878,100 @@ TEST(WebRtcVoiceEngineTest, CollectRecvCodecs) {
     // unsigned and, thus, failed for -1.
     const int num_specs = static_cast<int>(specs.size());
     EXPECT_GE(find_codec({"cn", 8000, 1}), num_specs);
-    EXPECT_GE(find_codec({"cn", 16000, 1}), num_specs);
+    EXPECT_EQ(find_codec({"cn", 16000, 1}), -1);
     EXPECT_EQ(find_codec({"cn", 32000, 1}), -1);
+    EXPECT_EQ(find_codec({"cn", 48000, 1}), -1);
     EXPECT_GE(find_codec({"telephone-event", 8000, 1}), num_specs);
-    EXPECT_GE(find_codec({"telephone-event", 16000, 1}), num_specs);
-    EXPECT_GE(find_codec({"telephone-event", 32000, 1}), num_specs);
+    EXPECT_EQ(find_codec({"telephone-event", 16000, 1}), -1);
+    EXPECT_EQ(find_codec({"telephone-event", 32000, 1}), -1);
     EXPECT_GE(find_codec({"telephone-event", 48000, 1}), num_specs);
   }
 }
+
+TEST(WebRtcVoiceEngineTest, CollectRecvCodecsWithLatePtAssignment) {
+  Environment env = CreateTestEnvironment(
+      {.field_trials = "WebRTC-PayloadTypesInTransport/Enabled/"});
+
+  for (bool use_null_apm : {false, true}) {
+    std::vector<AudioCodecSpec> specs;
+    AudioCodecSpec spec1 = {
+        .format = {"codec1", 48000, 2, {{"param1", "value1"}}},
+        .info = {48000, 2, 16000, 10000, 20000}};
+    spec1.info.allow_comfort_noise = false;
+    spec1.info.supports_network_adaption = true;
+    specs.push_back(spec1);
+    AudioCodecSpec spec2 = {
+        .format = {"codec2", 48000, 2, {{"param1", "value1"}}},
+        .info = {48000, 2, 16000, 10000, 20000}};
+    // We do not support 48khz CN.
+    spec2.info.allow_comfort_noise = true;
+    specs.push_back(spec2);
+    specs.push_back({.format = {"codec3", 8000, 1}, .info = {8000, 1, 64000}});
+    specs.push_back({.format = {"codec4", 8000, 2}, .info = {8000, 1, 64000}});
+
+    scoped_refptr<MockAudioEncoderFactory> unused_encoder_factory =
+        MockAudioEncoderFactory::CreateUnusedFactory();
+    scoped_refptr<MockAudioDecoderFactory> mock_decoder_factory =
+        make_ref_counted<MockAudioDecoderFactory>();
+    EXPECT_CALL(*mock_decoder_factory.get(), GetSupportedDecoders())
+        .WillOnce(Return(specs));
+    scoped_refptr<test::MockAudioDeviceModule> adm =
+        test::MockAudioDeviceModule::CreateNice();
+
+    scoped_refptr<AudioProcessing> apm =
+        use_null_apm ? nullptr : BuiltinAudioProcessingBuilder().Build(env);
+    WebRtcVoiceEngine engine(env, adm, unused_encoder_factory,
+                             mock_decoder_factory, nullptr, apm, nullptr);
+    AutoInitTerminate init_term(engine);
+    auto codecs = engine.LegacyRecvCodecs();
+    EXPECT_EQ(7u, codecs.size());
+
+    // Rather than just ASSERTing that there are enough codecs, ensure that we
+    // can check the actual values safely, to provide better test results.
+    auto get_codec = [&codecs](size_t index) -> const Codec& {
+      static const Codec missing_codec =
+          CreateAudioCodec(0, "<missing>", kDefaultAudioClockRateHz, 0);
+      if (codecs.size() > index)
+        return codecs[index];
+      return missing_codec;
+    };
+
+    // Ensure the general codecs are generated first and in order.
+    for (size_t i = 0; i != specs.size(); ++i) {
+      EXPECT_EQ(specs[i].format.name, get_codec(i).name);
+      EXPECT_EQ(specs[i].format.clockrate_hz, get_codec(i).clockrate);
+      EXPECT_EQ(specs[i].format.num_channels, get_codec(i).channels);
+      EXPECT_EQ(specs[i].format.parameters, get_codec(i).params);
+    }
+
+    // Find the index of a codec, or -1 if not found, so that we can easily
+    // check supplementary codecs are ordered after the general codecs.
+    auto find_codec = [&codecs](const SdpAudioFormat& format) -> int {
+      for (size_t i = 0; i != codecs.size(); ++i) {
+        const Codec& codec = codecs[i];
+        if (absl::EqualsIgnoreCase(codec.name, format.name) &&
+            codec.clockrate == format.clockrate_hz &&
+            codec.channels == format.num_channels) {
+          return checked_cast<int>(i);
+        }
+      }
+      return -1;
+    };
+
+    // Ensure all supplementary codecs are generated last. Their internal
+    // ordering is not important. Without this cast, the comparison turned
+    // unsigned and, thus, failed for -1.
+    const int num_specs = static_cast<int>(specs.size());
+    EXPECT_GE(find_codec({"cn", 8000, 1}), num_specs);
+    EXPECT_EQ(find_codec({"cn", 16000, 1}), -1);
+    EXPECT_EQ(find_codec({"cn", 32000, 1}), -1);
+    EXPECT_EQ(find_codec({"cn", 48000, 1}), -1);
+    EXPECT_GE(find_codec({"telephone-event", 8000, 1}), num_specs);
+    EXPECT_EQ(find_codec({"telephone-event", 16000, 1}), -1);
+    EXPECT_EQ(find_codec({"telephone-event", 32000, 1}), -1);
+    EXPECT_GE(find_codec({"telephone-event", 48000, 1}), num_specs);
+  }
+}
+
+}  // namespace
+}  // namespace webrtc
